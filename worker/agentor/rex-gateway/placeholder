@@ -1,0 +1,49 @@
+#!/bin/bash
+# placeholder <workerId> [displayName] — the single tab of a worker's Rex
+# session while the worker has no tmux windows to show (block label
+# agentor:<workerId>:stopped): stopped, starting, failed or being removed. It
+# only prints a note and waits; the orchestrator closes it and opens the real
+# tabs once the worker runs. It ends on SIGTERM / SIGHUP / SIGINT.
+#
+# Prefer passing the display name in the environment (AGENTOR_WORKER_NAME):
+# command lines are visible to every gateway account, the environment is not.
+# AGENTOR_WORKER_STATE (stopped | starting | error | removing, default
+# stopped) picks the note; it is the state when the tab was opened.
+
+wid=${1:-}
+name=${2:-${AGENTOR_WORKER_NAME:-}}
+[ -n "$name" ] || name=${wid:-this worker}
+
+sleeper=
+finish() {
+    [ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null
+    [ -t 1 ] && printf '\033[?25h'
+    [ -t 0 ] && stty sane 2>/dev/null
+    exit 0
+}
+trap finish TERM HUP INT QUIT
+
+# Typing into this tab has nowhere to go: don't echo it.
+[ -t 0 ] && stty -echo -icanon 2>/dev/null
+
+case ${AGENTOR_WORKER_STATE:-stopped} in
+    starting) headline="is starting…"; hint="Its terminal tabs open here as soon as it runs." ;;
+    error) headline="could not start."; hint="See the Agentor dashboard — this tab reconnects automatically once it runs." ;;
+    removing) headline="is being removed."; hint="" ;;
+    *) headline="is stopped."; hint="Start it from the Agentor dashboard — this tab reconnects automatically." ;;
+esac
+
+draw() {
+    [ -t 1 ] && printf '\033[2J\033[H\033[?25l'
+    printf '\n  \033[1mWorker %s %s\033[0m\n\n' "$name" "$headline"
+    [ -n "$hint" ] && printf '  %s\n' "$hint"
+    [ -n "$wid" ] && printf '\n  \033[2m%s\033[0m\n' "$wid"
+}
+draw
+trap draw WINCH
+
+while :; do
+    sleep 3600 &
+    sleeper=$!
+    wait "$sleeper"
+done

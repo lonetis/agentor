@@ -1,66 +1,57 @@
-import { test, expect, request as playwrightRequest, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker, waitForWorkerRunning } from '../helpers/worker-lifecycle';
-import { runInFreshWindow } from '../helpers/terminal-ws';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  createWorker,
+  cleanupWorker,
+  createTestEnvironment,
+  cleanupEnvironment,
+  waitForWorkerRunning,
+} from '../helpers/worker-lifecycle';
+import { createTestUser, deleteTestUser, signedInContext } from '../helpers/test-users';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
-const ADMIN_STORAGE = resolve(__dirname, '..', '.auth/admin-api.json');
-
-const CONTEXT_OPTS = {
-  baseURL: BASE_URL,
-  extraHTTPHeaders: { Origin: BASE_URL },
-  storageState: { cookies: [], origins: [] },
-};
-
-/** Create a regular (non-admin) user and return a request context signed in as them. */
-async function createRegularUserContext(email: string, password: string, name: string): Promise<APIRequestContext> {
-  const ctx = await playwrightRequest.newContext(CONTEXT_OPTS);
-  const adminCtx = await playwrightRequest.newContext({ ...CONTEXT_OPTS, storageState: ADMIN_STORAGE });
-  try {
-    await adminCtx.post('/api/auth/admin/create-user', {
-      data: { email, password, name, role: 'user' },
-    }).catch(() => null);
-  } finally {
-    await adminCtx.dispose();
-  }
-  const api = new ApiClient(ctx);
-  const { status } = await api.signInEmail(email, password);
-  if (status !== 200) {
-    await ctx.dispose();
-    throw new Error(`Failed to sign in as ${email}: ${status}`);
-  }
-  return ctx;
+/** Runs a command in the worker (exec, no tmux) and returns its stdout. The
+ * assertions below only ever look at values the shell computes. */
+async function sh(request: APIRequestContext, id: string, command: string): Promise<string> {
+  const { status, body } = await new ApiClient(request).execCommand(id, { command, timeoutSeconds: 30 });
+  expect(status, JSON.stringify(body)).toBe(200);
+  return String(body.stdout);
 }
 
-// `runInFreshWindow` (from terminal-ws) runs a command in a fresh tmux window
-// and waits for a pattern. Because the worker's shell echoes the typed command
-// back into the buffer, every "applied" check below asserts on a value the shell
-// COMPUTES at runtime (a `grep -ca` count interpolated via `$( )`) — that token
-// can only appear in the command's OUTPUT, never in the echoed command, so the
-// assertion is not vacuous.
+// Settings tiers (PATCH /api/containers/:id):
+// - live:          displayName, sshKeyIds, gitSigningKeyId
+// - next start:    setupScript, initScript (fetched by the worker at every boot)
+// - rebuild:       environmentId, repos, mounts (pendingRebuild until a rebuild)
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PATCH metadata + validation (one shared worker, no rebuilds)
 // ─────────────────────────────────────────────────────────────────────────────
 test.describe.serial('Worker settings — PATCH metadata & validation', () => {
   let worker: { id: string; [k: string]: unknown };
+  let lightEnvId: string | undefined;
   let customEnvId: string | undefined;
+  let sshKeyId: string | undefined;
+  let otherKeyId: string | undefined;
 
   test.beforeAll(async ({ request }) => {
-    worker = await createWorker(request);
     const api = new ApiClient(request);
-    const { status, body } = await api.createEnvironment({ name: `wset-meta-env-${Date.now()}`, networkMode: 'full' });
-    expect(status).toBe(201);
-    customEnvId = body.id;
+    lightEnvId = (await createTestEnvironment(request)).id;
+    customEnvId = (await createTestEnvironment(request, { networkMode: 'full' })).id;
+    worker = await createWorker(request, { environmentId: lightEnvId });
+    const stamp = Date.now();
+    const key = await api.createAccountSshKey({ name: `wset-key-${stamp}` });
+    expect(key.status).toBe(201);
+    sshKeyId = key.body.id;
+    const other = await api.createAccountSshKey({ name: `wset-other-${stamp}` });
+    expect(other.status).toBe(201);
+    otherKeyId = other.body.id;
   });
 
   test.afterAll(async ({ request }) => {
     const api = new ApiClient(request);
     if (worker) await cleanupWorker(request, worker.id);
-    if (customEnvId) await api.deleteEnvironment(customEnvId).catch(() => {});
+    for (const id of [sshKeyId, otherKeyId]) if (id) await api.deleteAccountSshKey(id).catch(() => {});
+    await cleanupEnvironment(request, customEnvId);
+    await cleanupEnvironment(request, lightEnvId);
   });
 
   test('displayName applies immediately — no pendingRebuild, identity unchanged', async ({ request }) => {
@@ -70,12 +61,81 @@ test.describe.serial('Worker settings — PATCH metadata & validation', () => {
     expect(status).toBe(200);
     expect(body.displayName).toBe(label);
     expect(body.id).toBe(worker.id);     // UUID id immutable; not recreated
+    expect(body.containerId).toBe(worker.containerId);
     expect(body.pendingRebuild).toBeFalsy();
 
     const { body: list } = await api.listContainers();
     const found = list.find((c: { id: string }) => c.id === worker.id);
     expect(found.displayName).toBe(label);
     expect(found.pendingRebuild).toBeFalsy();
+  });
+
+  test('setupScript and initScript are stored without flagging pendingRebuild', async ({ request }) => {
+    const api = new ApiClient(request);
+    const setup = `sudo apt-get install -y jq # ${Date.now()}`;
+    const init = `echo init-${Date.now()}`;
+    const { status, body } = await api.updateContainerSettings(worker.id, { setupScript: setup, initScript: init });
+    expect(status).toBe(200);
+    expect(body.setupScript).toBe(setup);
+    expect(body.initScript).toBe(init);
+    // Scripts are fetched live at every container start — a restart applies them.
+    expect(body.pendingRebuild).toBeFalsy();
+    expect(body.containerId).toBe(worker.containerId);
+  });
+
+  test('scripts must be strings of at most 64 KiB', async ({ request }) => {
+    const api = new ApiClient(request);
+    expect((await api.updateContainerSettings(worker.id, { setupScript: 42 })).status).toBe(400);
+    expect((await api.updateContainerSettings(worker.id, { initScript: { cmd: 'x' } })).status).toBe(400);
+    expect((await api.updateContainerSettings(worker.id, { initScript: 'x'.repeat(64 * 1024 + 1) })).status).toBe(400);
+  });
+
+  test('SSH keys attach live and one of them can sign git commits', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { status, body } = await api.updateContainerSettings(worker.id, {
+      sshKeyIds: [sshKeyId, otherKeyId, sshKeyId],
+      gitSigningKeyId: sshKeyId,
+    });
+    expect(status).toBe(200);
+    expect(body.sshKeyIds).toEqual([sshKeyId, otherKeyId]); // deduplicated, order kept
+    expect(body.gitSigningKeyId).toBe(sshKeyId);
+    expect(body.pendingRebuild).toBeFalsy();
+
+    // Only the signing key changes.
+    const { body: switched } = await api.updateContainerSettings(worker.id, { gitSigningKeyId: otherKeyId });
+    expect(switched.gitSigningKeyId).toBe(otherKeyId);
+    expect(switched.sshKeyIds).toEqual([sshKeyId, otherKeyId]);
+
+    // Detaching the signing key clears it.
+    const { body: detached } = await api.updateContainerSettings(worker.id, { sshKeyIds: [sshKeyId] });
+    expect(detached.sshKeyIds).toEqual([sshKeyId]);
+    expect(detached.gitSigningKeyId ?? null).toBeNull();
+
+    const { body: cleared } = await api.updateContainerSettings(worker.id, { gitSigningKeyId: null });
+    expect(cleared.gitSigningKeyId ?? null).toBeNull();
+  });
+
+  test('SSH key settings are validated', async ({ request }) => {
+    const api = new ApiClient(request);
+    // A key that is not the owner's (or does not exist).
+    expect((await api.updateContainerSettings(worker.id, { sshKeyIds: ['00000000-0000-4000-8000-000000000000'] })).status).toBe(400);
+    expect((await api.updateContainerSettings(worker.id, { sshKeyIds: 'not-an-array' })).status).toBe(400);
+    // The signing key must be one of the attached keys.
+    await api.updateContainerSettings(worker.id, { sshKeyIds: [sshKeyId] });
+    expect((await api.updateContainerSettings(worker.id, { gitSigningKeyId: otherKeyId })).status).toBe(400);
+    expect((await api.updateContainerSettings(worker.id, { gitSigningKeyId: 42 })).status).toBe(400);
+    await api.updateContainerSettings(worker.id, { sshKeyIds: [] });
+  });
+
+  test('deleting an account SSH key detaches it from the worker', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { body: key } = await api.createAccountSshKey({ name: `wset-temp-${Date.now()}` });
+    await api.updateContainerSettings(worker.id, { sshKeyIds: [key.id], gitSigningKeyId: key.id });
+    expect((await api.deleteAccountSshKey(key.id)).status).toBe(200);
+    const { body: list } = await api.listContainers();
+    const found = list.find((c: { id: string }) => c.id === worker.id);
+    expect(found.sshKeyIds ?? []).not.toContain(key.id);
+    expect(found.gitSigningKeyId ?? null).toBeNull();
   });
 
   test('environmentId change flags pendingRebuild and stores only the FK', async ({ request }) => {
@@ -86,17 +146,9 @@ test.describe.serial('Worker settings — PATCH metadata & validation', () => {
     // Only the FK is stored — the env config is not snapshotted onto the worker.
     expect(body.environmentName).toBeUndefined();
     expect(body.networkMode).toBeUndefined();
+    expect(body.platformAccess).toBeUndefined();
     expect(body.pendingRebuild).toBe(true);
     expect(body.id).toBe(worker.id); // still not recreated — only stored
-  });
-
-  test('initScript change flags pendingRebuild and stores the script', async ({ request }) => {
-    const api = new ApiClient(request);
-    const script = `echo init-${Date.now()}`;
-    const { status, body } = await api.updateContainerSettings(worker.id, { initScript: script });
-    expect(status).toBe(200);
-    expect(body.initScript).toBe(script);
-    expect(body.pendingRebuild).toBe(true);
   });
 
   test('repos change flags pendingRebuild and stores the repo list', async ({ request }) => {
@@ -129,7 +181,6 @@ test.describe.serial('Worker settings — PATCH metadata & validation', () => {
 
   test('partial update changes only the targeted field', async ({ request }) => {
     const api = new ApiClient(request);
-    // Establish a known baseline for two rebuild fields.
     const baseScript = `echo base-${Date.now()}`;
     await api.updateContainerSettings(worker.id, { initScript: baseScript, displayName: 'baseline-label' });
     // Now change ONLY the display name.
@@ -214,191 +265,114 @@ test.describe.serial('Worker settings — PATCH metadata & validation', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 test.describe('Worker settings — ownership', () => {
   test('a regular user cannot update another user\'s worker settings', async ({ request }) => {
-    const adminWorker = await createWorker(request);
-    let userCtx: APIRequestContext | undefined;
-    try {
-      userCtx = await createRegularUserContext(
-        `wset-${Date.now()}@test.example`,
-        'test-password-12345',
-        'WSet Regular User',
-      );
-    } catch (err) {
-      await cleanupWorker(request, adminWorker.id);
-      test.skip(true, `Skipping — cannot create regular user: ${(err as Error).message}`);
-      return;
-    }
+    const env = await createTestEnvironment(request);
+    const adminWorker = await createWorker(request, { environmentId: env.id });
+    const user = await createTestUser('WSet Regular User');
+    const userCtx = await signedInContext(user.email, user.password);
     try {
       const userApi = new ApiClient(userCtx);
-      const { status } = await userApi.updateContainerSettings(adminWorker.id, { displayName: 'hijacked' });
       // The worker is in the orchestrator's in-memory map, so it resolves and
       // then fails the ownership check — a deterministic 403 (not a 404).
-      expect(status).toBe(403);
+      expect((await userApi.updateContainerSettings(adminWorker.id, { displayName: 'hijacked' })).status).toBe(403);
+      expect((await userApi.updateContainerSettings(adminWorker.id, { initScript: 'echo pwned' })).status).toBe(403);
+      expect((await userApi.reorderContainers([adminWorker.id])).status).toBe(403);
     } finally {
       await userCtx.dispose();
+      await deleteTestUser(user.id);
       await cleanupWorker(request, adminWorker.id);
+      await cleanupEnvironment(request, env.id);
     }
   });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Applied after rebuild (verify the running container actually reflects edits)
+// Applied in the running worker (one worker: a restart, then rebuilds)
 // ─────────────────────────────────────────────────────────────────────────────
-test.describe('Worker settings — applied after rebuild', () => {
-  test('init script, repos and mounts are baked in only after a rebuild', async ({ request }) => {
-    test.setTimeout(360_000);
+test.describe.serial('Worker settings — applied on restart / rebuild', () => {
+  test.setTimeout(300_000);
+
+  let worker: { id: string; [k: string]: unknown };
+  let envId: string | undefined;
+  let otherEnvId: string | undefined;
+  const stamp = Date.now();
+  const envMarker = `WSETENV${stamp}`;
+  const mountTarget = `/mnt/wset${stamp}`;
+
+  test.beforeAll(async ({ request }) => {
+    envId = (await createTestEnvironment(request)).id;
+    otherEnvId = (await createTestEnvironment(request, { envVars: `WSET_ENV_MARKER=${envMarker}` })).id;
+    worker = await createWorker(request, { environmentId: envId });
+  });
+
+  test.afterAll(async ({ request }) => {
+    if (worker) await cleanupWorker(request, worker.id);
+    await cleanupEnvironment(request, envId);
+    await cleanupEnvironment(request, otherEnvId);
+  });
+
+  // That setup / init script edits apply on the next start without a rebuild
+  // is covered end to end in worker-scripts.spec.ts.
+
+  test('mounts and repos stay pending across a restart and are baked in by a rebuild', async ({ request }) => {
     const api = new ApiClient(request);
-    const worker = await createWorker(request);
-    const initMarker = `WSETINIT${Date.now()}`;
-    const repoUrl = 'https://github.com/octocat/Hello-World';
-    const mountTarget = `/mnt/wset${Date.now()}`;
+    const { status, body } = await api.updateContainerSettings(worker.id, {
+      repos: [{ provider: 'github', url: 'https://github.com/octocat/Hello-World' }],
+      mounts: [{ source: '/tmp', target: mountTarget, readOnly: true }],
+    });
+    expect(status).toBe(200);
+    expect(body.pendingRebuild).toBe(true);
 
-    try {
-      // Edit three rebuild-requiring settings at once.
-      const { status, body } = await api.updateContainerSettings(worker.id, {
-        initScript: `echo ${initMarker}`,
-        repos: [{ provider: 'github', url: repoUrl }],
-        mounts: [{ source: '/tmp', target: mountTarget, readOnly: true }],
-      });
-      expect(status).toBe(200);
-      expect(body.pendingRebuild).toBe(true);
+    // A restart does NOT apply rebuild-requiring edits — the flag stays.
+    await api.restartContainer(worker.id);
+    await waitForWorkerRunning(request, worker.id);
+    let { body: list } = await api.listContainers();
+    expect(list.find((c: { id: string }) => c.id === worker.id).pendingRebuild).toBe(true);
+    expect(await sh(request, worker.id, `echo "M=$(grep -c '${mountTarget}' /proc/mounts)"`)).toBe('M=0\n');
 
-      // Before rebuild: the RUNNING container's baked WORKER env does NOT yet
-      // contain the new init marker — the edit is only stored. The count is
-      // computed by the shell (`$( )`), so it can't leak from the command echo.
-      const before = await runInFreshWindow(
-        request,
-        worker.id,
-        `echo "WSPRE=$(grep -ca '${initMarker}' /proc/1/environ)"`,
-        /WSPRE=\d/,
-      );
-      expect(before).toContain('WSPRE=0');
+    // A rebuild applies them and clears the flag.
+    const { status: rbStatus, body: rebuilt } = await api.rebuildContainer(worker.id);
+    expect(rbStatus).toBe(200);
+    expect(rebuilt.id).toBe(worker.id);                   // identity stable
+    expect(rebuilt.containerId).not.toBe(worker.containerId);
+    expect(rebuilt.pendingRebuild).toBeFalsy();
+    await waitForWorkerRunning(request, worker.id, 120_000);
 
-      // Rebuild applies the stored config.
-      const { status: rbStatus, body: rebuilt } = await api.rebuildContainer(worker.id);
-      expect(rbStatus).toBe(200);
-      const newId = rebuilt.id;
-      expect(rebuilt.pendingRebuild).toBeFalsy();
-      await waitForWorkerRunning(request, newId, 120_000);
+    const out = await sh(
+      request,
+      worker.id,
+      `echo "M=$(grep -c '${mountTarget}' /proc/mounts) R=$(tr '\\0' '\\n' < /proc/1/environ | grep '^WORKER=' | grep -c Hello-World)"`,
+    );
+    expect(out).toBe('M=1 R=1\n');
 
-      // After rebuild: the new container's WORKER env carries the init script and
-      // the repo URL, and the bind mount is active. Each count is computed at
-      // runtime, so 1/0 only appears in the OUTPUT — never in the echoed command.
-      const after = await runInFreshWindow(
-        request,
-        newId,
-        `echo "WSPOST I=$(grep -ca '${initMarker}' /proc/1/environ)` +
-        ` R=$(grep -ca 'Hello-World' /proc/1/environ)` +
-        ` M=$(grep -ca '${mountTarget}' /proc/mounts)"`,
-        /WSPOST I=\d R=\d M=\d/,
-        60_000,
-      );
-      const m = after.match(/WSPOST I=(\d) R=(\d) M=(\d)/);
-      expect(m, `no computed result line in:\n${after.slice(-400)}`).toBeTruthy();
-      expect(m![1]).toBe('1'); // init script baked into WORKER env
-      expect(m![2]).toBe('1'); // repo URL baked into WORKER env
-      expect(m![3]).toBe('1'); // bind mount active in /proc/mounts
-
-      // Metadata reflects the applied config and the pending flag is cleared.
-      const { body: list } = await api.listContainers();
-      const found = list.find((c: { id: string }) => c.id === newId);
-      expect(found).toBeTruthy();
-      expect(found.pendingRebuild).toBeFalsy();
-      expect(found.initScript).toBe(`echo ${initMarker}`);
-      expect(found.repos?.[0]?.url).toBe(repoUrl);
-      expect(found.mounts?.[0]?.target).toBe(mountTarget);
-
-      await cleanupWorker(request, newId);
-    } catch (err) {
-      await cleanupWorker(request, worker.id).catch(() => {});
-      throw err;
-    }
+    ({ body: list } = await api.listContainers());
+    const found = list.find((c: { id: string }) => c.id === worker.id);
+    expect(found.pendingRebuild).toBeFalsy();
+    expect(found.mounts?.[0]?.target).toBe(mountTarget);
+    expect(found.repos?.[0]?.url).toBe('https://github.com/octocat/Hello-World');
   });
 
   test('reassigning the environment is applied after a rebuild', async ({ request }) => {
-    test.setTimeout(360_000);
     const api = new ApiClient(request);
-    const marker = `WSETENV${Date.now()}`;
-    const { status: envStatus, body: env } = await api.createEnvironment({
-      name: `wset-apply-env-${Date.now()}`,
-      networkMode: 'full',
-      envVars: `WSET_ENV_MARKER=${marker}`,
-    });
-    expect(envStatus).toBe(201);
+    // Before: the new env's marker is nowhere in the container's baked env.
+    expect(await sh(request, worker.id, `echo "E=$(grep -ca '${envMarker}' /proc/1/environ)"`)).toBe('E=0\n');
 
-    const worker = await createWorker(request);
-    try {
-      // Before: default env — the new env's marker is nowhere in the container's
-      // baked ENVIRONMENT. (Read /proc/1/environ, set at container creation, so
-      // there's no dependency on how far the entrypoint has progressed. The count
-      // is computed by the shell, so it can't leak from the command echo.)
-      const before = await runInFreshWindow(
-        request,
-        worker.id,
-        `echo "WSENVPRE=$(grep -ca '${marker}' /proc/1/environ)"`,
-        /WSENVPRE=\d/,
-      );
-      expect(before).toContain('WSENVPRE=0');
+    const { status, body } = await api.updateContainerSettings(worker.id, { environmentId: otherEnvId });
+    expect(status).toBe(200);
+    expect(body.environmentId).toBe(otherEnvId);
+    expect(body.pendingRebuild).toBe(true);
 
-      const { status, body } = await api.updateContainerSettings(worker.id, { environmentId: env.id });
-      expect(status).toBe(200);
-      expect(body.environmentId).toBe(env.id);
-      expect(body.pendingRebuild).toBe(true);
+    const { status: rbStatus } = await api.rebuildContainer(worker.id);
+    expect(rbStatus).toBe(200);
+    await waitForWorkerRunning(request, worker.id, 120_000);
 
-      const { body: rebuilt } = await api.rebuildContainer(worker.id);
-      const newId = rebuilt.id;
-      await waitForWorkerRunning(request, newId, 120_000);
+    // The baked ENVIRONMENT JSON carries the reassigned environment's id and vars.
+    const env = JSON.parse(await sh(request, worker.id, `tr '\\0' '\\n' < /proc/1/environ | sed -n 's/^ENVIRONMENT=//p'`));
+    expect(env.id).toBe(otherEnvId);
+    expect(env.envVars).toContain(envMarker);
 
-      // After rebuild: the new container was created with the reassigned
-      // environment, so its baked ENVIRONMENT JSON carries the custom var.
-      const after = await runInFreshWindow(
-        request,
-        newId,
-        `echo "WSENVPOST=$(grep -ca '${marker}' /proc/1/environ)"`,
-        /WSENVPOST=\d/,
-        60_000,
-      );
-      expect(after).toContain('WSENVPOST=1');
-
-      const { body: list } = await api.listContainers();
-      const found = list.find((c: { id: string }) => c.id === newId);
-      expect(found.environmentId).toBe(env.id);
-      expect(found.pendingRebuild).toBeFalsy();
-
-      await cleanupWorker(request, newId);
-    } catch (err) {
-      await cleanupWorker(request, worker.id).catch(() => {});
-      throw err;
-    } finally {
-      await api.deleteEnvironment(env.id).catch(() => {});
-    }
-  });
-
-  test('pendingRebuild survives a restart and is cleared only by rebuild', async ({ request }) => {
-    test.setTimeout(240_000);
-    const api = new ApiClient(request);
-    const worker = await createWorker(request);
-    try {
-      const { body: patched } = await api.updateContainerSettings(worker.id, { initScript: `echo r-${Date.now()}` });
-      expect(patched.pendingRebuild).toBe(true);
-
-      // A restart does NOT apply rebuild-requiring edits — the flag stays.
-      await api.restartContainer(worker.id);
-      await waitForWorkerRunning(request, worker.id, 90_000);
-      let { body: list } = await api.listContainers();
-      let found = list.find((c: { id: string }) => c.id === worker.id);
-      expect(found.pendingRebuild).toBe(true);
-
-      // A rebuild applies them and clears the flag.
-      const { body: rebuilt } = await api.rebuildContainer(worker.id);
-      await waitForWorkerRunning(request, rebuilt.id, 120_000);
-      ({ body: list } = await api.listContainers());
-      found = list.find((c: { id: string }) => c.id === rebuilt.id);
-      expect(found.pendingRebuild).toBeFalsy();
-
-      await cleanupWorker(request, rebuilt.id);
-    } catch (err) {
-      await cleanupWorker(request, worker.id).catch(() => {});
-      throw err;
-    }
+    const { body: list } = await api.listContainers();
+    const found = list.find((c: { id: string }) => c.id === worker.id);
+    expect(found.environmentId).toBe(otherEnvId);
+    expect(found.pendingRebuild).toBeFalsy();
   });
 });

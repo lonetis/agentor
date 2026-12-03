@@ -120,6 +120,14 @@ function selectRepo(repo: GitRepoInfo) {
   loadBranches(repo.fullName);
 }
 
+// Escape closes an open dropdown without also closing the surrounding modal
+// (Reka dismisses dialogs from a window-level keydown listener).
+function onEscape(e: KeyboardEvent) {
+  if (!showDropdown.value) return;
+  e.stopPropagation();
+  showDropdown.value = false;
+}
+
 function onContainerFocusout(e: FocusEvent) {
   // Close only when focus leaves the entire container
   const related = e.relatedTarget as Node | null;
@@ -228,8 +236,8 @@ function update<K extends keyof RepoConfig>(field: K, value: RepoConfig[K]) {
     <USelect
       :model-value="modelValue.provider"
       :items="providerOptions"
-      size="xs"
-      class="w-28 sm:w-32 shrink-0"
+      size="sm"
+      class="w-32 sm:w-36 shrink-0"
       aria-label="Git provider"
       @update:model-value="update('provider', $event)"
     />
@@ -243,7 +251,7 @@ function update<K extends keyof RepoConfig>(field: K, value: RepoConfig[K]) {
       <UInput
         v-model="searchText"
         :loading="repoState?.loading || creating"
-        size="xs"
+        size="sm"
         class="w-full"
         placeholder="Search or create repository..."
         aria-label="Repository"
@@ -252,82 +260,96 @@ function update<K extends keyof RepoConfig>(field: K, value: RepoConfig[K]) {
         spellcheck="false"
         @focus="showDropdown = true"
         @click="showDropdown = true"
-        @keydown.escape="showDropdown = false"
+        @keydown.escape="onEscape"
         @keydown.arrow-down.prevent="highlightNext"
         @keydown.arrow-up.prevent="highlightPrev"
         @keydown.enter.prevent="selectHighlighted"
       />
       <div
-        v-if="showDropdown && (filteredRepos.length || createTarget || dropdownError)"
+        v-if="showDropdown && (filteredRepos.length || createTarget || dropdownError || repoState?.loading)"
         ref="dropdownRef"
-        class="absolute z-50 mt-1 w-full max-h-60 overflow-auto rounded-[calc(var(--ui-radius)*2)] bg-[var(--ui-bg-elevated)] ring ring-[var(--ui-border-accented)] shadow-lg py-1"
+        class="absolute z-50 mt-1 w-full max-h-60 overflow-auto rounded-md bg-elevated ring ring-accented shadow-lg py-1"
         @mousedown.prevent
       >
         <!-- Provider error (token set but the request failed, or create failed) -->
         <div
           v-if="dropdownError"
-          class="px-2.5 py-1.5 text-xs text-red-600 dark:text-red-400 flex items-center gap-2"
+          class="px-2.5 py-1.5 text-xs text-error flex items-center gap-2"
           data-testid="repo-dropdown-error"
         >
-          <UIcon name="i-lucide-alert-triangle" class="shrink-0 size-3.5" />
+          <UIcon name="i-lucide-triangle-alert" class="shrink-0 size-3.5" />
           <span class="truncate" :title="dropdownError">{{ dropdownError }}</span>
+        </div>
+
+        <div
+          v-if="repoState?.loading && !filteredRepos.length"
+          class="px-2.5 py-1.5 text-xs text-muted flex items-center gap-2"
+        >
+          <UIcon name="i-lucide-loader-circle" class="shrink-0 size-3.5 animate-spin" />
+          Loading repositories…
         </div>
 
         <!-- Existing repos -->
         <button
           v-for="(repo, i) in filteredRepos"
+          type="button"
+          tabindex="-1"
           :key="repo.fullName"
           :data-idx="i"
           :class="[
-            'w-full px-2.5 py-1.5 text-left text-xs flex items-center gap-2 transition-colors',
-            i === highlightedIndex ? 'bg-[var(--ui-bg-accented)]' : 'hover:bg-[var(--ui-bg-accented)]/50',
+            'w-full px-2.5 py-1.5 pointer-coarse:py-2.5 text-left text-xs flex items-center gap-2 transition-colors',
+            i === highlightedIndex ? 'bg-accented' : 'hover:bg-accented/50',
           ]"
           @mousedown.prevent="selectRepo(repo)"
           @mouseenter="highlightedIndex = i"
         >
           <UIcon
             :name="repo.private ? 'i-lucide-lock' : 'i-lucide-book'"
-            class="text-[var(--ui-text-dimmed)] shrink-0 size-3.5"
+            class="text-dimmed shrink-0 size-3.5"
           />
           <span class="truncate">{{ repo.fullName }}</span>
         </button>
 
         <!-- Separator -->
-        <div v-if="filteredRepos.length && createTarget" class="border-t border-[var(--ui-border)] my-1" />
+        <div v-if="filteredRepos.length && createTarget" class="border-t border-default my-1" />
 
         <!-- Create options -->
         <template v-if="createTarget">
           <button
+            type="button"
+            tabindex="-1"
             :data-idx="createPublicIdx"
             :class="[
-              'w-full px-2.5 py-1.5 text-left text-xs flex items-center gap-2 transition-colors',
-              highlightedIndex === createPublicIdx ? 'bg-[var(--ui-bg-accented)]' : 'hover:bg-[var(--ui-bg-accented)]/50',
+              'w-full px-2.5 py-1.5 pointer-coarse:py-2.5 text-left text-xs flex items-center gap-2 transition-colors',
+              highlightedIndex === createPublicIdx ? 'bg-accented' : 'hover:bg-accented/50',
             ]"
             @mousedown.prevent="handleCreate(false)"
             @mouseenter="highlightedIndex = createPublicIdx"
           >
-            <UIcon name="i-lucide-plus" class="text-[var(--ui-text-dimmed)] shrink-0 size-3.5" />
+            <UIcon name="i-lucide-plus" class="text-dimmed shrink-0 size-3.5" />
             <span>
               Create
-              <span class="font-medium text-[var(--ui-text-highlighted)]">{{ createTarget.owner }}/{{ createTarget.name }}</span>
+              <span class="font-medium text-highlighted">{{ createTarget.owner }}/{{ createTarget.name }}</span>
             </span>
-            <UBadge size="xs" variant="subtle" color="neutral" class="ml-auto">public</UBadge>
+            <UBadge variant="subtle" color="neutral" class="ml-auto">public</UBadge>
           </button>
           <button
+            type="button"
+            tabindex="-1"
             :data-idx="createPrivateIdx"
             :class="[
-              'w-full px-2.5 py-1.5 text-left text-xs flex items-center gap-2 transition-colors',
-              highlightedIndex === createPrivateIdx ? 'bg-[var(--ui-bg-accented)]' : 'hover:bg-[var(--ui-bg-accented)]/50',
+              'w-full px-2.5 py-1.5 pointer-coarse:py-2.5 text-left text-xs flex items-center gap-2 transition-colors',
+              highlightedIndex === createPrivateIdx ? 'bg-accented' : 'hover:bg-accented/50',
             ]"
             @mousedown.prevent="handleCreate(true)"
             @mouseenter="highlightedIndex = createPrivateIdx"
           >
-            <UIcon name="i-lucide-plus" class="text-[var(--ui-text-dimmed)] shrink-0 size-3.5" />
+            <UIcon name="i-lucide-plus" class="text-dimmed shrink-0 size-3.5" />
             <span>
               Create
-              <span class="font-medium text-[var(--ui-text-highlighted)]">{{ createTarget.owner }}/{{ createTarget.name }}</span>
+              <span class="font-medium text-highlighted">{{ createTarget.owner }}/{{ createTarget.name }}</span>
             </span>
-            <UBadge size="xs" variant="subtle" color="neutral" class="ml-auto">private</UBadge>
+            <UBadge variant="subtle" color="neutral" class="ml-auto">private</UBadge>
           </button>
         </template>
       </div>
@@ -338,7 +360,7 @@ function update<K extends keyof RepoConfig>(field: K, value: RepoConfig[K]) {
       v-else
       :model-value="modelValue.url"
       :placeholder="placeholder"
-      size="xs"
+      size="sm"
       class="flex-1 min-w-0 order-last basis-full sm:order-none sm:basis-auto"
       aria-label="Repository URL"
       autocapitalize="off"
@@ -354,7 +376,7 @@ function update<K extends keyof RepoConfig>(field: K, value: RepoConfig[K]) {
       :items="branchItems"
       create-item="always"
       :loading="branchesLoading"
-      size="xs"
+      size="sm"
       class="flex-1 min-w-0 sm:flex-none sm:w-44"
       :placeholder="defaultBranch ? `${defaultBranch} (default)` : 'branch (optional)'"
       aria-label="Branch"
@@ -368,7 +390,7 @@ function update<K extends keyof RepoConfig>(field: K, value: RepoConfig[K]) {
       v-else
       :model-value="modelValue.branch || ''"
       placeholder="branch (optional)"
-      size="xs"
+      size="sm"
       class="flex-1 min-w-0 sm:flex-none sm:w-36"
       aria-label="Branch"
       autocapitalize="off"
@@ -379,7 +401,7 @@ function update<K extends keyof RepoConfig>(field: K, value: RepoConfig[K]) {
 
     <UButton
       icon="i-lucide-x"
-      size="xs"
+      size="sm"
       color="neutral"
       variant="ghost"
       class="shrink-0"

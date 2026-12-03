@@ -1,360 +1,199 @@
-import { test, expect } from '@playwright/test';
-import { goToDashboard, selectSidebarTab } from '../helpers/ui-helpers';
+import { test, expect, type Page } from '@playwright/test';
+import { goToDashboard, openSidebarTab, sidebarTab } from '../helpers/ui-helpers';
+
+const digest = (c: string) => `sha256:${c.repeat(64)}`;
+
+interface StubImage { name: string; localDigest: string; remoteDigest: string; updateAvailable: boolean; lastChecked: string; error?: string }
+
+function image(name: string, overrides: Partial<StubImage> = {}): StubImage {
+  return { name, localDigest: digest('a'), remoteDigest: digest('a'), updateAvailable: false, lastChecked: new Date().toISOString(), ...overrides };
+}
+
+/** Production status: orchestrator current, worker with an update, traefik failing its check. */
+function mixedStatus() {
+  return {
+    orchestrator: image('agentor-orchestrator:latest', { localDigest: digest('1'), remoteDigest: digest('1') }),
+    worker: image('agentor-worker:latest', { localDigest: digest('2'), remoteDigest: digest('3'), updateAvailable: true }),
+    traefik: image('traefik:v3', { error: 'registry unreachable' }),
+    isProductionMode: true,
+  };
+}
+
+async function stubUpdates(page: Page, status: unknown) {
+  await page.route((url) => url.pathname === '/api/updates', (route) =>
+    route.request().method() === 'GET'
+      ? route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(status) })
+      : route.continue());
+}
+
+async function stubPrune(page: Page, delayMs = 0) {
+  // Never prune for real: the stack's worker image must survive.
+  await page.route('**/api/updates/prune', async (route) => {
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ imagesDeleted: 0, spaceReclaimed: 0 }) });
+  });
+}
+
+async function openSystem(page: Page) {
+  await goToDashboard(page);
+  await openSidebarTab(page, 'system');
+  await expect(page.locator('aside').getByRole('heading', { name: 'Images' })).toBeVisible({ timeout: 10_000 });
+}
 
 test.describe('Update Notification / Images Section', () => {
   test('System tab exists in sidebar', async ({ page }) => {
     await goToDashboard(page);
-    await expect(page.locator('aside .sidebar-tab').filter({ hasText: 'System' })).toBeVisible();
+    await expect(sidebarTab(page, 'system')).toBeVisible();
   });
 
-  test('shows all three image names', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
+  test('every tracked image renders a row', async ({ page }) => {
+    await openSystem(page);
     const aside = page.locator('aside');
     for (const name of ['orchestrator', 'worker', 'traefik']) {
       await expect(aside.getByText(name, { exact: true })).toBeVisible({ timeout: 10_000 });
     }
   });
 
-  test('System tab shows Images card with content', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-    // Images card header should be visible
-    await expect(aside.getByText('Images', { exact: true })).toBeVisible({ timeout: 10_000 });
-    // traefik image should be shown
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
+  test('locally available images show a 12-character digest', async ({ page }) => {
+    await openSystem(page);
+    const traefikDigest = page.locator('aside dt:has-text("traefik") + dd span.font-mono');
+    await expect(traefikDigest).toBeVisible({ timeout: 10_000 });
+    // Either "abcdef012345" or "abcdef012345 → 0123456789ab" (update available).
+    expect((await traefikDigest.textContent())!.trim()).toMatch(/^[0-9a-f]{12}(\s*→\s*[0-9a-f]{12})?$/);
   });
 
-  test('"Prune dangling images" button is visible', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
+  test('"Prune dangling images" reports the result', async ({ page }) => {
+    await stubPrune(page);
+    await openSystem(page);
     const aside = page.locator('aside');
-    // The prune button appears once status has loaded
-    await expect(aside.getByText('Prune dangling images')).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('clicking "Prune dangling images" triggers prune UI flow', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    // Intercept prune API to prevent actually deleting the worker image
-    await page.route('**/api/updates/prune', async route => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ imagesDeleted: 0, spaceReclaimed: 0 }),
-      });
-    });
-
-    const aside = page.locator('aside');
-    const pruneBtn = aside.getByText('Prune dangling images');
-    await expect(pruneBtn).toBeVisible({ timeout: 10_000 });
-
-    // Click prune — button text should change to "Pruning..." while running
-    await pruneBtn.click();
-
-    // Wait for prune to complete (button returns to original text)
-    await expect(aside.getByText('Prune dangling images')).toBeVisible({ timeout: 15_000 });
-
-    // After the mock prune, a result should display
-    await expect(aside.getByText(/removed/)).toBeVisible({ timeout: 10_000 });
-
-    await page.unrouteAll({ behavior: 'wait' });
-  });
-
-  test('prune button is re-enabled after prune completes', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    // Intercept prune API to prevent actually deleting the worker image
-    await page.route('**/api/updates/prune', async route => {
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ imagesDeleted: 0, spaceReclaimed: 0 }),
-      });
-    });
-
-    const aside = page.locator('aside');
-    const pruneBtn = aside.getByText('Prune dangling images');
-    await expect(pruneBtn).toBeVisible({ timeout: 10_000 });
-
-    await pruneBtn.click();
-    // The button should remain visible after prune (re-enabled, not removed from DOM)
-    await expect(aside.getByText('Prune dangling images')).toBeVisible({ timeout: 15_000 });
-
-    await page.unrouteAll({ behavior: 'wait' });
-  });
-
-  test('traefik image row shows the image name text', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // The traefik image row has the name rendered as a <span> with font-medium class
-    const nameSpan = aside.locator('span.font-medium:has-text("traefik")');
-    await expect(nameSpan).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('image rows show digest hashes for locally available images', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // Wait for image list to load
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // At least worker and traefik should have digests (font-mono spans).
-    // The orchestrator image may show "not found" in dev mode (runs from node:22-alpine).
-    const digests = aside.locator('span.font-mono');
-    const digestCount = await digests.count();
-    expect(digestCount).toBeGreaterThanOrEqual(2);
-  });
-
-  test('"Check for updates" or "Re-check" button is visible in production mode', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // Wait for the images section content to load
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Check production mode status
-    const status = await page.evaluate(() => fetch('/api/updates').then(r => r.json()));
-    test.skip(!status.isProductionMode, 'Not in production mode');
-
-    // In production mode: either "Check for updates" (no updates) or "Re-check" (updates available)
-    const checkBtn = aside.getByText('Check for updates');
-    const recheckBtn = aside.getByText('Re-check');
-    await expect(checkBtn.or(recheckBtn)).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('clicking check/re-check triggers a check without error', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    const status = await page.evaluate(() => fetch('/api/updates').then(r => r.json()));
-    test.skip(!status.isProductionMode, 'Not in production mode');
-
-    // Find whichever check button is visible
-    const checkBtn = aside.getByText('Check for updates');
-    const recheckBtn = aside.getByText('Re-check');
-    const btn = checkBtn.or(recheckBtn);
-    await expect(btn).toBeVisible({ timeout: 10_000 });
-
-    // Click the button
-    await btn.click();
-
-    // Wait for the check to complete. `/api/updates/check` does sequential
-    // HTTPS handshakes against ghcr.io and registry-1.docker.io for each
-    // of the 4 tracked images. From inside nested DinD a single cold TLS
-    // handshake to those registries can take 15-20s, so 45s gives
-    // realistic headroom.
-    await expect(btn).toBeVisible({ timeout: 45_000 });
-  });
-
-  test('check button shows "Checking..." while in progress', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    const status = await page.evaluate(() => fetch('/api/updates').then(r => r.json()));
-    test.skip(!status.isProductionMode, 'Not in production mode');
-
-    // When updates are available, "Re-check" (UButton with :loading) is shown;
-    // when up to date, "Check for updates" (plain button with "Checking..." text) is shown.
-    const hasUpdates = Object.values(status).some((v: any) => v?.updateAvailable);
-
-    const checkBtn = aside.getByText('Check for updates');
-    const recheckBtn = aside.getByText('Re-check');
-    const btn = checkBtn.or(recheckBtn);
-    await expect(btn).toBeVisible({ timeout: 10_000 });
-
-    // Intercept the check API to add a delay so we can observe the loading state
-    await page.route('**/api/updates/check', async (route) => {
-      await new Promise((r) => setTimeout(r, 1000));
-      await route.continue();
-    });
-
-    await btn.click();
-
-    if (hasUpdates) {
-      // "Re-check" UButton uses :loading prop — button becomes disabled while checking
-      await expect(recheckBtn).toBeDisabled({ timeout: 3_000 });
-    } else {
-      // Plain button shows "Checking..." text while in progress
-      await expect(aside.getByText('Checking...')).toBeVisible({ timeout: 3_000 });
-    }
-
-    // Wait for check to complete. The orchestrator's `/api/updates/check`
-    // does sequential HTTPS handshakes against ghcr.io and registry-1.docker.io
-    // for each of the 4 tracked images, plus this test injects a 1s route
-    // delay above. From inside nested DinD a single cold TLS handshake to
-    // these registries can take 15-20s, so 45s gives realistic headroom.
-    await expect(btn).toBeVisible({ timeout: 45_000 });
+    await aside.getByRole('button', { name: 'Prune dangling images' }).click();
+    await expect(aside.getByRole('status').filter({ hasText: '0 removed' })).toBeVisible({ timeout: 10_000 });
+    await expect(aside.getByRole('button', { name: 'Prune dangling images' })).toBeEnabled();
   });
 
   test('"Prune dangling images" is disabled while pruning', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-    const pruneBtn = aside.getByText('Prune dangling images');
-    await expect(pruneBtn).toBeVisible({ timeout: 10_000 });
+    await stubPrune(page, 1500);
+    await openSystem(page);
+    const prune = page.locator('aside').getByRole('button', { name: 'Prune dangling images' });
+    await prune.click();
+    await expect(prune).toBeDisabled({ timeout: 3_000 });
+    await expect(prune).toBeEnabled({ timeout: 15_000 });
+  });
 
-    // Intercept the prune API to add a delay so we can observe the disabled state
-    // Use mock response to prevent actually deleting the worker image
-    await page.route('**/api/updates/prune', async (route) => {
-      await new Promise((r) => setTimeout(r, 1000));
-      await route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ imagesDeleted: 0, spaceReclaimed: 0 }),
-      });
+  test('the reconnecting overlay is not shown under normal operation', async ({ page }) => {
+    await openSystem(page);
+    await expect(page.locator('aside').getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('aside').getByText('Reconnecting...')).toHaveCount(0);
+  });
+
+  test('the System tab stays active across reloads', async ({ page }) => {
+    await openSystem(page);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(sidebarTab(page, 'system')).toHaveAttribute('aria-current', 'true', { timeout: 15_000 });
+    await expect(page.locator('aside').getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
+  });
+
+  test.describe('Stubbed update status', () => {
+    test('an up-to-date image shows its digest and an up-to-date check', async ({ page }) => {
+      await stubUpdates(page, mixedStatus());
+      await openSystem(page);
+      const row = page.locator('aside dt:has-text("orchestrator") + dd');
+      await expect(row.locator('span.font-mono')).toHaveText('111111111111');
+      await expect(row.locator('[aria-label="Up to date"]')).toBeVisible();
     });
 
-    await pruneBtn.click();
+    test('an image with an update shows old → new digests and its own Update button', async ({ page }) => {
+      await stubUpdates(page, mixedStatus());
+      await openSystem(page);
+      const aside = page.locator('aside');
+      const row = aside.locator('dt:has-text("worker") + dd');
+      await expect(row.locator('span.font-mono')).toHaveText('222222222222 → 333333333333');
+      await expect(row.getByRole('button', { name: 'Update worker' })).toBeVisible();
+      // Only images with an update get one.
+      await expect(aside.getByRole('button', { name: /^Update (orchestrator|traefik)$/ })).toHaveCount(0);
+      await expect(aside.getByRole('button', { name: 'Update all', exact: true })).toBeVisible();
+      await expect(aside.getByRole('button', { name: 'Update All', exact: true })).toHaveCount(0);
+    });
 
-    // Button should show "Pruning..." text while in progress
-    await expect(aside.getByText('Pruning...')).toBeVisible({ timeout: 3_000 });
+    test('a failed image check shows an error badge with the reason', async ({ page }) => {
+      await stubUpdates(page, mixedStatus());
+      await openSystem(page);
+      const badge = page.locator('aside dt:has-text("traefik") + dd').getByText('error', { exact: true });
+      await expect(badge).toBeVisible();
+      await expect(badge).toHaveAttribute('title', 'registry unreachable');
+    });
 
-    // Wait for prune to complete
-    await expect(aside.getByText('Prune dangling images')).toBeVisible({ timeout: 15_000 });
-  });
+    test('Update <image> pulls only that image and shows apply errors', async ({ page }) => {
+      await stubUpdates(page, mixedStatus());
+      let body: unknown = null;
+      await page.route('**/api/updates/apply', async (route) => {
+        body = route.request().postDataJSON();
+        await new Promise((r) => setTimeout(r, 1000));
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ orchestratorPulled: false, workerPulled: false, traefikPulled: false, orchestratorRestarting: false, errors: ['pull access denied'] }),
+        });
+      });
 
-  test('reconnecting overlay is not shown under normal operation', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
+      await openSystem(page);
+      const aside = page.locator('aside');
+      const update = aside.getByRole('button', { name: 'Update worker' });
+      await update.click();
+      await expect(update).toBeDisabled({ timeout: 3_000 });
+      await expect.poll(() => body).toEqual({ images: ['worker'] });
+      await expect(aside.getByRole('alert').filter({ hasText: 'pull access denied' })).toBeVisible({ timeout: 10_000 });
+    });
 
-    // Wait for images section to load
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
+    test('"Check for updates" runs a check and is disabled meanwhile', async ({ page }) => {
+      await stubUpdates(page, mixedStatus());
+      let checks = 0;
+      await page.route('**/api/updates/check', async (route) => {
+        checks++;
+        await new Promise((r) => setTimeout(r, 1000));
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mixedStatus()) });
+      });
 
-    // The "Reconnecting..." overlay should not be visible during normal operation
-    await expect(aside.getByText('Reconnecting...')).toBeHidden();
-  });
+      await openSystem(page);
+      const aside = page.locator('aside');
+      await expect(aside.getByRole('button', { name: 'Re-check' })).toHaveCount(0);
+      const check = aside.getByRole('button', { name: 'Check for updates' });
+      await check.click();
+      await expect(check).toBeDisabled({ timeout: 3_000 });
+      await expect.poll(() => checks).toBe(1);
+      await expect(check).toBeEnabled({ timeout: 10_000 });
+    });
 
-  test('image rows and prune button are inside the sidebar', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
+    test('without updates there is no Update all and no per-image Update button', async ({ page }) => {
+      await stubUpdates(page, {
+        orchestrator: image('agentor-orchestrator:latest'),
+        worker: image('agentor-worker:latest'),
+        traefik: image('traefik:v3'),
+        isProductionMode: true,
+      });
+      await openSystem(page);
+      const aside = page.locator('aside');
+      await expect(aside.locator('[aria-label="Up to date"]')).toHaveCount(3);
+      await expect(aside.getByRole('button', { name: /^Update/ })).toHaveCount(0);
+      await expect(aside.getByRole('button', { name: 'Check for updates' })).toBeVisible();
+    });
 
-    // Traefik image name should appear within the sidebar
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // The prune button should also be within the sidebar
-    await expect(aside.getByText('Prune dangling images')).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('all four images render a row', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // Wait for images section to load
-    await expect(aside.getByText('Prune dangling images')).toBeVisible({ timeout: 10_000 });
-
-    // All 3 images should always render a row (both dev and prod mode)
-    for (const key of ['orchestrator', 'worker', 'traefik']) {
-      await expect(aside.getByText(key, { exact: true })).toBeVisible();
-    }
-  });
-
-  test('traefik image shows a green checkmark when up to date in production mode', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // Wait for the traefik row to load
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Check if production mode (checkmark only shown in production mode)
-    const status = await page.evaluate(() => fetch('/api/updates').then(r => r.json()));
-    test.skip(!status.isProductionMode, 'Green checkmark only shows in production mode');
-    test.skip(status.traefik?.updateAvailable === true, 'Traefik has an update available — checkmark not shown');
-
-    // In production mode with no update available, a green checkmark should display
-    // Use adjacent sibling selector: the digest div follows the name span in the grid
-    const checkmark = aside.locator('span.font-medium:has-text("traefik") + div span:has-text("✓")');
-    await expect(checkmark).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('traefik image row shows a truncated digest hash', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // Wait for traefik row to load
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // The digest is shown in a font-mono span adjacent to the name span in the grid.
-    // Either a single 12-char hex hash (up to date) or "hash1 → hash2" (update available).
-    const digestSpan = aside.locator('span.font-medium:has-text("traefik") + div span.font-mono');
-    await expect(digestSpan).toBeVisible({ timeout: 10_000 });
-
-    const digestText = await digestSpan.textContent();
-    expect(digestText).toBeTruthy();
-    // Match either "abcdef012345" or "abcdef012345 → abcdef012345"
-    expect(digestText!.trim()).toMatch(/^[0-9a-f]{12}(\s*→\s*[0-9a-f]{12})?$/);
-  });
-
-  test('"Update All" visibility depends on available updates', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // Wait for images section to load
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Check the actual update status from the API
-    const status = await page.evaluate(() => fetch('/api/updates').then(r => r.json()));
-    const hasUpdates = Object.values(status).some(
-      (v: any) => v && typeof v === 'object' && v.updateAvailable
-    );
-
-    if (hasUpdates) {
-      // When updates are available, "Update All" should be visible
-      await expect(aside.getByText('Update All')).toBeVisible();
-    } else {
-      // When no updates are available, "Update All" should be hidden
-      await expect(aside.getByText('Update All')).toBeHidden();
-    }
-  });
-
-  test('per-image "Update" buttons match available updates', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const aside = page.locator('aside');
-
-    // Wait for images section to load
-    await expect(aside.getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Check the actual update status from the API
-    const status = await page.evaluate(() => fetch('/api/updates').then(r => r.json()));
-    const updatableCount = Object.values(status).filter(
-      (v: any) => v && typeof v === 'object' && v.updateAvailable
-    ).length;
-
-    // The number of per-image Update buttons (excluding "Update All") should match
-    const updateBtns = aside.locator('button').filter({ hasText: /^Update$/ });
-    await expect(updateBtns).toHaveCount(updatableCount);
-  });
-
-  test('active tab persists across reload', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-
-    // Verify System tab content is visible
-    await expect(page.locator('aside').getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Reload the page
-    await page.reload({ waitUntil: 'networkidle' });
-    await page.waitForSelector('text=Agentor', { timeout: 15_000 });
-
-    // System tab content should still be visible after reload (traefik image name)
-    await expect(page.locator('aside').getByText('traefik', { exact: true })).toBeVisible({ timeout: 10_000 });
+    test('outside production mode only digests and Prune are shown', async ({ page }) => {
+      await stubUpdates(page, {
+        orchestrator: image('agentor-orchestrator:latest'),
+        worker: image('agentor-worker:latest', { updateAvailable: true, remoteDigest: digest('b') }),
+        traefik: null,
+        isProductionMode: false,
+      });
+      await openSystem(page);
+      const aside = page.locator('aside');
+      await expect(aside.getByText('worker', { exact: true })).toBeVisible();
+      // A null image (e.g. Traefik in external mode) has no row.
+      await expect(aside.getByText('traefik', { exact: true })).toHaveCount(0);
+      await expect(aside.getByRole('button', { name: 'Check for updates' })).toHaveCount(0);
+      await expect(aside.getByRole('button', { name: /^Update/ })).toHaveCount(0);
+      await expect(aside.locator('[aria-label="Up to date"]')).toHaveCount(0);
+      await expect(aside.getByRole('button', { name: 'Prune dangling images' })).toBeVisible();
+    });
   });
 });

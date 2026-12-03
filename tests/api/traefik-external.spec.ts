@@ -5,7 +5,7 @@ import { createWorker, cleanupWorker, uniquePort } from '../helpers/worker-lifec
 
 // TRAEFIK_MODE=external: the orchestrator runs behind a reverse proxy it does
 // not manage. Domain mappings must still be accepted and written to
-// traefik-config.yml for that proxy, but the orchestrator must never start
+// traefik/traefik-config.yml for that proxy, but the orchestrator must never start
 // its own Traefik (which would fight the proxy for 80/443).
 //
 // Needs the `external` stack variant (tests/docker/variants/external.yml):
@@ -21,8 +21,10 @@ function traefikContainers(): string[] {
   return docker('ps', '-aq', '--filter', 'label=agentor.managed=traefik').split('\n').filter(Boolean);
 }
 
+// The dynamic config lives in <DATA_DIR>/traefik/, the only part of the data
+// directory a proxy needs (and the only part the managed Traefik mounts).
 function traefikConfig(): string {
-  return docker('exec', 'agentor-orchestrator', 'cat', '/data/traefik-config.yml');
+  return docker('exec', 'agentor-orchestrator', 'cat', '/data/traefik/traefik-config.yml');
 }
 
 test.describe.serial('Traefik external mode', () => {
@@ -75,6 +77,21 @@ test.describe.serial('Traefik external mode', () => {
     expect(del.status).toBe(200);
     await expect.poll(() => traefikConfig(), { timeout: 15_000 }).not.toContain(`${subdomain}.docker.localhost`);
     expect(traefikContainers()).toEqual([]);
+  });
+
+  test('the public URL host is reserved like the dashboard host', async ({ request }) => {
+    // BETTER_AUTH_URL=https://agentor.docker.localhost: the external proxy
+    // serves the dashboard there, so no mapping may claim it — exactly or via a
+    // bare-domain wildcard on docker.localhost.
+    const api = new ApiClient(request);
+    for (const item of [{ subdomain: 'agentor' }, { subdomain: '', wildcard: true }]) {
+      const { status, body } = await api.createDomainMapping({
+        baseDomain: 'docker.localhost', protocol: 'https', workerId: containerId, internalPort: uniquePort(), ...item,
+      });
+      expect(status, JSON.stringify(item)).toBe(409);
+      expect(body.statusMessage).toContain('agentor.docker.localhost');
+    }
+    expect(traefikConfig()).not.toContain('agentor.docker.localhost');
   });
 
   test('a Traefik left over from managed mode is removed on the next apply', async ({ request }) => {

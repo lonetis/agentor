@@ -32,8 +32,7 @@ function imageName(fullName: string): string {
   return segments[segments.length - 1]!;
 }
 
-// Pair each image with its update key once per render (instead of recomputing
-// the identity compare three times per row in the template).
+// Pair each image with its update key once per render.
 const imageList = computed<{ info: ImageUpdateInfo; key: UpdatableImage }[]>(() =>
   ([
     ['orchestrator', status.value?.orchestrator],
@@ -41,132 +40,118 @@ const imageList = computed<{ info: ImageUpdateInfo; key: UpdatableImage }[]>(() 
     ['traefik', status.value?.traefik],
   ] as const)
     .filter((pair): pair is [UpdatableImage, ImageUpdateInfo] => !!pair[1])
-    .map(([key, info]) => ({ info, key }))
+    .map(([key, info]) => ({ info, key })),
 );
 
 const anyApplyingImage = computed(() => applyingImages.value.size > 0);
+const busy = computed(() => isApplying.value || anyApplyingImage.value || isChecking.value);
 </script>
 
 <template>
   <div>
-    <!-- Restarting overlay -->
+    <!-- Orchestrator restarting with the new image -->
     <div
       v-if="isRestarting"
       role="status"
-      class="rounded-lg bg-blue-50 dark:bg-blue-950 border border-blue-200 dark:border-blue-800 p-3 text-center"
+      class="rounded-lg border border-primary/30 bg-primary/10 p-3 text-center"
     >
-      <div class="flex items-center justify-center gap-2 text-blue-700 dark:text-blue-300 text-sm font-medium">
-        <UIcon name="i-lucide-loader-circle" class="size-4 animate-spin" />
+      <div class="flex items-center justify-center gap-2 text-sm font-medium text-primary">
+        <UIcon name="i-lucide-loader-circle" class="size-4 animate-spin motion-reduce:animate-none" />
         Reconnecting...
       </div>
-      <p class="text-xs text-blue-600 dark:text-blue-400 mt-1">Orchestrator is restarting with the new image.</p>
+      <p class="mt-1 text-xs text-muted">Orchestrator is restarting with the new image.</p>
     </div>
 
     <template v-else>
-      <!-- Image list (grid: name column auto-sizes, hash column left-aligned) -->
-      <div class="grid gap-x-3 gap-y-1.5 text-xs items-center" style="grid-template-columns: auto 1fr">
+      <div v-if="!status" class="space-y-2" aria-busy="true">
+        <span class="sr-only">Loading...</span>
+        <USkeleton v-for="n in 3" :key="n" class="h-5 w-full" />
+      </div>
+
+      <!-- Image list -->
+      <dl v-else class="grid items-center gap-x-3 gap-y-2 text-xs" style="grid-template-columns: auto minmax(0, 1fr)">
         <template v-for="{ info, key } in imageList" :key="info.name">
-          <span class="font-medium text-gray-600 dark:text-gray-400">{{ imageName(info.name) }}</span>
-          <div class="flex items-center gap-1.5">
+          <dt class="font-medium text-toned" :title="info.name">{{ imageName(info.name) }}</dt>
+          <dd class="flex min-w-0 items-center gap-1.5">
             <template v-if="isProductionMode && info.updateAvailable">
-              <div class="w-1.5 h-1.5 rounded-full bg-amber-500 motion-safe:animate-pulse flex-shrink-0" />
-              <span class="text-amber-600 dark:text-amber-400 font-mono text-[10px]">
-                {{ shortDigest(info.localDigest) }} &rarr; {{ shortDigest(info.remoteDigest) }}
+              <span class="size-1.5 shrink-0 rounded-full bg-warning motion-safe:animate-pulse" aria-hidden="true" />
+              <span class="min-w-0 truncate font-mono text-warning" :title="`${info.localDigest} → ${info.remoteDigest}`">
+                {{ shortDigest(info.localDigest) }} → {{ shortDigest(info.remoteDigest) }}
               </span>
-              <button
-                class="ml-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-200 dark:bg-amber-800 text-amber-800 dark:text-amber-200 hover:bg-amber-300 dark:hover:bg-amber-700 disabled:opacity-50"
-                :disabled="isApplying || anyApplyingImage || isChecking"
+              <UButton
+                size="xs"
+                color="warning"
+                variant="soft"
+                class="ms-auto shrink-0"
+                :aria-label="`Update ${imageName(info.name)}`"
+                :loading="applyingImages.has(key)"
+                :disabled="busy && !applyingImages.has(key)"
                 @click="applyImage(key)"
               >
-                <template v-if="applyingImages.has(key)">...</template>
-                <template v-else>Update</template>
-              </button>
+                Update
+              </UButton>
             </template>
-            <template v-else-if="info.error">
-              <span class="text-red-500 text-[10px]" :title="info.error">error</span>
-            </template>
+            <UBadge v-else-if="info.error" color="error" variant="subtle" size="sm" :title="info.error">error</UBadge>
             <template v-else-if="info.localDigest">
-              <span class="text-gray-400 dark:text-gray-500 font-mono text-[10px]">{{ shortDigest(info.localDigest) }}</span>
-              <span
+              <span class="font-mono text-muted" :title="info.localDigest">{{ shortDigest(info.localDigest) }}</span>
+              <UIcon
                 v-if="isProductionMode"
-                class="text-green-600 dark:text-green-500 text-[10px]"
-              >&#10003;</span>
+                name="i-lucide-check"
+                class="size-3.5 text-success"
+                role="img"
+                aria-label="Up to date"
+              />
             </template>
-            <template v-else>
-              <span class="text-gray-400 dark:text-gray-600 text-[10px] italic">not found</span>
-            </template>
-          </div>
+            <span v-else class="italic text-dimmed">not found</span>
+          </dd>
         </template>
-      </div>
+      </dl>
 
-      <!-- No images loaded yet -->
-      <div v-if="imageList.length === 0 && !status" class="text-[10px] text-gray-400 dark:text-gray-600 italic">
-        Loading...
-      </div>
-
-      <!-- Error messages -->
-      <div v-if="applyErrors.length > 0" class="mt-2">
-        <p
-          v-for="(err, i) in applyErrors"
-          :key="i"
-          role="alert"
-          class="text-xs text-red-600 dark:text-red-400"
-        >
-          {{ err }}
+      <div v-if="applyErrors.length > 0" class="mt-2 space-y-1">
+        <p v-for="(err, i) in applyErrors" :key="i" role="alert" class="flex items-start gap-1.5 text-xs text-error">
+          <UIcon name="i-lucide-circle-alert" class="mt-px size-3.5 shrink-0" />
+          <span>{{ err }}</span>
         </p>
       </div>
 
-      <!-- Production mode: update actions -->
-      <div v-if="isProductionMode && updatesAvailable > 0" class="mt-2 flex gap-2">
+      <!-- Actions -->
+      <div v-if="status" class="mt-3 flex flex-wrap items-center gap-1.5 border-t border-default pt-3">
         <UButton
+          v-if="isProductionMode && updatesAvailable > 0"
           size="xs"
-          color="warning"
+          icon="i-lucide-download"
           :loading="isApplying"
           :disabled="isChecking || anyApplyingImage"
           @click="applyUpdates"
         >
-          Update All
+          Update all
+        </UButton>
+        <UButton
+          v-if="isProductionMode"
+          size="xs"
+          color="neutral"
+          variant="soft"
+          icon="i-lucide-refresh-cw"
+          :loading="isChecking"
+          :disabled="isApplying || anyApplyingImage"
+          @click="checkNow"
+        >
+          Check for updates
         </UButton>
         <UButton
           size="xs"
           color="neutral"
           variant="ghost"
-          :loading="isChecking"
+          icon="i-lucide-trash-2"
+          :loading="isPruning"
           :disabled="isApplying || anyApplyingImage"
-          @click="checkNow"
-        >
-          Re-check
-        </UButton>
-      </div>
-
-      <!-- Actions (separator + interactive rows) -->
-      <div v-if="status" class="mt-2.5 pt-2.5 border-t border-gray-200 dark:border-gray-700/50 -mx-3 px-1.5 space-y-0.5">
-        <!-- Check for updates (production only, when up to date) -->
-        <button
-          v-if="isProductionMode && updatesAvailable === 0"
-          class="system-card-link disabled:opacity-50"
-          :disabled="isChecking"
-          @click="checkNow"
-        >
-          <UIcon name="i-lucide-refresh-cw" class="size-3.5 flex-shrink-0" :class="{ 'animate-spin': isChecking }" />
-          {{ isChecking ? 'Checking...' : 'Check for updates' }}
-        </button>
-
-        <!-- Prune dangling images -->
-        <button
-          class="system-card-link disabled:opacity-50"
-          :disabled="isPruning || isApplying || anyApplyingImage"
           @click="pruneImages"
         >
-          <UIcon name="i-lucide-trash-2" class="size-3.5 flex-shrink-0" />
-          {{ isPruning ? 'Pruning...' : 'Prune dangling images' }}
-          <span
-            v-if="lastPruneResult"
-            class="ml-auto text-[10px] text-gray-400 dark:text-gray-500 font-normal"
-          >
-            {{ lastPruneResult.imagesDeleted }} removed
-          </span>
-        </button>
+          Prune dangling images
+        </UButton>
+        <span v-if="lastPruneResult" class="text-xs text-muted" role="status">
+          {{ lastPruneResult.imagesDeleted }} removed
+        </span>
       </div>
     </template>
   </div>

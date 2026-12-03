@@ -129,17 +129,25 @@ test.describe('MCP OAuth in the browser', () => {
       await page.goto('/');
       await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
       await page.getByRole('button', { name: 'Account settings' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Account settings' });
+      await dialog.getByRole('tab', { name: 'MCP access', exact: true }).click();
 
       const section = page.getByTestId('account-mcp');
       await expect(section).toBeVisible();
       await expect(section.getByTestId('mcp-url')).toHaveText(/\/mcp$/);
+      await expect(section.getByTestId('mcp-setup-command')).toContainText('claude mcp add --transport http agentor');
       const app = section.getByTestId('mcp-app');
       await expect(app).toHaveCount(1);
       await expect(app).toContainText('Agentor test client');
 
+      // Revoke asks in the confirm dialog; Cancel keeps the app.
+      const confirm = page.getByTestId('confirm-dialog');
       await app.getByTestId('mcp-app-revoke').click();
-      await expect(app.getByTestId('mcp-app-revoke')).toHaveText('Confirm revoke');
+      await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(confirm).toBeHidden();
+      await expect(app).toHaveCount(1);
       await app.getByTestId('mcp-app-revoke').click();
+      await confirm.getByRole('button', { name: 'Revoke', exact: true }).click();
       await expect(section.getByTestId('mcp-apps-empty')).toBeVisible();
 
       const { body } = await new ApiClient(session).listAuthorizedApps();

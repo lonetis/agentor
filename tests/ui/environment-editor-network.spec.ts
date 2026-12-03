@@ -1,13 +1,14 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard, openEnvironmentsModal } from '../helpers/ui-helpers';
+import { goToDashboard } from '../helpers/ui-helpers';
 
 /**
  * Opens the environment editor "New" form inside the environments modal.
  */
 async function openNewEnvironmentEditor(page: import('@playwright/test').Page) {
   await goToDashboard(page);
-  await openEnvironmentsModal(page);
-  const dialog = page.locator('[role="dialog"]');
+  await page.getByRole('button', { name: 'Environments', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Environments' });
+  await expect(dialog).toBeVisible({ timeout: 10_000 });
   await dialog.getByRole('button', { name: 'New', exact: true }).click();
   // Wait for the editor to render — Network Access fieldset is always present
   await expect(dialog.locator('legend:has-text("Network Access")')).toBeVisible({ timeout: 10_000 });
@@ -64,16 +65,15 @@ test.describe('Environment Editor — Network Mode', () => {
 
     await selectNetworkMode(dialog, 'Custom');
 
-    // Allowed domains label should be visible (exact — the read-only worker
-    // env-var list also mentions "allowed domains" in a description).
-    await expect(dialog.getByText('Allowed domains', { exact: true })).toBeVisible({ timeout: 10_000 });
-    // The textarea with wildcard placeholder should appear
-    const textarea = dialog.locator('textarea').filter({ has: dialog.page().locator(':scope') });
-    // Just check the Allowed domains label and a textarea is visible after switching
-    const textareas = dialog.locator('textarea');
-    const count = await textareas.count();
-    // Should have at least 2 textareas now (allowed domains + setup script at the bottom)
-    expect(count).toBeGreaterThanOrEqual(2);
+    // The allow-list textarea is named by its label and accepts one domain per line.
+    const domains = dialog.getByRole('textbox', { name: 'Allowed domains', exact: true });
+    await expect(domains).toBeVisible({ timeout: 10_000 });
+    await domains.fill('*.example.com\napi.myservice.com');
+    await expect(domains).toHaveValue('*.example.com\napi.myservice.com');
+
+    // Switching away hides it again.
+    await selectNetworkMode(dialog, 'Full');
+    await expect(domains).toHaveCount(0);
   });
 
   test('Custom mode shows Include package manager domains checkbox', async ({ page }) => {
@@ -169,8 +169,9 @@ test.describe('Environment Editor — Network Mode', () => {
     await expect(pmDomainsBtn).toBeHidden();
 
     // Check the "Also include package manager domains" checkbox
-    const pmCheckbox = dialog.getByText('Also include package manager domains');
+    const pmCheckbox = dialog.getByRole('checkbox', { name: 'Also include package manager domains' });
     await pmCheckbox.click();
+    await expect(pmCheckbox).toHaveAttribute('aria-checked', 'true');
 
     // Now the package manager domains viewer should appear
     await expect(pmDomainsBtn).toBeVisible({ timeout: 10_000 });

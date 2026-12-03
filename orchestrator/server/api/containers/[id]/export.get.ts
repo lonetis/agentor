@@ -35,21 +35,31 @@ export default defineEventHandler(async (event) => {
   // Default to including the full filesystem snapshot (the user-chosen behavior).
   const includeRootfs = q.includeRootfs !== 'false' && q.includeRootfs !== '0';
 
-  // Materialise the bundle before streaming — a bad-state worker throws a 409
-  // here (mapped from the manager's statusCode-tagged error) rather than a 500.
-  let stream: Awaited<ReturnType<typeof mgr.exportWorker>>['stream'];
+  // The bundle is materialised before streaming (minutes for a large rootfs).
+  // A client that disconnects meanwhile aborts that work and its temp files;
+  // listen BEFORE starting it — the connection may close at any point.
+  const aborted = new AbortController();
+  let stream: Awaited<ReturnType<typeof mgr.exportWorker>>['stream'] | undefined;
+  event.node.res.on('close', () => {
+    if (event.node.res.writableEnded) return;
+    aborted.abort();
+    // Destroying the bundle stream fires its cleanup of the temp dir.
+    stream?.destroy();
+  });
+
+  // A bad-state worker throws a 409 here (mapped from the manager's
+  // statusCode-tagged error) rather than a 500.
   let filename: string;
   try {
-    ({ stream, filename } = await mgr.exportWorker(id, { includeRootfs }));
+    ({ stream, filename } = await mgr.exportWorker(id, { includeRootfs, signal: aborted.signal }));
   } catch (err) {
+    if (aborted.signal.aborted) return; // nobody is listening any more
     rethrowAsHttpError(err);
   }
-
-  // If the client disconnects before the bundle is fully sent, destroy the
-  // stream so its 'close' handler fires and the temp dir is cleaned up.
-  event.node.res.on('close', () => {
-    if (!event.node.res.writableEnded) stream.destroy();
-  });
+  if (aborted.signal.aborted) {
+    stream.destroy();
+    return;
+  }
 
   setResponseHeaders(event, {
     'Content-Type': 'application/x-tar',

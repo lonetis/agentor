@@ -1,245 +1,333 @@
 <script setup lang="ts">
-import type { GitProviderInfo, MountConfig, RepoConfig, CreateContainerRequest } from '~/types';
+import type { ContainerInfo, CreateContainerRequest, WorkerConfigDraft } from '~/types';
 import { useDialogLabel } from '~/composables/useDialogLabel';
+import { uploadWithProgress, UploadError } from '~/utils/xhr-upload';
 
-const props = defineProps<{
-  gitProviders: GitProviderInfo[];
-}>();
+// "New Worker": configure and create a worker, or restore one from an export
+// bundle ("Import from bundle"). The modal performs the request itself and
+// reports the new worker; the dashboard then opens its terminal.
+const open = defineModel<boolean>('open', { default: false });
 
 const emit = defineEmits<{
-  create: [request: CreateContainerRequest];
+  created: [container: ContainerInfo];
+  imported: [container: ContainerInfo];
   manageEnvironments: [];
-  manageInitScripts: [];
+  manageSshKeys: [];
   'after:leave': [];
 }>();
 
-const open = defineModel<boolean>('open', { default: false });
-
 const { titleId, content: dialogContent } = useDialogLabel();
-// The repo / mount lists are labelled groups rather than UFormFields: a
-// UFormField shares one id across every control inside it, so a mount row's
-// "ro" label would focus the first Host path input instead of its checkbox.
-const reposLabelId = useId();
-const mountsLabelId = useId();
+const { defaultEnvironmentId, refresh: refreshEnvironments } = useEnvironments();
+const { createContainer, refresh: refreshContainers } = useContainers();
 
-const { environments, defaultEnvironmentId } = useEnvironments();
+type Mode = 'create' | 'import';
+const mode = ref<Mode>('create');
 
-// Stable per-row keys: each RepoInput keeps its own branch / create state, so a
-// row must stay bound to the same component when an earlier row is removed.
-const repoKeys = ref<number[]>([]);
-let nextRepoKey = 0;
+// ─── Create ──────────────────────────────────────────────────────────────
+function emptyDraft(): WorkerConfigDraft {
+  return {
+    displayName: '',
+    environmentId: defaultEnvironmentId.value,
+    repos: [],
+    mounts: [],
+    setupScript: '',
+    initScript: '',
+    sshKeyIds: [],
+    gitSigningKeyId: null,
+  };
+}
 
+const draft = reactive<WorkerConfigDraft>(emptyDraft());
 const generatedName = ref('');
+const creating = ref(false);
+const createError = ref('');
 
-// Pre-select the built-in default environment once the list resolves — its id
-// is a derived UUID, not known until the environments load.
+// The default environment's id is only known once the list has loaded.
 watch(defaultEnvironmentId, (id) => {
-  if (id && !form.environmentId) form.environmentId = id;
+  if (id && !draft.environmentId) draft.environmentId = id;
 }, { immediate: true });
 
 watch(open, async (isOpen) => {
-  if (isOpen) {
-    // Repo rows refetch their provider's list on first use after opening.
-    useGitRepos().invalidate();
+  if (!isOpen) return;
+  createError.value = '';
+  // Repo rows refetch their provider's list on first use after opening.
+  useGitRepos().invalidate();
+  void refreshEnvironments();
+  try {
     const { displayName } = await $fetch<{ displayName: string }>('/api/containers/generate-name');
     generatedName.value = displayName;
+  } catch (err) {
+    // Not fatal: without a suggestion the server generates the name itself.
+    console.warn('[new-worker] Could not fetch a name suggestion:', err);
+    generatedName.value = '';
   }
 });
 
-const form = reactive({
-  displayName: '',
-  environmentId: '',
-  repos: [] as RepoConfig[],
-  mounts: [] as MountConfig[],
-  initScript: '',
-});
+const nameValid = computed(() => draft.displayName.trim().length <= 100);
 
-const { initScripts } = useInitScripts();
-
-const { selectedPreset, presetOptions } = useInitScriptSync(
-  initScripts,
-  toRef(form, 'initScript'),
-);
-
-const environmentOptions = computed(() =>
-  environments.value.map((e) => ({ label: e.name, value: e.id })),
-);
-
-const defaultProvider = computed(() => props.gitProviders[0]?.id || 'github');
-
-function addRepo() {
-  form.repos.push({ provider: defaultProvider.value, url: '', branch: '' });
-  repoKeys.value.push(nextRepoKey++);
-}
-
-function removeRepo(idx: number) {
-  form.repos.splice(idx, 1);
-  repoKeys.value.splice(idx, 1);
-}
-
-function addMount() {
-  form.mounts.push({ source: '', target: '', readOnly: false });
-}
-
-function removeMount(idx: number) {
-  form.mounts.splice(idx, 1);
-}
-
-function submit() {
-  // The internal worker identity is a UUID v4 minted server-side; the form only
-  // collects the editable, free-form display name. Send the suggested name when
-  // the user leaves the field blank so the worker keeps the friendly label they
-  // saw in the placeholder.
-  const customName = form.displayName.trim();
-  const request: CreateContainerRequest = {
-    displayName: customName || generatedName.value,
-  };
-  if (form.environmentId) request.environmentId = form.environmentId;
-  const validRepos = form.repos.filter((r) => r.url);
-  if (validRepos.length > 0) {
-    request.repos = validRepos.map((r) => ({
-      provider: r.provider,
-      url: r.url,
-      ...(r.branch ? { branch: r.branch } : {}),
-    }));
+function buildRequest(): CreateContainerRequest {
+  // The worker's identity is a UUID minted by the server; the form only sets
+  // the free-form label. Send the suggestion when the field is blank so the
+  // worker keeps the name the user saw in the placeholder.
+  const request: CreateContainerRequest = {};
+  const displayName = draft.displayName.trim() || generatedName.value;
+  if (displayName) request.displayName = displayName;
+  if (draft.environmentId) request.environmentId = draft.environmentId;
+  const repos = draft.repos
+    .filter((r) => r.url.trim())
+    .map((r) => ({ provider: r.provider, url: r.url.trim(), ...(r.branch?.trim() ? { branch: r.branch.trim() } : {}) }));
+  if (repos.length) request.repos = repos;
+  const mounts = draft.mounts
+    .filter((m) => m.source.trim() && m.target.trim())
+    .map((m) => ({ source: m.source.trim(), target: m.target.trim(), ...(m.readOnly ? { readOnly: true } : {}) }));
+  if (mounts.length) request.mounts = mounts;
+  if (draft.setupScript.trim()) request.setupScript = draft.setupScript.trim();
+  if (draft.initScript.trim()) request.initScript = draft.initScript.trim();
+  if (draft.sshKeyIds.length) {
+    request.sshKeyIds = [...draft.sshKeyIds];
+    if (draft.gitSigningKeyId && draft.sshKeyIds.includes(draft.gitSigningKeyId)) {
+      request.gitSigningKeyId = draft.gitSigningKeyId;
+    }
   }
-  if (form.mounts.length > 0) {
-    request.mounts = form.mounts.filter((m) => m.source && m.target);
+  return request;
+}
+
+async function create() {
+  if (creating.value || !nameValid.value) return;
+  creating.value = true;
+  createError.value = '';
+  try {
+    const container = await createContainer(buildRequest());
+    emit('created', container);
+    resetCreate();
+    open.value = false;
+  } catch (err) {
+    // Keep the form so the user can fix the problem (e.g. an invalid mount).
+    createError.value = fetchErrorMessage(err, 'The worker could not be created');
+  } finally {
+    creating.value = false;
   }
-  if (form.initScript.trim()) {
-    request.initScript = form.initScript;
+}
+
+function resetCreate() {
+  Object.assign(draft, emptyDraft());
+  generatedName.value = '';
+  createError.value = '';
+}
+
+// ─── Import from bundle ──────────────────────────────────────────────────
+const importFiles = ref<File[]>([]);
+const importName = ref('');
+const importNameId = useId();
+const importPhase = ref<'idle' | 'uploading' | 'restoring'>('idle');
+const uploaded = ref(0);
+const uploadTotal = ref(0);
+const importError = ref('');
+let importAbort: AbortController | null = null;
+
+const importFile = computed(() => importFiles.value[0] ?? null);
+const importing = computed(() => importPhase.value !== 'idle');
+const uploadPercent = computed(() => (uploadTotal.value > 0 ? Math.min(100, Math.round((uploaded.value / uploadTotal.value) * 100)) : 0));
+
+async function startImport() {
+  const file = importFile.value;
+  if (!file || importing.value) return;
+  importError.value = '';
+  uploaded.value = 0;
+  uploadTotal.value = file.size;
+  importPhase.value = 'uploading';
+  importAbort = new AbortController();
+
+  const name = importName.value.trim();
+  const query = name ? `?displayName=${encodeURIComponent(name)}` : '';
+  try {
+    // The bundle is the raw request body (application/x-tar): the browser
+    // streams the file, so a multi-GB export never sits in memory.
+    const container = await uploadWithProgress<ContainerInfo>(`/api/containers/import${query}`, {
+      body: file,
+      headers: { 'Content-Type': 'application/x-tar' },
+      signal: importAbort.signal,
+      onProgress: ({ loaded, total }) => {
+        uploaded.value = loaded;
+        if (total) uploadTotal.value = total;
+      },
+      // The server restores volumes and the filesystem after the upload.
+      onUploaded: () => { importPhase.value = 'restoring'; },
+    });
+    await refreshContainers();
+    emit('imported', container);
+    resetImport();
+    open.value = false;
+  } catch (err) {
+    importError.value = err instanceof UploadError && err.aborted
+      ? 'Import cancelled.'
+      : fetchErrorMessage(err, 'The bundle could not be imported');
+  } finally {
+    importPhase.value = 'idle';
+    importAbort = null;
   }
-  emit('create', request);
-  reset();
+}
+
+function cancelImportUpload() {
+  importAbort?.abort();
+}
+
+function resetImport() {
+  importFiles.value = [];
+  importName.value = '';
+  importError.value = '';
+  uploaded.value = 0;
+  uploadTotal.value = 0;
+}
+
+// ─── Modal ───────────────────────────────────────────────────────────────
+const busy = computed(() => creating.value || importing.value);
+
+const modeItems = computed(() => [
+  { label: 'Create', value: 'create', icon: 'i-lucide-plus', slot: 'create' as const, disabled: busy.value && mode.value !== 'create' },
+  { label: 'Import from bundle', value: 'import', icon: 'i-lucide-import', slot: 'import' as const, disabled: busy.value && mode.value !== 'import' },
+]);
+
+function cancel() {
+  if (importPhase.value === 'uploading') {
+    cancelImportUpload();
+    return;
+  }
+  if (mode.value === 'create') resetCreate();
+  else resetImport();
   open.value = false;
 }
 
-function reset() {
-  form.displayName = '';
-  form.environmentId = defaultEnvironmentId.value;
-  form.repos = [];
-  form.mounts = [];
-  form.initScript = '';
-  generatedName.value = '';
-  repoKeys.value = [];
+function onLeave() {
+  // Next time the modal opens on the create form; an unsent create draft is
+  // kept (closing to manage environments must not lose it).
+  mode.value = 'create';
+  importError.value = '';
+  emit('after:leave');
 }
 </script>
 
 <template>
   <UModal
     v-model:open="open"
+    :dismissible="!busy"
     :ui="{ content: 'sm:max-w-3xl modal-sheet' }"
     :content="dialogContent"
-    @after:leave="emit('after:leave')"
+    @after:leave="onLeave"
   >
     <template #content>
-      <div class="p-6 space-y-5 max-h-[90vh] overflow-y-auto modal-sheet-body">
-        <h2 :id="titleId" class="text-lg font-semibold text-gray-900 dark:text-white">New Worker</h2>
-
-        <UFormField label="Display name">
-          <UInput
-            v-model="form.displayName"
-            :placeholder="generatedName"
-            class="w-full"
-          />
-        </UFormField>
-
-        <UFormField label="Environment">
-          <div class="flex gap-2">
-            <USelect v-model="form.environmentId" :items="environmentOptions" class="flex-1" />
-            <UButton
-              size="sm"
-              color="neutral"
-              variant="outline"
-              @click="emit('manageEnvironments')"
-            >
-              Manage
-            </UButton>
-          </div>
-        </UFormField>
-
-        <div role="group" :aria-labelledby="reposLabelId">
-          <span :id="reposLabelId" class="block text-sm font-medium text-default">Repositories</span>
-          <div class="mt-1 space-y-2">
-            <RepoInput
-              v-for="(repo, idx) in form.repos"
-              :key="repoKeys[idx]"
-              :model-value="repo"
-              :providers="gitProviders"
-              @update:model-value="form.repos[idx] = $event"
-              @remove="removeRepo(idx)"
-            />
-          </div>
-          <UButton
-            size="xs"
-            variant="link"
-            class="mt-2"
-            @click="addRepo"
-          >
-            + Add repository
-          </UButton>
+      <div class="modal-sheet-body max-h-[90vh] overflow-y-auto px-6 pt-6">
+        <div class="mb-4">
+          <h2 :id="titleId" class="text-lg font-semibold text-highlighted">New Worker</h2>
+          <p class="mt-0.5 text-sm text-muted">Configure a new worker, or restore one from an export bundle.</p>
         </div>
 
-        <div role="group" :aria-labelledby="mountsLabelId">
-          <span :id="mountsLabelId" class="block text-sm font-medium text-default">Volume Mounts</span>
-          <div class="mt-1 space-y-2">
-            <MountInput
-              v-for="(mount, idx) in form.mounts"
-              :key="idx"
-              :model-value="mount"
-              @update:model-value="form.mounts[idx] = $event"
-              @remove="removeMount(idx)"
+        <UTabs
+          v-model="mode"
+          :items="modeItems"
+          variant="link"
+          size="sm"
+          :unmount-on-hide="false"
+          :ui="{ list: 'overflow-x-auto overflow-y-hidden', trigger: 'shrink-0', content: 'pt-5' }"
+        >
+          <template #create>
+            <WorkerConfigForm
+              v-model="draft"
+              :name-placeholder="generatedName || 'Worker name'"
+              compact
+              @manage-environments="emit('manageEnvironments')"
+              @manage-ssh-keys="emit('manageSshKeys')"
             />
-          </div>
-          <UButton
-            size="xs"
-            variant="link"
-            class="mt-2"
-            @click="addMount"
-          >
-            + Add mount
-          </UButton>
-        </div>
+            <p v-if="createError" role="alert" class="mt-4 rounded-md bg-error/10 px-3 py-2 text-sm text-error" data-testid="create-error">
+              {{ createError }}
+            </p>
+          </template>
 
-        <!-- The textarea sits outside the UFormField so the "Init Script" label
-             keeps naming the preset select (a UFormField hands its id to every
-             control inside it, the last one with an explicit id winning). -->
-        <div class="space-y-2">
-          <UFormField label="Init Script" hint="Script to run in tmux on startup">
-            <div class="flex gap-2">
-              <USelect v-model="selectedPreset" :items="presetOptions" class="flex-1" />
-              <UButton
-                size="sm"
-                color="neutral"
-                variant="outline"
-                @click="emit('manageInitScripts')"
-              >
-                Manage
-              </UButton>
+          <template #import>
+            <div class="space-y-4">
+              <p class="text-sm text-muted">
+                Restore a worker from an export bundle (<code class="font-mono">.tar</code>). A new worker is created with the
+                bundle's workspace, agent data, settings and port / domain mappings; its environment is reused or recreated.
+              </p>
+
+              <div>
+                <span class="mb-1.5 block text-sm font-medium text-highlighted">Export bundle</span>
+                <FileDropZone
+                  v-model="importFiles"
+                  :multiple="false"
+                  :folders="false"
+                  accept=".tar,application/x-tar,application/octet-stream"
+                  label="Choose an export bundle"
+                  title="Drop an export bundle (.tar) here"
+                  input-test-id="import-file"
+                  :disabled="importing"
+                />
+              </div>
+
+              <div>
+                <label :for="importNameId" class="mb-1.5 block text-sm font-medium text-highlighted">
+                  Display name <span class="font-normal text-muted">(optional)</span>
+                </label>
+                <UInput
+                  :id="importNameId"
+                  v-model="importName"
+                  class="w-full"
+                  placeholder="Defaults to the exported worker's name"
+                  :disabled="importing"
+                  data-testid="import-name"
+                />
+              </div>
+
+              <div v-if="importing" class="space-y-1.5" data-testid="import-progress">
+                <UProgress
+                  :model-value="importPhase === 'uploading' ? uploadPercent : null"
+                  size="sm"
+                  :aria-label="importPhase === 'uploading' ? 'Upload progress' : 'Restoring worker'"
+                />
+                <p class="text-xs text-muted" role="status">
+                  <template v-if="importPhase === 'uploading'">
+                    Uploading… {{ uploadPercent }}% ({{ formatBytes(uploaded) }} of {{ formatBytes(uploadTotal) }})
+                  </template>
+                  <template v-else>Upload complete — restoring the worker. This can take a few minutes for large bundles.</template>
+                </p>
+              </div>
+
+              <p v-if="importError" role="alert" class="rounded-md bg-error/10 px-3 py-2 text-sm text-error" data-testid="import-error">
+                {{ importError }}
+              </p>
             </div>
-          </UFormField>
-          <UTextarea
-            v-model="form.initScript"
-            :rows="3"
-            placeholder="#!/bin/bash&#10;# Script to run in tmux on startup"
-            aria-label="Init script content"
-            autocapitalize="off"
-            autocorrect="off"
-            spellcheck="false"
-            class="w-full font-mono text-xs"
-          />
-        </div>
+          </template>
+        </UTabs>
 
-        <div class="flex flex-wrap gap-3 pt-2 modal-sheet-footer">
-          <UButton class="flex-1" @click="submit">
+        <div class="modal-sheet-footer sticky bottom-0 z-10 -mx-6 mt-6 flex flex-wrap items-center gap-3 border-t border-default bg-default px-6 py-4">
+          <UButton
+            v-if="mode === 'create'"
+            class="flex-1 justify-center sm:flex-none"
+            icon="i-lucide-plus"
+            :loading="creating"
+            :disabled="!nameValid"
+            @click="create"
+          >
             Create
+          </UButton>
+          <UButton
+            v-else
+            class="flex-1 justify-center sm:flex-none"
+            icon="i-lucide-import"
+            :loading="importing"
+            :disabled="!importFile"
+            data-testid="import-submit"
+            @click="startImport"
+          >
+            Import
           </UButton>
           <UButton
             color="neutral"
             variant="outline"
-            @click="open = false; reset()"
+            :disabled="creating || importPhase === 'restoring'"
+            @click="cancel"
           >
-            Cancel
+            {{ importPhase === 'uploading' ? 'Cancel upload' : 'Cancel' }}
           </UButton>
         </div>
       </div>

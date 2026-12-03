@@ -1,7 +1,7 @@
 name: Refresh Docker Images
 
 # Daily cache-free rebuild of both images so unpinned dependencies pick up
-# current versions: the base images (ubuntu:24.04 / node:22-alpine), all apt
+# current versions: the base images (ubuntu:24.04 / node:26-alpine), all apt
 # packages, and the Claude / Codex / Antigravity CLIs. Nothing in the repo changes —
 # the same Dockerfiles simply resolve to newer upstream versions.
 #
@@ -95,7 +95,23 @@ jobs:
               code-server --version
               glab version
               command -v gh glab code docker dnsmasq microsocks x11vnc Xvfb maim xdotool /usr/sbin/sshd
+              # Rex is installed unpinned and the Rex gateway container runs it
+              # from this image: it must start (`rex version`, not --version).
+              rex version
+              # Agentor scripts: the CLI runs, install-hooks linked it and the
+              # environment loaders, and every shell script parses.
+              /opt/agentor/bin/agentor --help > /dev/null
+              [ "$(readlink -f "$(command -v agentor)")" = /opt/agentor/bin/agentor ]
+              [ "$(readlink -f /etc/profile.d/agentor.sh)" = /opt/agentor/lib/env-loader.sh ]
+              head -n 1 /etc/bash.bashrc | grep -qF /opt/agentor/lib/env-loader.sh
+              for f in /opt/agentor/bin/* /opt/agentor/boot.d/*.sh /opt/agentor/lib/*.sh /opt/agentor/agents/*/*.sh; do
+                if head -n 1 "$f" | grep -q python; then python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"; elif head -n 1 "$f" | grep -q node; then node --check "$f"; else bash -n "$f"; fi
+              done
             '
+          # The orchestrator re-runs install-hooks (as root) on the rootfs of an
+          # imported worker: it must stay idempotent on an image that has them.
+          docker run --rm --user root --entrypoint /opt/agentor/bin/install-hooks \
+            "$REGISTRY/$OWNER/agentor-worker:$TAG"
 
       # Requires the host Docker socket: the orchestrator resolves its storage
       # mode and reconciles workers through it at startup, and the socket path

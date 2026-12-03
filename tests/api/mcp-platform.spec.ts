@@ -8,7 +8,7 @@ import { callError, callJson, connectMcp, resultText, type McpConnection } from 
 
 /**
  * End-to-end: an agent drives the whole platform exclusively through MCP tools,
- * exactly as it would from Claude Code — configuration resources, a worker's
+ * exactly as it would from Claude Code — environments, SSH keys, a worker's
  * full lifecycle, command execution, terminal and desktop interaction, files,
  * mappings, apps, account, usage and (as admin) user management.
  */
@@ -17,6 +17,7 @@ test.describe.serial('MCP drives the platform end-to-end', () => {
 
   let mcp: McpConnection;
   let workerId: string;
+  let envId = '';
   const stamp = Date.now();
 
   test.beforeAll(async ({ request }) => {
@@ -25,47 +26,55 @@ test.describe.serial('MCP drives the platform end-to-end', () => {
 
   test.afterAll(async ({ request }) => {
     if (workerId) await cleanupWorker(request, workerId);
+    if (envId) await new ApiClient(request).deleteEnvironment(envId).catch(() => {});
     await mcp?.close();
   });
 
-  test('manages environments, capabilities, instructions and init scripts', async () => {
+  test('manages environments and SSH keys', async () => {
     const { client } = mcp;
-    const env = await callJson(client, 'create_environment', { name: `mcp-env-${stamp}`, networkMode: 'full', dockerEnabled: false, envVars: 'MCP_MARKER=1' });
-    expect(env).toMatchObject({ name: `mcp-env-${stamp}`, dockerEnabled: false });
-    expect(await callJson(client, 'update_environment', { id: env.id, name: `mcp-env-${stamp}-2`, memoryLimit: '2g' })).toMatchObject({ memoryLimit: '2g' });
-    expect(await callJson(client, 'get_environment', { id: env.id })).toMatchObject({ name: `mcp-env-${stamp}-2` });
-
-    const capability = await callJson(client, 'create_capability', {
-      name: `mcp-cap-${stamp}`,
-      content: `---\nname: mcp-cap-${stamp}\ndescription: test\n---\n# Test capability\n`,
+    // A lightweight environment (no Docker-in-Docker) the worker below runs in.
+    const env = await callJson(client, 'create_environment', {
+      name: `mcp-env-${stamp}`, networkMode: 'full', dockerEnabled: false, envVars: 'MCP_MARKER=1',
+      setupScript: 'echo "ENV_SETUP=$((20+1))" > /tmp/mcp-env-setup', platformAccess: 'self',
     });
-    const instruction = await callJson(client, 'create_instruction', { name: `mcp-ins-${stamp}`, content: '# Be concise' });
-    const script = await callJson(client, 'create_init_script', { name: `mcp-init-${stamp}`, content: '#!/bin/bash\necho ready' });
-    for (const [tool, id] of [['get_capability', capability.id], ['get_instruction', instruction.id], ['get_init_script', script.id]]) {
-      expect(await callJson(client, tool, { id })).toMatchObject({ id });
-    }
-    const names = (await callJson<{ name: string }[]>(client, 'list_capabilities')).map((c) => c.name);
-    expect(names).toContain(`mcp-cap-${stamp}`);
+    envId = env.id;
+    expect(env).toMatchObject({ name: `mcp-env-${stamp}`, dockerEnabled: false, platformAccess: 'self', builtIn: false });
+    expect(env).not.toHaveProperty('enabledCapabilityIds');
+    expect(await callJson(client, 'update_environment', { id: env.id, name: `mcp-env-${stamp}-2`, memoryLimit: '2g' })).toMatchObject({ memoryLimit: '2g' });
+    expect(await callJson(client, 'get_environment', { id: env.id })).toMatchObject({ name: `mcp-env-${stamp}-2`, platformAccess: 'self' });
+    const envs = await callJson<{ id: string; builtIn: boolean }[]>(client, 'list_environments');
+    expect(envs.map((e) => e.id)).toContain(env.id);
+    expect(envs.filter((e) => e.builtIn)).toHaveLength(1);
 
-    for (const [tool, id] of [
-      ['delete_capability', capability.id], ['delete_instruction', instruction.id],
-      ['delete_init_script', script.id], ['delete_environment', env.id],
-    ]) {
-      const result = await client.callTool({ name: tool, arguments: { id } }) as CallToolResult;
-      expect(result.isError, `${tool}: ${resultText(result)}`).toBeFalsy();
-    }
+    // SSH key pairs: generate, list (never with the private key), rename, delete.
+    const key = await callJson(client, 'create_account_ssh_key', { name: `mcp-key-${stamp}` });
+    expect(key).toMatchObject({ name: `mcp-key-${stamp}`, keyType: 'ssh-ed25519' });
+    expect(key.fingerprint).toMatch(/^SHA256:/);
+    expect(key).not.toHaveProperty('privateKey');
+    const keys = await callJson<{ id: string }[]>(client, 'list_account_ssh_keys');
+    expect(keys.map((k) => k.id)).toContain(key.id);
+    expect(await callJson(client, 'rename_account_ssh_key', { id: key.id, name: `mcp-key-${stamp}-2` }))
+      .toMatchObject({ id: key.id, name: `mcp-key-${stamp}-2`, fingerprint: key.fingerprint });
+    expect(await callJson(client, 'delete_account_ssh_key', { id: key.id })).toEqual({ ok: true });
   });
 
   test('creates a worker', async ({ request }) => {
-    const scripts = await callJson<{ name: string; id: string }[]>(mcp.client, 'list_init_scripts');
-    expect(scripts.map((s) => s.name)).toEqual(expect.arrayContaining(['claude', 'codex', 'antigravity']));
-
-    const worker = await callJson(mcp.client, 'create_container', { displayName: `mcp-worker-${stamp}` });
+    const worker = await callJson(mcp.client, 'create_container', {
+      displayName: `mcp-worker-${stamp}`,
+      environmentId: envId,
+      setupScript: 'echo "WORKER_SETUP=$((6*7))" > /tmp/mcp-worker-setup',
+    });
     workerId = worker.id;
-    expect(worker).toMatchObject({ displayName: `mcp-worker-${stamp}` });
+    expect(worker).toMatchObject({ displayName: `mcp-worker-${stamp}`, environmentId: envId });
     await waitForWorkerRunning(request, workerId);
     const list = await callJson<{ id: string; status: string }[]>(mcp.client, 'list_containers');
     expect(list.find((c) => c.id === workerId)?.status).toBe('running');
+
+    // Both setup scripts run during the boot (environment first, then worker).
+    await expect.poll(async () => {
+      const out = await callJson(mcp.client, 'exec_command', { id: workerId, command: 'cat /tmp/mcp-env-setup /tmp/mcp-worker-setup 2>/dev/null' });
+      return out.stdout;
+    }, { timeout: 90_000 }).toBe('ENV_SETUP=21\nWORKER_SETUP=42\n');
   });
 
   test('executes commands', async () => {
@@ -108,6 +117,7 @@ test.describe.serial('MCP drives the platform end-to-end', () => {
 
   test('drives a terminal through tmux windows', async () => {
     const window = await callJson(mcp.client, 'create_tmux_window', { id: workerId, name: 'mcp-term' });
+    expect(window.id).toMatch(/^@\d+$/);
     await callJson(mcp.client, 'send_tmux_keys', { id: workerId, windowIndex: window.index, text: 'echo "TERM_OK=$((40+2))"', enter: true });
     await expect.poll(async () => {
       const { content } = await callJson(mcp.client, 'capture_tmux_window', { id: workerId, windowIndex: window.index });
@@ -162,6 +172,11 @@ test.describe.serial('MCP drives the platform end-to-end', () => {
   test('changes settings and runs the lifecycle', async ({ request }) => {
     expect(await callJson(mcp.client, 'update_container_settings', { id: workerId, displayName: `mcp-renamed-${stamp}` }))
       .toMatchObject({ displayName: `mcp-renamed-${stamp}`, pendingRebuild: false });
+    // Scripts apply on the next start — no rebuild needed.
+    expect(await callJson(mcp.client, 'update_container_settings', { id: workerId, initScript: 'echo mcp-init' }))
+      .toMatchObject({ initScript: 'echo mcp-init', pendingRebuild: false });
+    const ordered = await callJson<{ id: string }[]>(mcp.client, 'reorder_containers', { ids: [workerId] });
+    expect(ordered.map((c) => c.id)).toContain(workerId);
 
     await callJson(mcp.client, 'stop_container', { id: workerId });
     await callJson(mcp.client, 'restart_container', { id: workerId });

@@ -2,13 +2,15 @@
 import { copyText } from '~/utils/clipboard';
 
 /**
- * Account modal section for MCP access: the MCP server URL to configure in an
- * agent (Claude Code, Codex, …) and the OAuth applications the user has
- * authorized, each revocable. Hidden when MCP is disabled on the server.
+ * Account → MCP access: the MCP server URL to configure in an agent (Claude
+ * Code, Codex, …) and the OAuth applications the user has authorized, each
+ * revocable. The Account modal only shows this section when the server has MCP
+ * enabled (it passes the URL from `/api/setup/status`).
  */
-const props = defineProps<{ active: boolean }>();
+const props = defineProps<{ active: boolean; mcpUrl: string }>();
 
 const toast = useToast();
+const { confirm } = useConfirm();
 
 interface AuthorizedApp {
   clientId: string;
@@ -18,27 +20,26 @@ interface AuthorizedApp {
   authorizedAt: string;
 }
 
-const mcpUrl = ref<string | null>(null);
 const apps = ref<AuthorizedApp[]>([]);
+const loading = ref(false);
+const loaded = ref(false);
 const error = ref('');
-const copied = ref(false);
-const revokeConfirmId = ref<string | null>(null);
+const copied = ref<'url' | 'command' | null>(null);
+const revokingId = ref<string | null>(null);
+let copiedTimer: ReturnType<typeof setTimeout> | undefined;
 
-const setupCommand = computed(() => (mcpUrl.value ? `claude mcp add --transport http agentor ${mcpUrl.value}` : ''));
-
-function errorMessage(err: any, fallback: string): string {
-  return err?.data?.statusMessage || err?.message || fallback;
-}
+const setupCommand = computed(() => `claude mcp add --transport http agentor ${props.mcpUrl}`);
 
 async function load() {
+  loading.value = true;
   error.value = '';
-  revokeConfirmId.value = null;
   try {
-    const status = await $fetch<{ mcpUrl: string | null }>('/api/setup/status');
-    mcpUrl.value = status.mcpUrl;
-    if (mcpUrl.value) apps.value = await $fetch<AuthorizedApp[]>('/api/account/oauth-apps');
+    apps.value = await $fetch<AuthorizedApp[]>('/api/account/oauth-apps');
+    loaded.value = true;
   } catch (err) {
-    error.value = errorMessage(err, 'Failed to load MCP access');
+    error.value = fetchErrorMessage(err, 'Failed to load authorized applications');
+  } finally {
+    loading.value = false;
   }
 }
 
@@ -46,82 +47,133 @@ watch(() => props.active, (active) => {
   if (active) load();
 }, { immediate: true });
 
-async function copy(text: string) {
+async function copy(kind: 'url' | 'command', text: string) {
   if (await copyText(text)) {
-    copied.value = true;
-    setTimeout(() => (copied.value = false), 1500);
+    copied.value = kind;
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copied.value = null), 1500);
     return;
   }
   toast.add({
     title: 'Copy failed — select the URL and copy it manually',
     color: 'error',
-    icon: 'i-lucide-alert-circle',
+    icon: 'i-lucide-circle-alert',
   });
 }
 
 async function revoke(app: AuthorizedApp) {
-  if (revokeConfirmId.value !== app.clientId) {
-    revokeConfirmId.value = app.clientId;
-    return;
-  }
+  const ok = await confirm({
+    title: `Revoke access for ${app.name}?`,
+    description: 'The application loses access to your account immediately and its tokens are deleted. It has to ask for your approval again to reconnect.',
+    confirmLabel: 'Revoke',
+    icon: 'i-lucide-shield-alert',
+  });
+  if (!ok) return;
   error.value = '';
+  revokingId.value = app.clientId;
   try {
     await $fetch(`/api/account/oauth-apps/${encodeURIComponent(app.clientId)}`, { method: 'DELETE' });
     apps.value = apps.value.filter((a) => a.clientId !== app.clientId);
   } catch (err) {
-    error.value = errorMessage(err, 'Failed to revoke access');
+    error.value = fetchErrorMessage(err, 'Failed to revoke access');
   } finally {
-    revokeConfirmId.value = null;
+    revokingId.value = null;
   }
 }
 </script>
 
 <template>
-  <div v-if="mcpUrl" class="space-y-6">
-    <div class="border-t border-gray-200 dark:border-gray-800"></div>
-    <section class="space-y-3" data-testid="account-mcp">
-      <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">MCP access</h3>
-      <p class="text-xs text-gray-500 dark:text-gray-400">
-        Connect an AI agent to Agentor through the MCP server below. It signs in with your account via OAuth and can do
-        everything you can do in the dashboard.
-      </p>
-      <div class="flex items-center gap-2">
-        <code class="flex-1 min-w-0 truncate select-all rounded-md bg-gray-100 dark:bg-gray-800 px-2 py-1 text-xs" data-testid="mcp-url">{{ mcpUrl }}</code>
-        <UButton size="xs" color="neutral" variant="ghost" :icon="copied ? 'i-lucide-check' : 'i-lucide-copy'" aria-label="Copy MCP URL" @click="copy(mcpUrl)" />
+  <div class="space-y-6" data-testid="account-mcp">
+    <section class="space-y-3" aria-labelledby="mcp-server-heading">
+      <div class="space-y-1">
+        <h3 id="mcp-server-heading" class="text-sm font-semibold text-highlighted">MCP server</h3>
+        <p class="text-xs text-muted">
+          Connect an AI agent to Agentor through this MCP server. It signs in with your account via OAuth and can do
+          everything you can do in the dashboard.
+        </p>
       </div>
-      <p class="text-xs text-gray-500 dark:text-gray-400">
-        Claude Code: <code class="text-[11px]">{{ setupCommand }}</code>
-      </p>
+      <div class="space-y-1.5">
+        <div class="text-xs font-medium text-default">Server URL</div>
+        <div class="flex items-center gap-2">
+          <code
+            class="min-w-0 flex-1 truncate select-all rounded-md bg-elevated px-2 py-1.5 font-mono text-xs text-default"
+            :title="mcpUrl"
+            data-testid="mcp-url"
+          >{{ mcpUrl }}</code>
+          <UButton
+            size="sm"
+            color="neutral"
+            variant="ghost"
+            :icon="copied === 'url' ? 'i-lucide-check' : 'i-lucide-copy'"
+            aria-label="Copy MCP URL"
+            @click="copy('url', mcpUrl)"
+          />
+        </div>
+      </div>
+      <div class="space-y-1.5">
+        <div class="text-xs font-medium text-default">Claude Code</div>
+        <div class="flex items-center gap-2">
+          <code
+            class="min-w-0 flex-1 truncate select-all rounded-md bg-elevated px-2 py-1.5 font-mono text-xs text-default"
+            :title="setupCommand"
+            data-testid="mcp-setup-command"
+          >{{ setupCommand }}</code>
+          <UButton
+            size="sm"
+            color="neutral"
+            variant="ghost"
+            :icon="copied === 'command' ? 'i-lucide-check' : 'i-lucide-copy'"
+            aria-label="Copy Claude Code command"
+            @click="copy('command', setupCommand)"
+          />
+        </div>
+      </div>
+    </section>
 
-      <div class="text-xs font-medium text-gray-700 dark:text-gray-300">Authorized applications</div>
-      <div v-if="apps.length === 0" class="text-sm text-gray-500 dark:text-gray-400 italic" data-testid="mcp-apps-empty">
+    <section class="space-y-3" aria-labelledby="mcp-apps-heading">
+      <h3 id="mcp-apps-heading" class="text-sm font-semibold text-highlighted">Authorized applications</h3>
+      <div v-if="loading && !loaded" class="flex items-center gap-2 text-sm text-muted">
+        <UIcon name="i-lucide-loader-circle" class="size-4 animate-spin motion-reduce:animate-none" />
+        Loading applications…
+      </div>
+      <div
+        v-else-if="loaded && apps.length === 0"
+        class="rounded-lg border border-dashed border-default p-5 text-center text-sm text-muted"
+        data-testid="mcp-apps-empty"
+      >
         No applications authorized.
       </div>
-      <div v-else class="space-y-2">
-        <div
+      <ul v-else-if="apps.length > 0" class="divide-y divide-default overflow-hidden rounded-lg border border-default">
+        <li
           v-for="app in apps"
           :key="app.clientId"
-          class="flex items-center gap-3 p-2 rounded-md border border-gray-200 dark:border-gray-800"
+          class="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5"
           data-testid="mcp-app"
         >
-          <div class="flex-1 min-w-0">
-            <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{{ app.name }}</div>
-            <div class="text-xs text-gray-500 dark:text-gray-400 truncate">
-              Authorized {{ new Date(app.authorizedAt).toLocaleString() }} · {{ app.scopes.join(' ') }}
+          <UIcon name="i-lucide-plug" class="size-4 shrink-0 text-muted" />
+          <div class="min-w-0 flex-1 basis-48">
+            <div class="truncate text-sm font-medium text-highlighted" :title="app.name">{{ app.name }}</div>
+            <div class="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+              <span>Authorized {{ new Date(app.authorizedAt).toLocaleString() }}</span>
+              <UBadge v-for="scope in app.scopes" :key="scope" color="neutral" variant="subtle" class="font-mono">
+                {{ scope }}
+              </UBadge>
             </div>
           </div>
           <UButton
-            size="xs"
+            size="sm"
             color="error"
-            :variant="revokeConfirmId === app.clientId ? 'solid' : 'ghost'"
+            variant="ghost"
+            class="ms-auto"
+            :loading="revokingId === app.clientId"
             data-testid="mcp-app-revoke"
             @click="revoke(app)"
           >
-            {{ revokeConfirmId === app.clientId ? 'Confirm revoke' : 'Revoke' }}
+            Revoke
           </UButton>
-        </div>
-      </div>
-      <p v-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
+        </li>
+      </ul>
+      <p v-if="error" role="alert" class="text-sm text-error">{{ error }}</p>
     </section>
   </div>
 </template>

@@ -6,10 +6,11 @@ type DialogLabelContent = NonNullable<ModalProps['content']> & {
 };
 
 /**
- * Names a UModal after the heading it renders in its own #content slot. Nuxt UI
- * only renders a DialogTitle / DialogDescription for the title / description
- * props, so Reka's default aria-labelledby / aria-describedby would point at
- * elements that don't exist and leave the dialog unnamed.
+ * Names a UModal after the heading it renders in its own #content slot. Without
+ * the title / description props Nuxt UI renders only empty, visually hidden
+ * DialogTitle / DialogDescription elements, so Reka's default aria-labelledby /
+ * aria-describedby would point at empty elements and leave the dialog unnamed.
+ * (main.css hides that empty title from assistive tech.)
  *
  * Usage: `<UModal :content="content">` + `<h2 :id="titleId">`.
  */

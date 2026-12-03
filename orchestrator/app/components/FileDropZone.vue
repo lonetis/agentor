@@ -1,7 +1,28 @@
 <script setup lang="ts">
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   modelValue: File[];
-}>();
+  /** Several files (workspace upload) or exactly one (worker import). */
+  multiple?: boolean;
+  /** `accept` of the file picker, e.g. `.tar,application/x-tar`. */
+  accept?: string;
+  /** Offer a folder picker and accept dropped folders (multi-file mode only). */
+  folders?: boolean;
+  /** Accessible name of the drop zone. */
+  label?: string;
+  /** Main text inside the zone. */
+  title?: string;
+  /** `data-testid` of the file input (tests set files on it directly). */
+  inputTestId?: string;
+  disabled?: boolean;
+}>(), {
+  multiple: true,
+  accept: undefined,
+  folders: true,
+  label: 'Choose files to upload',
+  title: 'Drop files or folders here',
+  inputTestId: undefined,
+  disabled: false,
+});
 
 const emit = defineEmits<{
   'update:modelValue': [files: File[]];
@@ -15,12 +36,15 @@ const { isTouch } = useDevice();
 // Phones have no folder picker; a directory-only input would leave them unable
 // to pick anything, so files are the default and folders an extra option.
 const supportsFolderPicker = 'webkitdirectory' in HTMLInputElement.prototype;
+const showFolderPicker = computed(() => props.multiple && props.folders && supportsFolderPicker);
 
 function openFilesPicker() {
+  if (props.disabled) return;
   filesInputRef.value?.click();
 }
 
 function openFolderPicker() {
+  if (props.disabled) return;
   folderInputRef.value?.click();
 }
 
@@ -32,9 +56,15 @@ watch(() => props.modelValue, (val) => {
   if (folderInputRef.value) folderInputRef.value.value = '';
 });
 
+/** Add files to the selection — a single-file zone keeps only the newest. */
+function addFiles(files: File[]) {
+  if (files.length === 0) return;
+  emit('update:modelValue', props.multiple ? [...props.modelValue, ...files] : [files[0]!]);
+}
+
 function onDragOver(e: DragEvent) {
   e.preventDefault();
-  isDragOver.value = true;
+  if (!props.disabled) isDragOver.value = true;
 }
 
 function onDragLeave() {
@@ -44,26 +74,23 @@ function onDragLeave() {
 function onDrop(e: DragEvent) {
   e.preventDefault();
   isDragOver.value = false;
-  if (!e.dataTransfer) return;
+  if (!e.dataTransfer || props.disabled) return;
 
   const items = e.dataTransfer.items;
-  if (items) {
+  if (items && props.multiple && props.folders) {
     const entries: FileSystemEntry[] = [];
     for (let i = 0; i < items.length; i++) {
       const entry = items[i]?.webkitGetAsEntry();
       if (entry) entries.push(entry);
     }
     if (entries.length > 0) {
-      collectEntries(entries).then((files) => {
-        emit('update:modelValue', [...props.modelValue, ...files]);
-      });
+      collectEntries(entries).then(addFiles);
       return;
     }
   }
 
-  // Fallback: plain file list (no folder support)
-  const files = Array.from(e.dataTransfer.files);
-  emit('update:modelValue', [...props.modelValue, ...files]);
+  // Plain file list (single-file mode, or no folder support)
+  addFiles(Array.from(e.dataTransfer.files));
 }
 
 async function collectEntries(entries: FileSystemEntry[]): Promise<File[]> {
@@ -107,10 +134,13 @@ function onFileInput(e: Event) {
   const input = e.target as HTMLInputElement;
   if (!input.files) return;
   const files = Array.from(input.files).map((f) => {
-    const path = (f as any).webkitRelativePath || f.name;
-    return new File([f], path, { type: f.type, lastModified: f.lastModified });
+    // Folder picks carry the path inside the folder; keep it as the name so the
+    // upload recreates the structure. Plain picks keep the original File (a
+    // copy would read a multi-GB bundle into a new object for nothing).
+    const path = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
+    return path ? new File([f], path, { type: f.type, lastModified: f.lastModified }) : f;
   });
-  emit('update:modelValue', [...props.modelValue, ...files]);
+  addFiles(files);
   input.value = '';
 }
 
@@ -124,23 +154,26 @@ function clearAll() {
   emit('update:modelValue', []);
 }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 const totalSize = computed(() => props.modelValue.reduce((sum, f) => sum + f.size, 0));
+
+const pickHint = computed(() => {
+  const noun = props.multiple ? 'files' : 'a file';
+  return isTouch.value ? `Tap to choose ${noun}` : `or click to choose ${noun}`;
+});
 </script>
 
 <template>
   <div>
     <div
       role="button"
-      tabindex="0"
-      aria-label="Choose files to upload"
-      class="border-2 border-dashed rounded-lg p-4 text-center transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
-      :class="isDragOver ? 'border-blue-500 bg-blue-500/10' : 'border-gray-300 dark:border-gray-700 hover:border-gray-400 dark:hover:border-gray-600'"
+      :tabindex="disabled ? -1 : 0"
+      :aria-label="label"
+      :aria-disabled="disabled || undefined"
+      class="rounded-lg border-2 border-dashed p-4 text-center transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+      :class="[
+        isDragOver ? 'border-primary bg-primary/10' : 'border-default hover:border-accented',
+        disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
+      ]"
       @dragover="onDragOver"
       @dragleave="onDragLeave"
       @drop="onDrop"
@@ -151,20 +184,18 @@ const totalSize = computed(() => props.modelValue.reduce((sum, f) => sum + f.siz
       <input
         ref="filesInputRef"
         type="file"
-        multiple
+        :multiple="multiple"
+        :accept="accept"
+        :data-testid="inputTestId"
         class="hidden"
         @change="onFileInput"
       />
-      <UIcon name="i-lucide-cloud-upload" class="size-6 mx-auto mb-1.5 text-gray-400 dark:text-gray-500" />
-      <p class="text-sm text-gray-500 dark:text-gray-400">
-        Drop files or folders here
-      </p>
-      <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-        {{ isTouch ? 'Tap to choose files' : 'or click to choose files' }}
-      </p>
+      <UIcon name="i-lucide-cloud-upload" class="mx-auto mb-1.5 size-6 text-dimmed" />
+      <p class="text-sm text-default">{{ title }}</p>
+      <p class="mt-0.5 text-xs text-muted">{{ pickHint }}</p>
     </div>
 
-    <div v-if="supportsFolderPicker" class="mt-1.5 text-center">
+    <div v-if="showFolderPicker" class="mt-1.5 text-center">
       <input
         ref="folderInputRef"
         type="file"
@@ -175,7 +206,8 @@ const totalSize = computed(() => props.modelValue.reduce((sum, f) => sum + f.siz
       />
       <button
         type="button"
-        class="text-xs text-primary-600 dark:text-primary-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 pointer-coarse:py-1.5"
+        class="rounded text-xs text-primary hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-primary pointer-coarse:py-1.5"
+        :disabled="disabled"
         @click="openFolderPicker"
       >
         Choose a folder
@@ -183,28 +215,29 @@ const totalSize = computed(() => props.modelValue.reduce((sum, f) => sum + f.siz
     </div>
 
     <div v-if="modelValue.length > 0" class="mt-2">
-      <div class="flex items-center justify-between mb-1">
-        <span class="text-xs text-gray-500 dark:text-gray-400">
-          {{ modelValue.length }} file{{ modelValue.length !== 1 ? 's' : '' }} ({{ formatSize(totalSize) }})
+      <div class="mb-1 flex items-center justify-between">
+        <span class="text-xs text-muted">
+          {{ modelValue.length }} file{{ modelValue.length !== 1 ? 's' : '' }} ({{ formatBytes(totalSize) }})
         </span>
-        <UButton size="xs" color="neutral" variant="link" @click="clearAll">
-          Clear all
+        <UButton size="xs" color="neutral" variant="link" :disabled="disabled" @click="clearAll">
+          {{ multiple ? 'Clear all' : 'Clear' }}
         </UButton>
       </div>
-      <div class="max-h-32 overflow-y-auto space-y-0.5">
+      <div class="max-h-32 space-y-0.5 overflow-y-auto">
         <div
           v-for="(file, idx) in modelValue"
           :key="idx"
-          class="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400 px-2 py-0.5 rounded hover:bg-gray-100/60 dark:hover:bg-gray-800/50 group"
+          class="group flex items-center justify-between rounded px-2 py-0.5 text-xs text-muted hover:bg-elevated"
         >
-          <span class="truncate mr-2" :title="file.name">{{ file.name }}</span>
+          <span class="mr-2 truncate" :title="file.name">{{ file.name }}</span>
           <button
             type="button"
             :aria-label="`Remove ${file.name}`"
-            class="text-gray-400 dark:text-gray-600 hover:text-gray-700 dark:hover:text-gray-300 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100 pointer-coarse:p-1.5 shrink-0"
+            :disabled="disabled"
+            class="shrink-0 text-dimmed opacity-0 hover:text-default focus-visible:opacity-100 group-hover:opacity-100 pointer-coarse:p-1.5 pointer-coarse:opacity-100"
             @click.stop="removeFile(idx)"
           >
-            <UIcon name="i-lucide-x" class="size-3" />
+            <UIcon name="i-lucide-x" class="size-3.5" />
           </button>
         </div>
       </div>

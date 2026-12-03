@@ -1,13 +1,14 @@
 import { test, expect } from '@playwright/test';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
-import { goToDashboard, hasButtonWithTooltip, findButtonByTooltip } from '../helpers/ui-helpers';
+import { goToDashboard, workerCard, openWorkerMenu, menuItem, stubWorkerList, fakeWorker } from '../helpers/ui-helpers';
 
+/** Workspace and export actions from the card's "More actions" menu, and the live metrics row. */
 test.describe('Worker card actions', () => {
   let workerId: string;
   let displayName: string;
 
   test.beforeAll(async ({ request }) => {
-    displayName = `Card-${Date.now()}`;
+    displayName = `CardAct-${Date.now()}`;
     const w = await createWorker(request, { displayName });
     workerId = w.id;
   });
@@ -16,51 +17,88 @@ test.describe('Worker card actions', () => {
     if (workerId) await cleanupWorker(request, workerId);
   });
 
-  test('a running card exposes the Export button (in the workspace group)', async ({ page }) => {
+  test('Export worker starts a browser download of the bundle and says so', async ({ page }) => {
+    // A stubbed worker: the browser's download request is not routable, and a
+    // real export (with the container filesystem) would take minutes. The
+    // unknown id answers 404 at once — the UI part is what is under test.
+    const fake = fakeWorker({ id: `export-probe-${Date.now()}`, displayName: `ExportProbe-${Date.now()}` });
+    await stubWorkerList(page, [fake]);
+
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    expect(await hasButtonWithTooltip(card, page, 'Export worker')).toBe(true);
+    const menu = await openWorkerMenu(page, fake.displayName as string);
+    const downloadPromise = page.waitForEvent('download');
+    // Under automation there is no save dialog: the browser downloads it.
+    await menuItem(menu, 'Export worker').click();
+    const download = await downloadPromise;
+    expect(new URL(download.url()).pathname).toBe(`/api/containers/${fake.id}/export`);
+    await expect(page.getByText('Export started', { exact: true })).toBeVisible();
   });
 
-  test('Export shows a loading state while preparing, then downloads', async ({ page }) => {
-    // Simulate the slow server-side bundle materialisation so the button's
-    // in-progress state is observable before the download triggers.
-    await page.route('**/api/containers/*/export*', async (route) => {
-      await new Promise((r) => setTimeout(r, 1200));
-      await route.fulfill({
-        status: 200,
-        headers: {
-          'content-type': 'application/x-tar',
-          'content-disposition': 'attachment; filename="card-worker-export.tar"',
-        },
-        body: 'dummy-tar-bundle',
-      });
+  test('exporting the same worker again soon asks first instead of packing another copy', async ({ page }) => {
+    const fake = fakeWorker({ id: `export-again-${Date.now()}`, displayName: `ExportAgain-${Date.now()}` });
+    await stubWorkerList(page, [fake]);
+    // Anchor downloads are not reported as page requests — count the downloads.
+    const exports: string[] = [];
+    page.on('download', (download) => {
+      if (new URL(download.url()).pathname === `/api/containers/${fake.id}/export`) exports.push(download.url());
     });
 
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    const exportBtn = await findButtonByTooltip(card, page, 'Export worker');
+    let menu = await openWorkerMenu(page, fake.displayName as string);
+    const firstDownload = page.waitForEvent('download');
+    await menuItem(menu, 'Export worker').click();
+    await firstDownload;
+    await expect.poll(() => exports.length).toBe(1);
 
-    const downloadPromise = page.waitForEvent('download');
-    await exportBtn.click();
-    // While the bundle is being prepared the button is disabled (spinner shown).
-    await expect(exportBtn).toBeDisabled();
-    const download = await downloadPromise;
-    expect(download.suggestedFilename()).toContain('worker-export.tar');
-    // Re-enabled once the download has been triggered.
-    await expect(exportBtn).toBeEnabled({ timeout: 5_000 });
+    // The bundle may still be packing on the server: a second click asks.
+    menu = await openWorkerMenu(page, fake.displayName as string);
+    await menuItem(menu, 'Export worker').click();
+    const confirm = page.getByTestId('confirm-dialog');
+    await expect(confirm).toContainText(`Export ${fake.displayName} again?`);
+    await expect(confirm).toContainText('may still be packing on the server');
+    await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(confirm).toBeHidden();
+    await page.waitForTimeout(500);
+    expect(exports).toHaveLength(1);
+
+    // …and exports again when confirmed.
+    menu = await openWorkerMenu(page, fake.displayName as string);
+    const secondDownload = page.waitForEvent('download');
+    await menuItem(menu, 'Export worker').click();
+    await confirm.getByRole('button', { name: 'Export again', exact: true }).click();
+    await secondDownload;
+    await expect.poll(() => exports.length).toBe(2);
   });
 
-  test('the action row is horizontally scrollable (no wrap)', async ({ page }) => {
+  test('Download workspace downloads /workspace as a tarball', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    const actions = card.locator('.card-actions');
-    await expect(actions).toBeVisible();
-    const overflowX = await actions.evaluate((el) => getComputedStyle(el).overflowX);
-    expect(overflowX).toBe('auto');
+    await expect(workerCard(page, displayName)).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    const menu = await openWorkerMenu(page, displayName);
+    const downloadPromise = page.waitForEvent('download');
+    await menuItem(menu, 'Download workspace').click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe(`${displayName}-workspace.tar.gz`);
+  });
+
+  test('Upload to workspace opens the upload modal', async ({ page }) => {
+    await goToDashboard(page);
+    await expect(workerCard(page, displayName)).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    const menu = await openWorkerMenu(page, displayName);
+    await menuItem(menu, 'Upload to workspace').click();
+    const dialog = page.getByRole('dialog', { name: 'Upload to Workspace' });
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog).toBeHidden();
+  });
+
+  test('the action row wraps instead of scrolling', async ({ page }) => {
+    await goToDashboard(page);
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    const row = card.getByRole('button', { name: 'Terminal', exact: true }).locator('..');
+    const style = await row.evaluate((el) => ({ wrap: getComputedStyle(el).flexWrap, overflowX: getComputedStyle(el).overflowX }));
+    expect(style.wrap).toBe('wrap');
+    expect(style.overflowX).toBe('visible');
   });
 
   test('per-worker live metrics render on the card', async ({ page }) => {
@@ -90,9 +128,9 @@ test.describe('Worker card actions', () => {
     });
 
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
+    const card = workerCard(page, displayName);
     await expect(card).toBeVisible({ timeout: 15_000 });
-    const metrics = card.locator('[data-testid="worker-metrics"]');
+    const metrics = card.getByTestId('worker-metrics');
     await expect(metrics).toBeVisible({ timeout: 10_000 });
     // CPU as a percentage; memory + disk as used byte sizes (no percentage).
     await expect(metrics).toContainText('42%');

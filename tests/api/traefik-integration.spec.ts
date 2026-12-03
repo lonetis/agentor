@@ -1,7 +1,21 @@
-import { test, expect, request as playwrightRequest } from '@playwright/test';
+import { test, expect, request as playwrightRequest, type APIRequestContext } from '@playwright/test';
 import * as tls from 'node:tls';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 /**
  * Open a TLS connection to Traefik on port 443 with a specific SNI hostname,
@@ -39,8 +53,11 @@ function tlsSniHandshake(servername: string, port = 443): Promise<{
  * newly-written router. When no TCP router matches the incoming SNI, Traefik
  * closes the connection immediately — Node surfaces that as "Client network
  * socket disconnected before secure TLS connection was established" or
- * ECONNRESET. Both are treated as "not ready yet" and retried until the
- * deadline; every other error (including DNS failure) is re-thrown on the spot.
+ * ECONNRESET. A refused connection means Traefik is being recreated (a
+ * parallel test added or removed a port mapping, which changes its
+ * entrypoints) and is not listening for a few seconds. All of these are
+ * treated as "not ready yet" and retried until the deadline; every other error
+ * (including DNS failure) is re-thrown on the spot.
  */
 async function waitForTlsSni(
   servername: string,
@@ -56,7 +73,7 @@ async function waitForTlsSni(
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       const transient =
-        /disconnected before secure TLS|ECONNRESET|EPIPE|socket hang up|handshake timeout/i.test(msg);
+        /disconnected before secure TLS|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|handshake timeout/i.test(msg);
       if (!transient) throw err;
       await new Promise(r => setTimeout(r, 500));
     }
@@ -91,7 +108,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `https-${Date.now()}`;
 
       try {
@@ -133,7 +150,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `tls-${Date.now()}`;
 
       try {
@@ -172,7 +189,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `http-${Date.now()}`;
 
       try {
@@ -216,7 +233,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `pathroute-${Date.now()}`;
 
       try {
@@ -258,7 +275,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `auth401-${Date.now()}`;
 
       try {
@@ -295,7 +312,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `auth200-${Date.now()}`;
 
       try {
@@ -342,7 +359,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `life-${Date.now()}`;
 
       try {
@@ -369,7 +386,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `count-${Date.now()}`;
 
       try {
@@ -405,7 +422,7 @@ test.describe('Traefik Integration', () => {
       test.skip(!mapperEnabled, 'Domain mapping not enabled');
 
       const api = new ApiClient(request);
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `list-${Date.now()}`;
 
       try {
@@ -455,7 +472,7 @@ test.describe('Traefik Integration', () => {
         return;
       }
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const uniqueSub = `multi-${Date.now()}`;
 
       try {
@@ -518,7 +535,7 @@ test.describe('Traefik Integration', () => {
       });
       test.skip(!wildcardDomain, 'No TLS-wildcard-capable base domain');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const parent = `wchttps-${Date.now()}`;
 
       try {
@@ -565,7 +582,7 @@ test.describe('Traefik Integration', () => {
       });
       test.skip(!wildcardDomain, 'No wildcard-capable base domain');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const parent = `wchttp-${Date.now()}`;
 
       try {
@@ -614,7 +631,7 @@ test.describe('Traefik Integration', () => {
       });
       test.skip(!tlsDomain, 'No TLS-wildcard-capable base domain');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const parent = `wctcp-${Date.now()}`;
 
       try {
@@ -677,7 +694,7 @@ test.describe('Traefik Integration', () => {
       });
       test.skip(!tlsDomain, 'No TLS-wildcard-capable base domain');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const parent = `wctcpcfg-${Date.now()}`;
 
       try {
@@ -717,7 +734,7 @@ test.describe('Traefik Integration', () => {
       });
       test.skip(!selfSignedDomain, 'No selfsigned base domain configured');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const parent = `sswc-${Date.now()}`;
 
       try {
@@ -767,7 +784,7 @@ test.describe('Traefik Integration', () => {
       });
       test.skip(!wildcardDomain, 'No wildcard-capable base domain');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const parent = `wcprio-${Date.now()}`;
       const child = `exact.${parent}`;
 

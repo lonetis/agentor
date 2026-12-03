@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Internal'],
     summary: 'Editor proxy (subpath)',
-    description: 'Combined HTTP + WebSocket proxy to worker code-server (port 8443) sub-paths.',
+    description: 'Combined HTTP + WebSocket proxy to the worker\'s code-server sub-paths (its service gate on port 8443, which only admits requests carrying the worker token). Session cookies and other dashboard credentials are not forwarded, and the worker cannot set dashboard session cookies.',
     operationId: 'proxyEditorSubpath',
     parameters: [
       { name: 'containerId', in: 'path', required: true, schema: { type: 'string' }, description: 'Container ID' },
@@ -17,6 +17,7 @@ defineRouteMeta({
 
 import { createWsRelayHandlers, getPeerUrl } from '../../../utils/ws-utils';
 import { resolveOwnedRunningContainer } from '../../../utils/auth-helpers';
+import { EDITOR_SERVICE_PORT, proxyWorkerService } from '../../../utils/service-proxy';
 
 const wsHandlers = createWsRelayHandlers(
   // The worker id is a UUID (with hyphens) — match the whole segment, not just hex.
@@ -26,7 +27,7 @@ const wsHandlers = createWsRelayHandlers(
     const prefix = `/editor/${workerId}`;
     const idx = url?.indexOf(prefix) ?? -1;
     const targetPath = idx !== -1 ? url!.slice(idx + prefix.length) || '/' : '/';
-    return `ws://${containerName}:8443${targetPath}`;
+    return `ws://${containerName}:${EDITOR_SERVICE_PORT}${targetPath}`;
   },
 );
 
@@ -36,10 +37,7 @@ export default defineEventHandler({
     const path = getRouterParam(event, 'path') || '';
 
     const info = await resolveOwnedRunningContainer(event, containerId);
-
-    const url = getRequestURL(event);
-    const target = `http://${info.containerName}:8443/${path}${url.search}`;
-    return proxyRequest(event, target);
+    return proxyWorkerService(event, info, EDITOR_SERVICE_PORT, path);
   },
 
   websocket: wsHandlers,

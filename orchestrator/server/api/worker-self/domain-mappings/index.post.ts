@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Worker Self'],
     summary: 'Create a domain mapping for the calling worker',
-    description: 'Creates a Traefik domain mapping pointing to a port on the calling worker. Caller identity is derived from the source IP — workerId/workerName fields are not accepted.',
+    description: 'Creates a Traefik domain mapping pointing to a port on the calling worker. Caller identity is derived from the source IP; workerId/workerName fields are not accepted. The dashboard\'s own host (and the public URL\'s host) is reserved: a mapping on it, or a wildcard that would match it (e.g. a bare-domain wildcard on the dashboard\'s base domain), is refused with 409.',
     operationId: 'workerSelfCreateDomainMapping',
     requestBody: {
       required: true,
@@ -29,27 +29,13 @@ defineRouteMeta({
       400: { description: 'Validation error' },
       401: { description: 'Caller IP did not resolve to a managed worker' },
       403: { description: 'Worker environment does not expose the domain-mappings API' },
-      409: { description: 'Subdomain conflict' },
+      409: { description: 'Route already taken, HTTPS/TCP conflict, a host reserved for the dashboard, or the mapping could not be applied' },
     },
   },
 });
 
-import { useDomainMappingStore, useTraefikManager, useConfig, useEnvironmentStore } from '../../../utils/services';
-import { DEFAULT_ENVIRONMENT_ID } from '../../../utils/environments';
-import { requireWorkerSelf } from '../../../utils/worker-auth';
-import type { ExposeApis } from '../../../../shared/types';
-import type { WorkerSelfContext } from '../../../utils/worker-auth';
-
-// exposeApis gate — see port-mappings/index.post.ts for the full rationale.
-function requireExposedApi(ctx: WorkerSelfContext, api: keyof ExposeApis): void {
-  const env = useEnvironmentStore().getById(ctx.container.environmentId || DEFAULT_ENVIRONMENT_ID);
-  if (env && env.exposeApis?.[api] === false) {
-    throw createError({
-      statusCode: 403,
-      statusMessage: `This worker's environment does not expose the ${api} API (exposeApis.${api} is disabled).`,
-    });
-  }
-}
+import { useDomainMappingStore, useTraefikManager, useConfig } from '../../../utils/services';
+import { requireWorkerSelf, requireExposedApi } from '../../../utils/worker-auth';
 
 export default defineEventHandler(async (event) => {
   const ctx = await requireWorkerSelf(event);
@@ -98,7 +84,7 @@ export default defineEventHandler(async (event) => {
     if (!domainConfig || domainConfig.challengeType === 'http') {
       throw createError({
         statusCode: 400,
-        statusMessage: `wildcard routing is not supported on '${body.baseDomain}' — HTTP-01 ACME cannot issue wildcard certificates. Configure the base domain as plain (:none), :dns:provider, or :selfsigned to use wildcard.`,
+        statusMessage: `wildcard routing is not supported on '${body.baseDomain}': HTTP-01 ACME cannot issue wildcard certificates. Configure the base domain as plain (:none), :dns:provider, or :selfsigned to use wildcard.`,
       });
     }
   }

@@ -6,7 +6,7 @@
     z-index: 100;
     display: grid;
     place-items: center;
-    background: #030712;
+    background: #0d1117;
   }
   html.light .agentor-boot {
     background: #f9fafb;
@@ -15,3 +15,49 @@
 <div class="agentor-boot">
   <img src="/android-chrome-192x192.png" width="72" height="72" alt="">
 </div>
+<script>
+  // A page load interrupted by a network change (net::ERR_NETWORK_CHANGED, e.g.
+  // a phone switching from Wi-Fi to cellular) can fail the app's entry chunk or
+  // stylesheet, and nothing would ever replace this screen. Reload instead — at
+  // most 3 times a minute, so a server that really is gone ends on the
+  // browser's (or the service worker's offline) page rather than in a loop.
+  (function () {
+    var KEY = 'agentor-boot-reloads';
+    var reloading = false;
+    function recentReloads() {
+      try {
+        var now = Date.now();
+        return JSON.parse(sessionStorage.getItem(KEY) || '[]').filter(function (t) {
+          return typeof t === 'number' && now - t < 60000;
+        });
+      } catch (e) {
+        return [];
+      }
+    }
+    function onError(event) {
+      var el = event.target;
+      var url = el && (el.src || el.href);
+      // Only the app's own build assets; once the app has mounted (the loader
+      // is gone) Nuxt handles failed lazy chunks itself.
+      if (reloading || typeof url !== 'string' || url.indexOf('/_nuxt/') === -1) return;
+      // <link rel="prefetch"> chunks are only hints for later; the app mounts
+      // without them, so a failed one is no reason to reload.
+      if (el.tagName === 'LINK' && /(^|\s)prefetch(\s|$)/i.test(el.rel || '')) return;
+      if (!document.getElementById('__nuxt-loader')) return;
+      var reloads = recentReloads();
+      if (reloads.length >= 3) return;
+      reloads.push(Date.now());
+      try {
+        sessionStorage.setItem(KEY, JSON.stringify(reloads));
+      } catch (e) {
+        return; // without the counter a persistent failure could reload forever
+      }
+      reloading = true;
+      setTimeout(function () {
+        location.reload();
+      }, 500);
+    }
+    // Resource errors don't bubble — listen in the capture phase.
+    window.addEventListener('error', onError, true);
+  })();
+</script>

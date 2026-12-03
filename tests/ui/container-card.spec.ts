@@ -1,7 +1,19 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard, acceptNextConfirm, findButtonByTooltip, hasButtonWithTooltip, selectSidebarTab } from '../helpers/ui-helpers';
+import {
+  goToDashboard,
+  workerCard,
+  openWorkerMenu,
+  menuItem,
+  chooseWorkerMenuItem,
+  confirmDialog,
+  setWorkerFilter,
+} from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 import { ApiClient } from '../helpers/api-client';
+
+const VIEW_BUTTONS = ['Terminal', 'Editor', 'Desktop', 'Apps'];
+/** Actions that moved from the card into its "More actions" menu. */
+const MENU_ONLY = ['Stop', 'Restart', 'Rebuild', 'Archive', 'Remove', 'Upload to Workspace', 'Download Workspace', 'Export worker'];
 
 test.describe.serial('Container Card', () => {
   let containerId: string;
@@ -14,59 +26,42 @@ test.describe.serial('Container Card', () => {
   });
 
   test.afterAll(async ({ request }) => {
-    if (containerId) {
-      await cleanupWorker(request, containerId);
-    }
-    // Also clean up any archived workers left behind
-    const api = new ApiClient(request);
-    const { body: archived } = await api.listArchived();
-    for (const w of archived) {
-      try { await api.deleteArchivedWorker(w.id); } catch { /* ignore */ }
-    }
+    if (containerId) await cleanupWorker(request, containerId);
   });
 
   // ─── 1. Card Content ─────────────────────────────────────────
 
-  test('card shows display name', async ({ page }) => {
+  test('card is an article named after the worker', async ({ page }) => {
     await goToDashboard(page);
-    const heading = page.locator(`h3:has-text("${displayName}")`);
-    await expect(heading).toBeVisible({ timeout: 15_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toBeVisible({ timeout: 15_000 });
+    await expect(card).toHaveClass(/worker-card/);
+    await expect(card).toHaveAttribute('data-reorder-id', containerId);
+    const name = card.locator('h3 > button.worker-card-name');
+    await expect(name).toHaveText(displayName);
+    await expect(name).toHaveAttribute('title', displayName);
   });
 
-  test('card shows "running" status badge', async ({ page }) => {
+  test('card shows the "running" status badge and data-status', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-  });
-
-  test('card shows short image ID in monospace', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    // The image ID is rendered in a <span> with class font-mono
-    const imageId = card.locator('span.font-mono');
-    await expect(imageId).toBeVisible({ timeout: 30_000 });
-    const text = await imageId.textContent();
-    // Should be a 10-character hex hash (first 10 chars of sha256 digest)
-    expect(text!.trim()).toMatch(/^[a-f0-9]{10}$/);
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await expect(card.getByText('running', { exact: true })).toBeVisible();
   });
 
   test('a long display name is truncated and keeps the status badge inside the card', async ({ page, request }) => {
     const api = new ApiClient(request);
-    // Keep the current name as a prefix so every other locator still matches
-    // the card even if renaming back were to fail.
     const longName = `${displayName}-${'x'.repeat(90 - displayName.length - 1)}`;
     expect((await api.renameContainer(containerId, longName)).status).toBe(200);
     try {
       await goToDashboard(page);
-      const card = page.locator('.rounded-lg').filter({ hasText: longName }).first();
-      const badge = card.locator('text=running');
+      const card = workerCard(page, longName);
+      const badge = card.getByText('running', { exact: true });
       await expect(badge).toBeVisible({ timeout: 60_000 });
-      const heading = card.locator('h3');
-      await expect(heading).toHaveText(longName);
+      const name = card.locator('.worker-card-name');
+      await expect(name).toHaveText(longName);
       // The name is clipped instead of pushing the badge out of the card.
-      expect(await heading.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+      expect(await name.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
       const cardBox = (await card.boundingBox())!;
       const badgeBox = (await badge.boundingBox())!;
       expect(badgeBox.x).toBeGreaterThanOrEqual(cardBox.x);
@@ -76,186 +71,168 @@ test.describe.serial('Container Card', () => {
     }
   });
 
-  // ─── 2. View Buttons (running state) ─────────────────────────
+  // ─── 2. Visible buttons (running state) ──────────────────────
 
-  test('running card shows icon buttons (Terminal, Desktop, Editor, Apps, Upload, Download)', async ({ page }) => {
+  test('a running card shows the view buttons, Settings and More actions only', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    // All buttons (view + action) are icon-only UButtons
-    const iconButtons = card.locator('button');
-    await expect(iconButtons.first()).toBeVisible({ timeout: 10_000 });
-    const count = await iconButtons.count();
-    // 9 buttons: Terminal, Desktop, Editor, Apps, Upload, Download + Stop, Archive, Remove
-    expect(count).toBeGreaterThanOrEqual(9);
-  });
-
-  test('icon buttons expose their tooltip text as the accessible name', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    for (const name of ['Terminal', 'Editor', 'Desktop', 'Apps', 'Upload to Workspace', 'Download Workspace', 'Export worker', 'Settings', 'Stop', 'Rebuild', 'Archive', 'Remove']) {
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    for (const name of [...VIEW_BUTTONS, 'Settings', 'More actions']) {
       await expect(card.getByRole('button', { name, exact: true })).toBeVisible();
     }
-    // Button order is part of the contract (index-based clicks elsewhere).
-    await expect(card.locator('button').first()).toHaveAttribute('aria-label', 'Terminal');
+    for (const name of MENU_ONLY) {
+      await expect(card.getByRole('button', { name, exact: true })).toHaveCount(0);
+    }
+    // The name button + 4 views + Settings + More actions.
+    await expect(card.getByRole('button')).toHaveCount(7);
+    // No image id line any more; live metrics keep their test id.
+    await expect(card.locator('.card-actions')).toHaveCount(0);
   });
 
-  // ─── 3. Action Buttons ───────────────────────────────────────
-
-  test('Stop button visible when running', async ({ page }) => {
+  test('the Terminal button shows its tooltip on hover', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    expect(await hasButtonWithTooltip(card, page, 'Stop')).toBe(true);
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    const box = (await card.getByRole('button', { name: 'Terminal', exact: true }).boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await expect(page.locator('[role="tooltip"]').first()).toHaveText('Terminal', { timeout: 5_000 });
   });
 
-  test('Archive button visible', async ({ page }) => {
+  test('the More actions menu of a running worker', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    expect(await hasButtonWithTooltip(card, page, 'Archive')).toBe(true);
+    await expect(workerCard(page, displayName)).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    const menu = await openWorkerMenu(page, displayName);
+    for (const label of ['Restart', 'Stop', 'Rebuild', 'Upload to workspace', 'Download workspace', 'Export worker', 'Move up', 'Move down', 'Archive', 'Remove']) {
+      await expect(menuItem(menu, label)).toBeVisible();
+    }
+    await expect(menuItem(menu, 'Start')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
   });
 
-  test('Remove button visible', async ({ page }) => {
+  // ─── 3. State transitions ────────────────────────────────────
+
+  test('Stop (menu) stops the container', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    expect(await hasButtonWithTooltip(card, page, 'Remove')).toBe(true);
+    await expect(workerCard(page, displayName)).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await chooseWorkerMenuItem(page, displayName, 'Stop');
+    // Stopping needs no confirmation; the card stays in the default (All) list.
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'stopped', { timeout: 30_000 });
+    await expect(card.getByText('stopped', { exact: true })).toBeVisible();
   });
 
-  test('Restart button not visible when running', async ({ page }) => {
+  test('a stopped card hides the view buttons and offers Start', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    expect(await hasButtonWithTooltip(card, page, 'Restart')).toBe(false);
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'stopped', { timeout: 15_000 });
+    for (const name of VIEW_BUTTONS) {
+      await expect(card.getByRole('button', { name, exact: true })).toHaveCount(0);
+    }
+    await expect(card.getByRole('button', { name: 'Start', exact: true })).toBeVisible();
+    // The name button, Start, Settings and More actions.
+    await expect(card.getByRole('button')).toHaveCount(4);
+    await expect(card.locator('[data-testid="worker-metrics"]')).toHaveCount(0);
   });
 
-  // ─── 4. State Transitions ────────────────────────────────────
-
-  test('Stop button stops container (status changes to "stopped")', async ({ page }) => {
+  test('the More actions menu of a stopped worker', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const stopBtn = await findButtonByTooltip(card, page, 'Stop');
-    await stopBtn.click();
-    // Stopping moves the worker out of the Workers tab into the Stopped tab.
-    await selectSidebarTab(page, 'Stopped');
-    const stoppedCard = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(stoppedCard.getByText('stopped', { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(workerCard(page, displayName)).toHaveAttribute('data-status', 'stopped', { timeout: 15_000 });
+    const menu = await openWorkerMenu(page, displayName);
+    for (const label of ['Start', 'Rebuild', 'Export worker', 'Archive', 'Remove']) {
+      await expect(menuItem(menu, label)).toBeVisible();
+    }
+    for (const label of ['Stop', 'Restart', 'Upload to workspace', 'Download workspace']) {
+      await expect(menuItem(menu, label)).toHaveCount(0);
+    }
+    await page.keyboard.press('Escape');
   });
 
-  test('after stop, view buttons (Terminal, Desktop, Editor, Apps) are hidden', async ({ page }) => {
+  test('the Start button starts the worker again', async ({ page }) => {
     await goToDashboard(page);
-    // The worker is stopped from the previous test → it lives in the Stopped tab.
-    await selectSidebarTab(page, 'Stopped');
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    await expect(card.getByText('stopped', { exact: true })).toBeVisible({ timeout: 15_000 });
-    // Container is stopped from previous test; view + workspace buttons (Terminal,
-    // Desktop, Upload, etc.) are hidden (v-if="isRunning") but action buttons remain
-    const iconButtons = card.locator('button');
-    const count = await iconButtons.count();
-    // 5 buttons remain: Settings, Restart, Rebuild, Archive, Remove. View +
-    // workspace buttons (incl. Export, grouped with the workspace actions) are
-    // running-only (v-if="isRunning"), per FEATURES §4.2.
-    expect(count).toBe(5);
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'stopped', { timeout: 15_000 });
+    await card.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    for (const name of VIEW_BUTTONS) {
+      await expect(card.getByRole('button', { name, exact: true })).toBeVisible();
+    }
+    await expect(card.getByRole('button', { name: 'Start', exact: true })).toHaveCount(0);
   });
 
-  test('Restart button appears when stopped', async ({ page }) => {
+  // ─── 4. Settings modal ───────────────────────────────────────
+
+  test('clicking the worker name opens its settings modal', async ({ page }) => {
     await goToDashboard(page);
-    await selectSidebarTab(page, 'Stopped');
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    await expect(card.getByText('stopped', { exact: true })).toBeVisible({ timeout: 15_000 });
-    expect(await hasButtonWithTooltip(card, page, 'Restart')).toBe(true);
-    // Stop button should be hidden when stopped
-    expect(await hasButtonWithTooltip(card, page, 'Stop')).toBe(false);
+    await workerCard(page, displayName).locator('.worker-card-name').click();
+    await expect(page.getByRole('dialog', { name: `${displayName} — Settings` })).toBeVisible({ timeout: 10_000 });
   });
 
-  test('Restart restarts container (status changes to "running")', async ({ page }) => {
+  test('the settings modal shows the worker info', async ({ page }) => {
     await goToDashboard(page);
-    await selectSidebarTab(page, 'Stopped');
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.getByText('stopped', { exact: true })).toBeVisible({ timeout: 15_000 });
-    const restartBtn = await findButtonByTooltip(card, page, 'Restart');
-    await restartBtn.click();
-    // Restarting moves the worker back to the Workers tab.
-    await selectSidebarTab(page, 'Workers');
-    const runningCard = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(runningCard.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    // After restart, Stop should be back and Restart should be gone
-    expect(await hasButtonWithTooltip(runningCard, page, 'Stop')).toBe(true);
-    expect(await hasButtonWithTooltip(runningCard, page, 'Restart')).toBe(false);
-  });
-
-  // ─── 5. Detail Modal ────────────────────────────────────────
-
-  test('clicking container name area opens detail modal', async ({ page }) => {
-    await goToDashboard(page);
-    await page.waitForSelector(`h3:has-text("${displayName}")`, { timeout: 15_000 });
-    // Click the name heading to open the detail modal
-    await page.locator(`h3:has-text("${displayName}")`).first().click();
-    await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('detail modal shows container info', async ({ page }) => {
-    await goToDashboard(page);
-    await page.waitForSelector(`h3:has-text("${displayName}")`, { timeout: 15_000 });
-    await page.locator(`h3:has-text("${displayName}")`).first().click();
-    const dialog = page.locator('[role="dialog"]');
+    await workerCard(page, displayName).getByRole('button', { name: 'Settings', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: `${displayName} — Settings` });
     await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await expect(dialog.getByText('running', { exact: true })).toBeVisible();
 
-    // Header shows display name and status badge
-    await expect(dialog.locator('h2')).toContainText(displayName);
-    await expect(dialog.locator('text=running')).toBeVisible();
+    await dialog.getByRole('tab', { name: 'Info' }).click();
+    const info = dialog.getByTestId('worker-info');
+    await expect(info).toBeVisible();
+    for (const label of ['Worker ID', 'Container ID', 'Image', 'Image ID']) {
+      await expect(info.getByText(label, { exact: true })).toBeVisible();
+    }
+    await expect(info.getByText(containerId, { exact: true })).toBeVisible();
 
-    // Worker section shows key fields
-    await expect(dialog.getByText('Worker', { exact: true })).toBeVisible();
-    await expect(dialog.getByText('Worker ID', { exact: true })).toBeVisible();
-    await expect(dialog.getByText('Container ID', { exact: true })).toBeVisible();
-    await expect(dialog.getByText('Image', { exact: true }).first()).toBeVisible();
-    await expect(dialog.getByText('Image ID', { exact: true })).toBeVisible();
-    await expect(dialog.getByText('Created', { exact: true })).toBeVisible();
-
-    // Close via Escape
+    // Nothing was edited, so Escape closes it.
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden({ timeout: 10_000 });
   });
 
-  // ─── 6. Archive Action ──────────────────────────────────────
+  // ─── 5. Filtered list ────────────────────────────────────────
 
-  test.describe('Archive action', () => {
-    test('archive button removes card from active list', async ({ request, page }) => {
-      // This test consumes the worker; create a dedicated one so it doesn't
-      // interfere with the serial flow above.
-      const archiveDisplayName = `CardArchive-${Date.now()}`;
-      const archiveContainer = await createWorker(request, { displayName: archiveDisplayName });
-      let cleanupId: string | undefined = archiveContainer.id;
-      try {
-        await goToDashboard(page);
-        const card = page.locator('.rounded-lg').filter({ hasText: archiveDisplayName }).first();
-        await expect(card).toBeVisible({ timeout: 15_000 });
-        acceptNextConfirm(page);
-        const archiveBtn = await findButtonByTooltip(card, page, 'Archive');
-        await archiveBtn.click();
-        await expect(page.locator(`h3:has-text("${archiveDisplayName}")`)).toBeHidden({ timeout: 30_000 });
-        cleanupId = undefined; // Archived — no active container to remove
-      } finally {
-        if (cleanupId) {
-          await cleanupWorker(request, cleanupId);
-        }
-      }
-    });
+  test('the card hides under the Stopped filter while running', async ({ page }) => {
+    await goToDashboard(page);
+    await expect(workerCard(page, displayName)).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await setWorkerFilter(page, 'Stopped');
+    await expect(workerCard(page, displayName)).toHaveCount(0);
+    await setWorkerFilter(page, 'Running');
+    await expect(workerCard(page, displayName)).toBeVisible();
   });
 });
 
-// ─── 7. Rename (via Settings modal) ────────────────────────────
-// The Settings pencil opens the Worker Settings modal where the display name is
-// an editable field applied without a rebuild. Exercised on a dedicated worker so it never
-// interferes with the serial flow above.
+// ─── 6. Archive via the menu (dedicated worker) ────────────────
 
-test.describe.serial('Container Card — Settings pencil opens the settings modal', () => {
+test.describe('Container Card — archive', () => {
+  test('Archive (menu + confirm) removes the card from the list', async ({ request, page }) => {
+    const archiveDisplayName = `CardArchive-${Date.now()}`;
+    const archiveContainer = await createWorker(request, { displayName: archiveDisplayName });
+    const api = new ApiClient(request);
+    let archived = false;
+    try {
+      await goToDashboard(page);
+      await expect(workerCard(page, archiveDisplayName)).toBeVisible({ timeout: 15_000 });
+      await chooseWorkerMenuItem(page, archiveDisplayName, 'Archive');
+      await expect(page.getByRole('dialog', { name: `Archive ${archiveDisplayName}?` })).toBeVisible();
+      await confirmDialog(page, 'Archive');
+      await expect(workerCard(page, archiveDisplayName)).toHaveCount(0, { timeout: 30_000 });
+      await expect.poll(async () => {
+        const { body } = await api.listArchived();
+        return (body as { id: string }[]).some((w) => w.id === archiveContainer.id);
+      }, { timeout: 30_000 }).toBe(true);
+      archived = true;
+    } finally {
+      if (archived) {
+        try { await api.deleteArchivedWorker(archiveContainer.id); } catch { /* ignore */ }
+      } else {
+        await cleanupWorker(request, archiveContainer.id);
+      }
+    }
+  });
+});
+
+// ─── 7. Rename (via the Settings modal) ────────────────────────
+
+test.describe.serial('Container Card — Settings button opens the settings modal', () => {
   let containerId: string;
   let displayName: string;
 
@@ -266,37 +243,30 @@ test.describe.serial('Container Card — Settings pencil opens the settings moda
   });
 
   test.afterAll(async ({ request }) => {
-    if (containerId) {
-      await cleanupWorker(request, containerId);
-    }
+    if (containerId) await cleanupWorker(request, containerId);
   });
 
-  test('Settings pencil opens the modal and renames via the display-name field', async ({ page }) => {
+  test('Settings opens the modal and renames via the display-name field', async ({ page }) => {
     const newDisplayName = `CardRenamed-${Date.now()}`;
 
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
+    const card = workerCard(page, displayName);
     await expect(card).toBeVisible({ timeout: 15_000 });
+    await card.getByRole('button', { name: 'Settings', exact: true }).click();
 
-    // Click the Settings (i-lucide-pencil) button — it opens the settings modal.
-    const settingsBtn = await findButtonByTooltip(card, page, 'Settings');
-    await settingsBtn.click();
-
-    const dialog = page.locator('[role="dialog"]');
+    const dialog = page.getByRole('dialog', { name: `${displayName} — Settings` });
     await expect(dialog).toBeVisible({ timeout: 10_000 });
 
-    // Edit the display-name field and Save (no rebuild for a name change).
-    const nameInput = dialog.getByPlaceholder('Worker label');
+    // A name change applies without a rebuild.
+    const nameInput = dialog.getByLabel('Display name');
     await expect(nameInput).toHaveValue(displayName);
     await nameInput.fill(newDisplayName);
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
-
     await expect(dialog).toBeHidden({ timeout: 10_000 });
 
-    // The card title updates to the new label and the old one is gone.
-    await expect(page.locator(`h3:has-text("${newDisplayName}")`).first()).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator(`h3:has-text("${displayName}")`)).toHaveCount(0);
-
+    // The card is renamed in place; the old label is gone.
+    await expect(workerCard(page, newDisplayName)).toBeVisible({ timeout: 15_000 });
+    await expect(workerCard(page, displayName)).toHaveCount(0);
     displayName = newDisplayName;
   });
 });

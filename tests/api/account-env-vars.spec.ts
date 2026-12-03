@@ -180,6 +180,21 @@ test.describe('Account env vars (per-user) API', () => {
     }
   });
 
+  test('rejects names the worker boot depends on, but accepts the boot tunables', async () => {
+    const u = await createUserAndSignIn('user', 'invalid-boot-reserved');
+    try {
+      // In the container env these would change how every boot phase runs.
+      for (const key of ['PHASE_LABEL', 'BASH_ENV', 'IFS', 'AGENTOR_WORKER_TOKEN', 'AGENTOR_RUN', 'TMUX']) {
+        const { status } = await u.api.putAccountEnvVars({ envVars: [{ key, value: 'x' }] });
+        expect(status, key).toBe(400);
+      }
+      const ok = await u.api.putAccountEnvVars({ envVars: [{ key: 'AGENTOR_SETUP_TIMEOUT', value: '600' }] });
+      expect(ok.status).toBe(200);
+    } finally {
+      await cleanupUser(u);
+    }
+  });
+
   test('rejects duplicate env var keys', async () => {
     const u = await createUserAndSignIn('user', 'invalid-dup');
     try {

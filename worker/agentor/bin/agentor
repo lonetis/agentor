@@ -1,0 +1,850 @@
+#!/bin/bash
+# agentor — control this worker and the Agentor platform from inside it.
+# Thin client over the orchestrator's worker-self API ($ORCHESTRATOR_URL/api/
+# worker-self/*), which identifies the worker by its address on the Docker
+# network plus its worker token ($AGENTOR_WORKER_TOKEN, sent as the
+# X-Agentor-Worker-Token header on every call): no login. Run `agentor --help`.
+set -o pipefail
+. /opt/agentor/lib/common.sh
+. /opt/agentor/lib/settings.sh
+
+PROG=agentor
+# Temporary files live in one directory removed on exit (files created inside
+# command substitutions included).
+TMPD=$(mktemp -d "${TMPDIR:-/tmp}/agentor.XXXXXX") || { echo "$PROG: cannot create a temporary directory" >&2; exit 1; }
+trap 'rm -rf "$TMPD"' EXIT
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+usage_error() { printf '%s: %s\n' "$PROG" "$1" >&2; printf "Run '%s %s--help' for usage.\n" "$PROG" "${2:+$2 }" >&2; exit 2; }
+info() { printf '%s\n' "$*" >&2; }
+tmpfile() { mktemp "$TMPD/${1:-tmp}.XXXXXX" || die "cannot create a temporary file"; }
+is_help() { [[ ${1:-} == -h || ${1:-} == --help || ${1:-} == help ]]; }
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+
+env_name() {
+    local n
+    n=$(settings_get .environment.name)
+    [ -n "$n" ] || n="this worker's environment"
+    echo "$n"
+}
+platform_access() { local p; p=$(settings_get .environment.platformAccess); echo "${p:-${AGENTOR_PLATFORM_ACCESS:-unknown}}"; }
+
+# Explain a failed request. $1 = context (what the call needs), $2 = status,
+# $3 = response body file.
+explain_error() {
+    local ctx=$1 status=$2 body=$3 msg
+    msg=$(jq -r '.statusMessage // .message // .error // empty' "$body" 2>/dev/null)
+    [ -n "$msg" ] || msg=$(head -c 300 "$body" 2>/dev/null | tr '\n' ' ')
+    printf '%s: request failed (HTTP %s)%s\n' "$PROG" "$status" "${msg:+: $msg}" >&2
+    case $status in
+        401)
+            info "The orchestrator did not recognise this container as an Agentor worker — it identifies workers"
+            info "by their address on the Docker network plus their worker token (\$AGENTOR_WORKER_TOKEN), so this"
+            info "command only works inside a running worker."
+            ;;
+        403)
+            case $ctx in
+                self)
+                    info "Changing this worker through the platform needs the environment's platform access to be"
+                    info "'self' or 'owner'; '$(env_name)' has '$(platform_access)'. The user can change it in the"
+                    info "dashboard: Environments → $(env_name) → Platform access."
+                    ;;
+                owner)
+                    info "This needs the environment's platform access to be 'owner' (act as the user on the whole"
+                    info "platform); '$(env_name)' has '$(platform_access)'. The user can change it in the"
+                    info "dashboard: Environments → $(env_name) → Platform access."
+                    ;;
+                expose:*)
+                    info "The environment '$(env_name)' does not expose this API to its workers. The user can enable"
+                    info "it in the dashboard: Environments → $(env_name) → Expose APIs → ${ctx#expose:}."
+                    ;;
+            esac
+            ;;
+        409)
+            info "The orchestrator does not consider this worker running (it may still be starting or rebuilding)."
+            ;;
+    esac
+}
+
+# request <context> <METHOD> <path under /api/worker-self> [body-file]
+# On success the response body is in $RESP (a file) and the function returns 0;
+# on failure it explains the error and exits 1.
+request() {
+    local ctx=$1 method=$2 path=$3 body=${4:-} err status
+    RESP=$(tmpfile) || exit 1
+    err=$(tmpfile) || exit 1
+    local args=(-sS -X "$method" -o "$RESP" -w '%{http_code}' --connect-timeout 5
+        --max-time "$(tunable_int AGENTOR_API_TIMEOUT 120)" -H 'Accept: application/json' -H "$(worker_auth_header)")
+    [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data-binary "@$body")
+    if ! status=$(curl "${args[@]}" "$AGENTOR_API$path" 2> "$err"); then
+        die "cannot reach the orchestrator at $ORCHESTRATOR_URL ($(tr '\n' ' ' < "$err"))"
+    fi
+    if [[ $status != 2* ]]; then
+        explain_error "$ctx" "$status" "$RESP"
+        exit 1
+    fi
+}
+
+# JSON body file from a jq expression. Usage: body=$(json_body '{a: $x}' --arg x 1)
+json_body() {
+    local expr=$1 f
+    shift
+    f=$(tmpfile) || exit 1
+    jq -n "$@" "$expr" > "$f" || die "could not build the request body"
+    echo "$f"
+}
+
+print_json() { jq . "$1" 2>/dev/null || cat "$1"; }
+
+# Refresh the local settings copy (used by run/restart so they act on the
+# current scripts). Warn instead of failing when the orchestrator is away.
+refresh_settings() {
+    if ! settings_refresh 2; then
+        info "warning: could not refresh the worker settings from the orchestrator — using the copy from $(settings_get .fetchedAt) ($(settings_get .source))"
+    fi
+    [ -s "$AGENTOR_SETTINGS_FILE" ] || die "no worker settings available"
+}
+
+# ---------------------------------------------------------------------------
+# Help
+# ---------------------------------------------------------------------------
+
+help_main() {
+    cat <<EOF
+Usage: agentor <command> [arguments]
+
+Control this Agentor worker and the platform from inside it. Talks to the
+orchestrator at \$ORCHESTRATOR_URL ($ORCHESTRATOR_URL), which identifies this
+worker by its network address and its worker token (\$AGENTOR_WORKER_TOKEN,
+sent automatically) — no login needed.
+
+This worker
+  info                 identity, environment, platform access, exposed APIs
+  status               boot phases and their results (this start)
+  settings [get]       the worker's live settings (and its environment's)
+  settings patch JSON  change displayName / setupScript / initScript / repos
+  rebuild              recreate the container from the current image and settings
+  restart              restart the container (re-runs setup + init scripts)
+
+Persist your project across rebuilds
+  setup show|set|edit|clear|run   the worker's setup script (every start, before the agents)
+  init  show|set|edit|clear|restart  the worker's init script (tmux window at start)
+  guide                the Agentor platform guide (also installed as the skill "agentor")
+
+Platform
+  env show|list|use ID  this worker's environment / switch it (list + use need 'owner')
+  ssh-keys sync|list   SSH private keys attached to this worker
+  ports list|add|rm    host port mappings to this worker
+  domains list|add|rm  domain mappings (HTTP/HTTPS/TCP via Traefik) to this worker
+  usage [refresh]      the user's agent usage limits
+  api METHOD PATH [BODY]  call any platform REST endpoint as the user ('owner' only)
+  mcp-url              the worker MCP endpoint ('owner' only)
+
+What a worker may do depends on its environment's platform access:
+  none   read-only (info, settings, guide, mappings/usage if exposed)
+  self   + change this worker's own settings and scripts, rebuild, restart
+  owner  + the whole platform as the user (agentor api, env use, worker MCP)
+Current: $(platform_access)
+
+Run 'agentor <command> --help' for details.
+EOF
+}
+
+help_info() { echo "Usage: agentor info
+
+Print this worker's identity as the orchestrator sees it: worker id, container
+name, display name, owner, status, environment id, platform access and which
+worker APIs (port mappings, domain mappings, usage) its environment exposes."; }
+
+help_status() { echo "Usage: agentor status [--json]
+
+Show this start's boot phases from /run/agentor/boot-status.json: done, warn
+(failed or timed out — the boot went on), skip, still running. Logs:
+  /var/log/agentor/boot.log           the whole boot (previous start: boot.prev.log)
+  /var/log/agentor/setup-<kind>.log   setup script output (environment, worker)"; }
+
+help_guide() { echo "Usage: agentor guide
+
+Print the Agentor platform guide: what survives a rebuild, how to persist the
+project setup in the setup/init scripts, platform access, ports, domains, SSH
+keys, apps. Agents also get it as the skill 'agentor'."; }
+
+help_settings() { echo "Usage: agentor settings [get]
+       agentor settings patch JSON|@FILE|-
+
+get    Print the live settings of this worker and its environment (the scripts,
+       repos, SSH keys, pending rebuild, platform access, exposed APIs).
+patch  Change fields of this worker (needs platform access 'self'):
+         displayName   applies immediately
+         setupScript   applies on the next start
+         initScript    applies on the next start
+         repos         [{provider, url, branch?}] — REPLACES the whole list: read
+                       the current one with 'agentor settings' and send it back
+                       with your change; applies on the next rebuild
+         environmentId needs 'owner' — applies on the next rebuild (see 'agentor env use')
+       Example: agentor settings patch '{\"displayName\": \"api server\"}'"; }
+
+help_setup() { echo "Usage: agentor setup show [worker|environment]
+       agentor setup set FILE|-
+       agentor setup edit
+       agentor setup clear
+       agentor setup run [worker|environment|all]
+
+The setup scripts run at EVERY container start (restart, rebuild, image update)
+after the network firewall and before the init scripts: first the
+environment's, then this worker's. Everything outside /workspace and the agent
+data (~/.claude, ~/.codex, ~/.gemini, …) is lost on a rebuild — install system
+packages, tools and services in the worker's setup script so a rebuild restores
+a working project.
+
+Write it idempotent and non-interactive: it has no stdin (use apt-get -y, npm
+ci, …), runs as user 'agent' (passwordless sudo) in /workspace, and is killed
+after \$AGENTOR_SETUP_TIMEOUT seconds (default 1800). Output goes to the
+container log and /var/log/agentor/setup-<kind>.log.
+
+show   print a setup script (default: this worker's)
+set    replace this worker's setup script with FILE (- = stdin); needs 'self'
+edit   edit this worker's setup script in \$EDITOR; needs 'self'
+clear  remove this worker's setup script; needs 'self'
+run    run the setup scripts now, like a start does (default: all) — test a
+       script before relying on it, then 'agentor rebuild' to prove it
+
+The environment's script is shared by every worker of the environment; change
+it in the dashboard (or 'agentor api PUT /api/environments/ID …' with 'owner')."; }
+
+help_init() { echo "Usage: agentor init show [worker|environment]
+       agentor init set FILE|-
+       agentor init edit
+       agentor init clear
+       agentor init restart [worker|environment] [--force]
+
+The init scripts start the worker's long-running processes after every start,
+in tmux (session 'main'): window 0 ('main') runs the environment's init script
+if it has one, else this worker's, else a shell. When both exist, this worker's
+runs in window 'init'. When an init script exits, a plain shell replaces it —
+it is not restarted automatically. Typical use: start the dev server, or launch
+an agent CLI. Unlike setup scripts, init scripts are interactive (they own a
+terminal).
+
+show     print an init script (default: this worker's)
+set      replace this worker's init script with FILE (- = stdin); needs 'self'
+edit     edit it in \$EDITOR; needs 'self'
+clear    remove it; needs 'self'
+restart  (re)start an init script in its window now (default: worker). Without
+         an init window yet, it takes over window 0 only while that is an idle
+         shell — when something runs there (a process you started by hand,
+         this command itself) it opens a new window instead. Refuses to
+         restart the window you are running in. --force overrides both."; }
+
+help_env() { echo "Usage: agentor env show
+       agentor env list
+       agentor env use ENVIRONMENT_ID
+
+show  the environment this worker runs with (its current content): name,
+      scripts, platform access, network mode, Docker-in-Docker, exposed APIs
+list  environments the user can assign (needs platform access 'owner'): the
+      default environment and the user's own
+use   assign another environment to this worker (needs 'owner'). The switch
+      takes effect on the next 'agentor rebuild' — until then the worker keeps
+      the old environment entirely (platform access, exposed APIs, scripts,
+      network, Docker, env vars)"; }
+
+help_rebuild() { echo "Usage: agentor rebuild
+
+Recreate this container from the current worker image and settings (applies a
+changed environment, repos, mounts and image updates). /workspace and the agent
+data survive; everything else is rebuilt — the setup scripts then restore it.
+The command returns at once (HTTP 202); the container goes away a moment later,
+so this shell and every process in the worker end. Needs platform access 'self'."; }
+
+help_restart() { echo "Usage: agentor restart
+
+Restart this container (same image and baked settings): every process ends,
+the boot runs again with the live setup and init scripts. Returns at once
+(HTTP 202). Needs platform access 'self'."; }
+
+help_ssh_keys() { echo "Usage: agentor ssh-keys sync|list
+
+SSH private keys the user attached to this worker (Account → SSH keys, Worker
+settings → SSH keys) are written to /run/agentor/ssh/<name> (memory only) and
+listed in ~/.ssh/config (Host *); the signing key, if one is chosen, signs git
+commits and tags. Remotes like git@github.com:org/repo.git use them when the
+user has no access token for that git provider.
+
+sync  fetch the attached keys again and update the files and git signing (the
+      orchestrator does this automatically when the attachment changes)
+list  show the attached keys (never prints private keys)
+
+ssh offers every attached key in turn, and servers disconnect after a few
+failed ones (OpenSSH MaxAuthTries, default 6). With many keys, add your own
+block ABOVE the managed one in ~/.ssh/config so the right key goes first:
+  Host deploy.example.com
+      IdentityFile /run/agentor/ssh/<name>"; }
+
+help_ports() { echo "Usage: agentor ports list
+       agentor ports add EXTERNAL_PORT INTERNAL_PORT [--type localhost|external]
+       agentor ports rm EXTERNAL_PORT
+
+Map a host port to a port of this worker (Traefik TCP entrypoint).
+  localhost  reachable only on the host (127.0.0.1) — default
+  external   reachable from the network (0.0.0.0)
+Example: agentor ports add 9000 3000   → http://localhost:9000 on the host.
+Requires the environment to expose the port mapping API."; }
+
+help_domains() { echo "Usage: agentor domains list
+       agentor domains add SUBDOMAIN INTERNAL_PORT [--base-domain D] [--protocol http|https|tcp]
+                           [--path /prefix] [--wildcard] [--auth USER:PASSWORD]
+       agentor domains rm MAPPING_ID
+       agentor domains status
+
+Route SUBDOMAIN.BASE_DOMAIN[/path] to a port of this worker through Traefik.
+Use '' (or -) as SUBDOMAIN for the bare base domain. Defaults: the first base
+domain, https when that domain has TLS (else http). The path prefix is stripped
+before forwarding. 'status' lists the base domains and their TLS setup.
+Requires the environment to expose the domain mapping API."; }
+
+help_usage() { echo "Usage: agentor usage [refresh]
+
+The user's agent usage limits (Claude, Codex, Antigravity: session / weekly
+windows, reset times). 'refresh' polls the providers now. Requires the
+environment to expose the usage API."; }
+
+help_api() { echo "Usage: agentor api METHOD PATH [JSON|@FILE|-]
+
+Call any Agentor REST endpoint as the user who owns this worker (role 'user'),
+through the worker platform proxy. Needs platform access 'owner'. PATH is the
+REST path with or without the /api prefix; the response body is printed as is.
+Account, user and worker-self routes are not available to workers.
+Examples:
+  agentor api GET /api/containers
+  agentor api GET environments
+  agentor api POST /api/containers '{\"displayName\": \"helper\"}'
+The full API reference is at \$ORCHESTRATOR_URL/api/docs.
+A call gives up after 900 s (AGENTOR_API_TIMEOUT=<seconds> changes it)."; }
+
+help_mcp_url() { echo "Usage: agentor mcp-url
+
+Print the worker MCP endpoint (streamable HTTP, no OAuth): the platform's tools
+as the user who owns this worker. The URL carries this worker's token as the
+'token' query parameter (MCP clients that can set headers may send
+X-Agentor-Worker-Token instead) — treat it as a secret; it changes with every
+rebuild. The agents are configured with it as MCP server 'agentor' at every
+start while platform access is 'owner'."; }
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_info() {
+    is_help "${1:-}" && { help_info; return; }
+    request info GET /info
+    print_json "$RESP"
+}
+
+cmd_status() {
+    is_help "${1:-}" && { help_status; return; }
+    [ -s "$AGENTOR_STATUS_FILE" ] || die "no boot status at $AGENTOR_STATUS_FILE (is this an Agentor worker?)"
+    if [ "${1:-}" = --json ]; then
+        cat "$AGENTOR_STATUS_FILE"
+        return
+    fi
+    jq -r '
+        def mark: {done: "✓", warn: "⚠", skip: "–", active: "…", pending: " ", failed: "✗"}[.] // "?";
+        def dur: if . == null then "" elif . >= 1000 then "\((. / 100 | floor) / 10)s" else "\(.)ms" end;
+        "Boot: \(.state)  (started \(.startedAt)\(if .readyAt then ", ready \(.readyAt)" else "" end); settings: \(.settingsSource // "unknown"))",
+        (.phases[] | "  \(.status | mark) \(.id | . + (" " * (12 - length)))\(.label)\(if .durationMs then "  (\(.durationMs | dur))" else "" end)"),
+        "Log: \(.log)   Setup output: /var/log/agentor/setup-<environment|worker>.log"
+    ' "$AGENTOR_STATUS_FILE"
+}
+
+cmd_guide() {
+    is_help "${1:-}" && { help_guide; return; }
+    local out
+    out=$(tmpfile) || exit 1
+    if api_get_to /platform-guide "$out" 15 && [ -s "$out" ]; then
+        cat "$out"
+    elif [ -s "$AGENTOR_GUIDE_FILE" ]; then
+        info "(orchestrator unreachable — showing the copy fetched at boot)"
+        cat "$AGENTOR_GUIDE_FILE"
+    else
+        die "cannot fetch the platform guide from $AGENTOR_API/platform-guide"
+    fi
+}
+
+cmd_settings() {
+    local sub=${1:-get}
+    is_help "$sub" && { help_settings; return; }
+    case $sub in
+        get)
+            request info GET /settings
+            local norm
+            norm=$(settings_normalize_live < "$RESP") && settings_store "$norm"
+            print_json "$RESP"
+            ;;
+        patch)
+            [ -n "${2:-}" ] || usage_error "missing JSON" settings
+            local body
+            body=$(tmpfile) || exit 1
+            case $2 in
+                @*) cat -- "${2#@}" > "$body" || die "cannot read ${2#@}" ;;
+                -) cat > "$body" ;;
+                *) printf '%s' "$2" > "$body" ;;
+            esac
+            jq -e 'type == "object"' "$body" > /dev/null 2>&1 || die "the body must be a JSON object"
+            request self PATCH /settings "$body"
+            settings_refresh 1 > /dev/null 2>&1 || true
+            print_json "$RESP"
+            ;;
+        *) usage_error "unknown settings command: $sub" settings ;;
+    esac
+}
+
+# Shared by `setup` and `init`: show / set / edit / clear of a worker script.
+# $1 = field (setupScript|initScript), $2 = command name, then the arguments.
+script_command() {
+    local field=$1 name=$2 sub=${3:-}
+    shift 3 2> /dev/null || shift $#
+    case $sub in
+        show)
+            local kind=${1:-worker}
+            [[ $kind == worker || $kind == environment ]] || usage_error "expected worker or environment, got '$kind'" "$name"
+            # Live copy first; when the orchestrator is unreachable, the copy
+            # this boot works with (same shape for both scripts).
+            RESP=$(tmpfile) || exit 1
+            if ! { api_get_to /settings "$RESP" 15 && jq -e '(.worker | type) == "object"' "$RESP" > /dev/null 2>&1; }; then
+                if [ -s "$AGENTOR_SETTINGS_FILE" ]; then
+                    info "(orchestrator unreachable — showing the $(settings_get .source) copy from $(settings_get .fetchedAt))"
+                    cp "$AGENTOR_SETTINGS_FILE" "$RESP"
+                else
+                    request info GET /settings   # explains the error and exits
+                fi
+            fi
+            jq -j --arg k "$kind" --arg f "$field" '.[$k][$f] // ""' "$RESP"
+            [ -t 1 ] && [ -n "$(jq -r --arg k "$kind" --arg f "$field" '.[$k][$f] // ""' "$RESP")" ] && echo
+            return 0
+            ;;
+        set | clear)
+            local content="" src=${1:-}
+            if [ "$sub" = set ]; then
+                [ -n "$src" ] || usage_error "missing FILE (use - to read from stdin)" "$name"
+                [ "$src" = - ] || [ -r "$src" ] || die "cannot read $src"
+                # The trailing x keeps the script's final newlines through $(…).
+                content=$(if [ "$src" = - ]; then cat; else cat -- "$src"; fi; printf x) || die "cannot read $src"
+                content=${content%x}
+            fi
+            script_save "$field" "$name" "$content"
+            ;;
+        edit)
+            [ -t 0 ] && [ -t 1 ] || die "'agentor $name edit' needs a terminal — use 'agentor $name set FILE' instead"
+            request info GET /settings
+            local file editor
+            file="$TMPD/$name-script.sh"
+            jq -j --arg f "$field" '.worker[$f] // ""' "$RESP" > "$file"
+            cp "$file" "$file.orig"
+            editor=${VISUAL:-${EDITOR:-}}
+            if [ -z "$editor" ]; then
+                if command -v nano > /dev/null; then editor="nano"; else editor="vi"; fi
+            fi
+            $editor "$file" || die "the editor exited with an error — nothing saved"
+            if cmp -s "$file" "$file.orig"; then
+                info "unchanged — nothing saved"
+                return 0
+            fi
+            script_save "$field" "$name" "$(cat "$file"; printf x)" strip-x
+            ;;
+        *) usage_error "unknown $name command: ${sub:-(none)}" "$name" ;;
+    esac
+}
+
+# Usage: script_save <field> <name> <content> [strip-x]
+script_save() {
+    local field=$1 name=$2 content=$3
+    [ "${4:-}" = strip-x ] && content=${content%x}
+    local body
+    body=$(json_body '{($f): $s}' --arg f "$field" --arg s "$content") || exit 1
+    request self PATCH /settings "$body"
+    settings_refresh 1 > /dev/null 2>&1 || true
+    if [ -z "$content" ]; then
+        info "this worker's ${name} script was removed"
+    elif [ "$name" = setup ]; then
+        info "saved — it runs at every start. Test it now: agentor setup run worker"
+    else
+        info "saved — it runs at the next start. Start it now: agentor init restart worker"
+    fi
+}
+
+cmd_setup() {
+    local sub=${1:-}
+    is_help "$sub" && { help_setup; return; }
+    [ -n "$sub" ] || { help_setup; exit 2; }
+    if [ "$sub" = run ]; then
+        local which=${2:-all} kinds kind rc failed=0
+        case $which in
+            all) kinds=(environment worker) ;;
+            worker | environment) kinds=("$which") ;;
+            *) usage_error "expected worker, environment or all, got '$which'" setup ;;
+        esac
+        refresh_settings
+        . "$AGENTOR_HOME/lib/setup.sh"
+        for kind in "${kinds[@]}"; do
+            if ! has_content "$(setup_script_for "$kind")"; then
+                info "no $kind setup script"
+                continue
+            fi
+            info "running the $kind setup script (log: $AGENTOR_LOG_DIR/setup-$kind.log)"
+            run_setup_script "$kind"
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                info "$kind setup script: ok"
+            else
+                info "$kind setup script: FAILED (exit $rc$([ "$rc" -eq 124 ] && echo ', timed out'))"
+                failed=1
+            fi
+        done
+        return $failed
+    fi
+    script_command setupScript setup "$@"
+}
+
+cmd_init() {
+    local sub=${1:-}
+    is_help "$sub" && { help_init; return; }
+    [ -n "$sub" ] || { help_init; exit 2; }
+    if [ "$sub" = restart ]; then
+        shift
+        local kind=worker force=false a
+        for a in "$@"; do
+            case $a in
+                --force) force=true ;;
+                worker | environment) kind=$a ;;
+                *) usage_error "unexpected argument '$a'" init ;;
+            esac
+        done
+        tmux has-session -t main 2> /dev/null || die "tmux session 'main' is not running"
+        refresh_settings
+        . "$AGENTOR_HOME/lib/init.sh"
+        has_content "$(init_script_for "$kind")" || die "there is no $kind init script — nothing to start ('agentor init set' sets the worker's)"
+        local wid w0=""
+        wid=$(init_find_window "$kind")
+        if [ -z "$wid" ]; then
+            # No window runs this kind yet. Window 0 is taken over (as at boot)
+            # only while it is a plain shell with nothing running in it — a
+            # process the user started there by hand, or this very command,
+            # must not be killed — unless --force.
+            w0=$(tmux display-message -p -t main:0 '#{window_id}' 2> /dev/null)
+            if [ -n "$w0" ] && [ "$(tmux show-options -wqv -t "$w0" @agentor-init)" = shell ] \
+                && { $force || init_window_idle "$w0"; }; then
+                wid=$w0
+            else
+                local wname=init
+                [ "$kind" = environment ] && wname=env-init
+                wid=$(init_new_window "$wname" "$kind") || die "cannot create the init window"
+                info "started the $kind init script in new window '$wname' ($wid)"
+                return 0
+            fi
+        fi
+        # Checked before anything changes, so a refusal leaves the window as it was.
+        if [ -n "${TMUX_PANE:-}" ] && ! $force \
+            && [ "$(tmux display-message -p -t "$wid" '#{pane_id}')" = "$TMUX_PANE" ]; then
+            die "refusing to restart the $kind init window: you are running in it (this would end your own process). Use --force to do it anyway."
+        fi
+        if [ "$wid" = "$w0" ]; then
+            init_tag_window "$wid" "$kind" || die "cannot prepare window 0"
+        fi
+        init_respawn "$wid" "$kind" || die "tmux could not restart window $wid"
+        info "restarted the $kind init script in window $(tmux display-message -p -t "$wid" '#{window_index}:#{window_name}')"
+        return 0
+    fi
+    script_command initScript init "$@"
+}
+
+cmd_env() {
+    local sub=${1:-show}
+    is_help "$sub" && { help_env; return; }
+    case $sub in
+        show)
+            request info GET /settings
+            jq '.environment' "$RESP"
+            ;;
+        list)
+            request owner GET /platform/environments
+            jq -r '(if type == "array" then . else (.environments // []) end)[]
+                   | "\(.id)  \(.name)\(if .builtIn then "  (default)" else "" end)  platformAccess=\(.platformAccess // "?")"' "$RESP" 2>/dev/null \
+                || print_json "$RESP"
+            ;;
+        use)
+            [ -n "${2:-}" ] || usage_error "missing ENVIRONMENT_ID ('agentor env list' shows them)" env
+            local body
+            body=$(json_body '{environmentId: $id}' --arg id "$2") || exit 1
+            request owner PATCH /settings "$body"
+            settings_refresh 1 > /dev/null 2>&1 || true
+            info "environment set to $2 — it takes effect on the next rebuild: agentor rebuild"
+            ;;
+        *) usage_error "unknown env command: $sub" env ;;
+    esac
+}
+
+cmd_rebuild() {
+    is_help "${1:-}" && { help_rebuild; return; }
+    request self POST /rebuild
+    info "rebuild accepted — this container will be replaced in a moment (/workspace and agent data are kept)."
+}
+
+cmd_restart() {
+    is_help "${1:-}" && { help_restart; return; }
+    request self POST /restart
+    info "restart accepted — this container restarts in a moment."
+}
+
+cmd_ssh_keys() {
+    local sub=${1:-}
+    is_help "$sub" && { help_ssh_keys; return; }
+    case $sub in
+        sync)
+            . "$AGENTOR_HOME/lib/ssh-keys.sh"
+            [ -d "$AGENTOR_RUN" ] || sudo install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 0755 "$AGENTOR_RUN" \
+                || die "cannot create $AGENTOR_RUN"
+            exec 9> "$AGENTOR_RUN/ssh.lock" || die "cannot lock $AGENTOR_RUN/ssh.lock"
+            flock -w 30 9 || die "another 'agentor ssh-keys sync' is still running"
+            ssh_keys_sync || exit 1
+            ;;
+        list)
+            # The response carries the PRIVATE keys: receive it on the tmpfs
+            # (never /tmp — the container layer outlives this process and is
+            # part of a worker export) and keep only the public fields.
+            local cli_tmp=$TMPD keys
+            TMPD=$(mktemp -d -p "$AGENTOR_RUN" .agentor-cli.XXXXXX) || die "cannot create a temporary directory in $AGENTOR_RUN"
+            trap 'rm -rf "$TMPD" "'"$cli_tmp"'"' EXIT
+            request info GET /ssh-keys
+            keys=$(jq -c '{gitSigningKeyId, keys: [.keys[] | {id, name, publicKey}]}' "$RESP") || die "unexpected response from $AGENTOR_API/ssh-keys"
+            rm -f "$RESP"
+            local signing
+            signing=$(jq -r '.gitSigningKeyId // empty' <<< "$keys")
+            if [ "$(jq '.keys | length' <<< "$keys")" -eq 0 ]; then
+                echo "No SSH keys attached to this worker (Worker settings → SSH keys in the dashboard)."
+                return 0
+            fi
+            local id name pub fp
+            while IFS=$'\t' read -r id name pub; do
+                fp=""
+                [ -f "$AGENTOR_RUN/ssh/$name.pub" ] && fp=$(ssh-keygen -lf "$AGENTOR_RUN/ssh/$name.pub" 2> /dev/null | awk '{print $2}')
+                printf '%s  %s  %s%s%s\n' "$name" "${pub%% *}" "${fp:-not synced}" \
+                    "$([ "$id" = "$signing" ] && echo '  (git signing)')" \
+                    "$([ -f "$AGENTOR_RUN/ssh/$name" ] && echo "  $AGENTOR_RUN/ssh/$name")"
+            done < <(jq -r '.keys[] | [.id, .name, .publicKey] | @tsv' <<< "$keys")
+            ;;
+        *) usage_error "expected sync or list" ssh-keys ;;
+    esac
+}
+
+# An option that takes a value must have one: `shift 2` with a single argument
+# left fails without shifting, and the option loop would spin forever.
+# Usage: need_value <command> "$@"   (the option is $1 of the rest)
+need_value() {
+    local cmd=$1
+    shift
+    [ $# -ge 2 ] || usage_error "option $1 needs a value" "$cmd"
+}
+
+cmd_ports() {
+    local sub=${1:-list}
+    is_help "$sub" && { help_ports; return; }
+    case $sub in
+        list)
+            request expose:portMappings GET /port-mappings
+            if [ "$(jq 'if type == "array" then length else 0 end' "$RESP")" -eq 0 ]; then
+                echo "No port mappings for this worker."
+                return 0
+            fi
+            jq -r '.[] | "\(.externalPort) → :\(.internalPort)  (\(.type))\(if .appType then "  [app \(.appType)]" else "" end)"' "$RESP"
+            ;;
+        add)
+            shift
+            local ext="" int="" type=localhost
+            while [ $# -gt 0 ]; do
+                case $1 in
+                    --type) need_value ports "$@"; type=$2; shift 2 ;;
+                    --type=*) type=${1#--type=}; shift ;;
+                    -*) usage_error "unknown option $1" ports ;;
+                    *) if [ -z "$ext" ]; then ext=$1; elif [ -z "$int" ]; then int=$1; else usage_error "unexpected argument $1" ports; fi; shift ;;
+                esac
+            done
+            [[ $ext =~ ^[0-9]+$ && $int =~ ^[0-9]+$ ]] || usage_error "need EXTERNAL_PORT and INTERNAL_PORT (numbers)" ports
+            [[ $type == localhost || $type == external ]] || usage_error "--type must be localhost or external" ports
+            local body
+            body=$(json_body '{externalPort: ($e | tonumber), internalPort: ($i | tonumber), type: $t}' --arg e "$ext" --arg i "$int" --arg t "$type") || exit 1
+            request expose:portMappings POST /port-mappings "$body"
+            info "mapped host port $ext ($type) → port $int of this worker"
+            ;;
+        rm | remove | delete)
+            [[ ${2:-} =~ ^[0-9]+$ ]] || usage_error "need EXTERNAL_PORT" ports
+            request expose:portMappings DELETE "/port-mappings/$2"
+            info "removed the mapping of host port $2"
+            ;;
+        *) usage_error "unknown ports command: $sub" ports ;;
+    esac
+}
+
+cmd_domains() {
+    local sub=${1:-list}
+    is_help "$sub" && { help_domains; return; }
+    case $sub in
+        list)
+            request expose:domainMappings GET /domain-mappings
+            if [ "$(jq 'if type == "array" then length else 0 end' "$RESP")" -eq 0 ]; then
+                echo "No domain mappings for this worker."
+                return 0
+            fi
+            jq -r '.[] | "\(.id)  \(.protocol)://\(if .wildcard then "*." else "" end)\(if (.subdomain // "") == "" then "" else .subdomain + "." end)\(.baseDomain)\(.path // "") → :\(.internalPort)\(if .basicAuth then "  (basic auth)" else "" end)"' "$RESP"
+            ;;
+        status)
+            request info GET /domain-mapper/status
+            print_json "$RESP"
+            ;;
+        add)
+            shift
+            local sub_name="" sub_set=false port="" base="" proto="" path="" wildcard=false auth=""
+            while [ $# -gt 0 ]; do
+                case $1 in
+                    --base-domain) need_value domains "$@"; base=$2; shift 2 ;;
+                    --base-domain=*) base=${1#*=}; shift ;;
+                    --protocol) need_value domains "$@"; proto=$2; shift 2 ;;
+                    --protocol=*) proto=${1#*=}; shift ;;
+                    --path) need_value domains "$@"; path=$2; shift 2 ;;
+                    --path=*) path=${1#*=}; shift ;;
+                    --wildcard) wildcard=true; shift ;;
+                    --auth) need_value domains "$@"; auth=$2; shift 2 ;;
+                    --auth=*) auth=${1#*=}; shift ;;
+                    -) [ "$sub_set" = false ] && { sub_name=""; sub_set=true; shift; continue; }; usage_error "unexpected argument -" domains ;;
+                    -*) usage_error "unknown option $1" domains ;;
+                    *)
+                        if ! $sub_set; then sub_name=$1; sub_set=true
+                        elif [ -z "$port" ]; then port=$1
+                        else usage_error "unexpected argument $1" domains; fi
+                        shift ;;
+                esac
+            done
+            $sub_set || usage_error "need SUBDOMAIN ('' or - for the bare base domain) and INTERNAL_PORT" domains
+            [[ $port =~ ^[0-9]+$ ]] || usage_error "need INTERNAL_PORT (a number)" domains
+            local status_file
+            if [ -z "$base" ] || [ -z "$proto" ]; then
+                request info GET /domain-mapper/status
+                status_file=$RESP
+                [ "$(jq -r '.enabled' "$status_file")" = true ] || die "domain mapping is not configured on this Agentor installation (no BASE_DOMAINS)"
+                [ -n "$base" ] || base=$(jq -r '.baseDomains[0] // empty' "$status_file")
+                [ -n "$base" ] || die "no base domain available"
+                if [ -z "$proto" ]; then
+                    if [ "$(jq -r --arg d "$base" '(.baseDomainConfigs // [])[] | select(.domain == $d) | .challengeType' "$status_file")" = none ]; then
+                        proto=http
+                    else
+                        proto=https
+                    fi
+                fi
+            fi
+            [[ $proto == http || $proto == https || $proto == tcp ]] || usage_error "--protocol must be http, https or tcp" domains
+            if [ -n "$auth" ] && [[ $auth != *:* ]]; then usage_error "--auth must be USER:PASSWORD" domains; fi
+            local body
+            body=$(json_body '{subdomain: $s, baseDomain: $b, protocol: $p, internalPort: ($port | tonumber), wildcard: $w}
+                + (if $path != "" then {path: $path} else {} end)
+                + (if $auth != "" then {basicAuth: {username: ($auth | split(":")[0]), password: ($auth | split(":")[1:] | join(":"))}} else {} end)' \
+                --arg s "$sub_name" --arg b "$base" --arg p "$proto" --arg port "$port" --argjson w "$wildcard" \
+                --arg path "$path" --arg auth "$auth") || exit 1
+            request expose:domainMappings POST /domain-mappings "$body"
+            local host=$base
+            [ -n "$sub_name" ] && host="$sub_name.$base"
+            info "mapped $proto://$host$path → port $port of this worker (id $(jq -r '.id // "?"' "$RESP"))"
+            ;;
+        rm | remove | delete)
+            [ -n "${2:-}" ] || usage_error "need MAPPING_ID ('agentor domains list' shows them)" domains
+            request expose:domainMappings DELETE "/domain-mappings/$2"
+            info "removed domain mapping $2"
+            ;;
+        *) usage_error "unknown domains command: $sub" domains ;;
+    esac
+}
+
+cmd_usage() {
+    local sub=${1:-}
+    is_help "$sub" && { help_usage; return; }
+    case $sub in
+        "") request expose:usage GET /usage ;;
+        refresh) request expose:usage POST /usage/refresh ;;
+        *) usage_error "unknown usage command: $sub" usage ;;
+    esac
+    print_json "$RESP"
+}
+
+cmd_api() {
+    is_help "${1:-}" && { help_api; return; }
+    local method=${1:-} path=${2:-} data=${3:-}
+    [ -n "$method" ] && [ -n "$path" ] || usage_error "need METHOD and PATH" api
+    method=$(tr '[:lower:]' '[:upper:]' <<< "$method")
+    path=${path#/}
+    path=${path#api/}
+    local body=""
+    if [ -n "$data" ]; then
+        body=$(tmpfile) || exit 1
+        case $data in
+            @*) cat -- "${data#@}" > "$body" || die "cannot read ${data#@}" ;;
+            -) cat > "$body" ;;
+            *) printf '%s' "$data" > "$body" ;;
+        esac
+    fi
+    local err status
+    RESP=$(tmpfile) || exit 1
+    err=$(tmpfile) || exit 1
+    # 900 s: above the longest route-side limit (exec runs up to 600 s).
+    local args=(-sS -X "$method" -o "$RESP" -w '%{http_code}' --connect-timeout 5 --max-time "$(tunable_int AGENTOR_API_TIMEOUT 900)"
+        -H "$(worker_auth_header)")
+    [ -n "$body" ] && args+=(-H 'Content-Type: application/json' --data-binary "@$body")
+    if ! status=$(curl "${args[@]}" "$AGENTOR_API/platform/$path" 2> "$err"); then
+        die "cannot reach the orchestrator at $ORCHESTRATOR_URL ($(tr '\n' ' ' < "$err"))"
+    fi
+    if [[ $status != 2* ]]; then
+        explain_error owner "$status" "$RESP"
+        exit 1
+    fi
+    cat "$RESP"
+    # Keep the prompt on its own line after JSON without a trailing newline.
+    [ -t 1 ] && [ -s "$RESP" ] && [ -n "$(tail -c1 "$RESP")" ] && echo
+    return 0
+}
+
+cmd_mcp_url() {
+    is_help "${1:-}" && { help_mcp_url; return; }
+    worker_mcp_url
+    [ "$(platform_access)" = owner ] || info "note: the worker MCP endpoint needs platform access 'owner' (current: $(platform_access))"
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+    local cmd=${1:-}
+    [ $# -gt 0 ] && shift
+    case $cmd in
+        "" | -h | --help | help)
+            if [ -n "${1:-}" ] && [ "$cmd" = help ]; then main "$1" --help; else help_main; fi
+            ;;
+        info) cmd_info "$@" ;;
+        status) cmd_status "$@" ;;
+        guide) cmd_guide "$@" ;;
+        settings) cmd_settings "$@" ;;
+        setup) cmd_setup "$@" ;;
+        init) cmd_init "$@" ;;
+        env) cmd_env "$@" ;;
+        rebuild) cmd_rebuild "$@" ;;
+        restart) cmd_restart "$@" ;;
+        ssh-keys) cmd_ssh_keys "$@" ;;
+        ports) cmd_ports "$@" ;;
+        domains) cmd_domains "$@" ;;
+        usage) cmd_usage "$@" ;;
+        api) cmd_api "$@" ;;
+        mcp-url) cmd_mcp_url "$@" ;;
+        *) usage_error "unknown command: $cmd" ;;
+    esac
+}
+
+main "$@"

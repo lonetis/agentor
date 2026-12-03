@@ -16,15 +16,42 @@ test.describe('Account modal', () => {
     if (user) await deleteTestUser(user.id);
   });
 
-  test('opens from the sidebar footer and shows profile + password sections', async ({ page, context }) => {
+  test('opens from the sidebar footer on the Profile & security section', async ({ page, context }) => {
     await signInBrowserAsUser(context, user.email, user.password);
     await page.goto('/');
     await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
 
     await page.getByRole('button', { name: 'Account settings' }).click();
-    await expect(page.getByRole('heading', { name: 'Account settings' })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Profile' })).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Change password' })).toBeVisible();
+    const dialog = page.getByRole('dialog', { name: 'Account settings' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible();
+    await expect(dialog.getByRole('heading', { name: 'Change password' })).toBeVisible();
+    await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue(user.name);
+    await expect(dialog.getByLabel('Email', { exact: true })).toHaveValue(user.email);
+  });
+
+  test('the sections are tabs; switching shows one section at a time', async ({ page, context }) => {
+    await signInBrowserAsUser(context, user.email, user.password);
+    await page.goto('/');
+    await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+    await page.getByRole('button', { name: 'Account settings' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Account settings' });
+
+    const tablist = dialog.getByRole('tablist', { name: 'Account sections' });
+    await expect(tablist).toBeVisible();
+    // "MCP access" is only listed while the MCP server is enabled.
+    const names = ['Profile & security', 'Environment variables', 'SSH', 'Agent logins', 'Rex'];
+    for (const name of names) await expect(tablist.getByRole('tab', { name, exact: true })).toBeVisible();
+    await expect(tablist.getByRole('tab', { name: 'Profile & security' })).toHaveAttribute('aria-selected', 'true');
+
+    await tablist.getByRole('tab', { name: 'SSH', exact: true }).click();
+    await expect(tablist.getByRole('tab', { name: 'SSH', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(dialog.getByTestId('ssh-keys-section')).toBeVisible();
+    await expect(dialog.getByRole('heading', { name: 'Profile', exact: true })).toBeHidden();
+
+    await tablist.getByRole('tab', { name: 'Agent logins' }).click();
+    await expect(dialog.getByTestId('account-agent-credentials')).toBeVisible();
+    await expect(dialog.getByTestId('ssh-keys-section')).toBeHidden();
   });
 
   test('updates the user name', async ({ page, context }) => {
@@ -101,6 +128,6 @@ test.describe('Account modal', () => {
     await expect(page.getByRole('heading', { name: 'Account settings' })).toBeVisible();
 
     await page.getByRole('button', { name: 'Close', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Account settings' })).toHaveCount(0);
+    await expect(page.getByRole('dialog', { name: 'Account settings' })).toHaveCount(0);
   });
 });

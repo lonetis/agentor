@@ -1,0 +1,45 @@
+#!/bin/bash
+# egress <orchestrator-ipv4> <port> — the only address gateway accounts may
+# reach (besides Docker's DNS).
+#
+# Run by the orchestrator as root (`docker exec agentor-rex
+# /opt/agentor/rex-gateway/egress 172.19.0.2 3000`) whenever its address on
+# agentor-rex-net may have changed (orchestrator start, gateway recreate).
+# Applies the egress rules (see rexgw_apply_egress in lib.sh) and records the
+# address, so a restarted gateway — whose fresh network namespace has no rules
+# — applies it again before any account process runs.
+# Prints {"ok":true,"applied":bool}; applied=false when egress is unrestricted
+# (AGENTOR_REX_EGRESS=any). Exit 64 bad usage, 70 the rules could not be
+# changed (no CAP_NET_ADMIN?), 75 lock timeout.
+set -uo pipefail
+
+# shellcheck source=lib.sh
+. /opt/agentor/rex-gateway/lib.sh
+
+[ "$(id -u)" = 0 ] || rexgw_fail 64 "egress must run as root"
+[ $# -eq 2 ] || rexgw_fail 64 "usage: egress <orchestrator-ipv4> <port>"
+ip=$1 port=$2
+ipv4_re='^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$'
+[[ $ip =~ $ipv4_re ]] || rexgw_fail 64 "invalid IPv4 address '$ip'"
+[[ $port =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || rexgw_fail 64 "invalid port '$port'"
+
+if [ "${AGENTOR_REX_EGRESS:-local}" = any ]; then
+    jq -nc '{ok:true, applied:false}'
+    exit 0
+fi
+
+touch "$REXGW_LOCK" && chmod 0600 "$REXGW_LOCK"
+apply() {
+    # The state file first: the entrypoint (holding the same lock) prefers it
+    # over its own lookup, whichever of the two runs last.
+    printf '%s %s\n' "$port" "$ip" >"$REXGW_EGRESS_STATE.tmp" && mv -f "$REXGW_EGRESS_STATE.tmp" "$REXGW_EGRESS_STATE" || exit 70
+    rexgw_apply_egress "$port" "$ip" || exit 70
+}
+rexgw_with_lock apply
+case $? in
+    0) ;;
+    75) rexgw_fail 75 "timed out waiting for the gateway lock" ;;
+    *) rexgw_fail 70 "could not change the egress rules (does the container have CAP_NET_ADMIN?)" ;;
+esac
+rexgw_log "egress of gateway accounts limited to Docker's DNS and $ip:$port"
+jq -nc '{ok:true, applied:true}'

@@ -59,7 +59,7 @@ test.describe.serial('Worker ownership across an orchestrator restart', () => {
     // Straight from the worker, before any dashboard/API call could re-list
     // (and thereby re-sync) the workers.
     const raw = docker('exec', containerName, 'sh', '-c',
-      'curl -s -w "\\n%{http_code}" "$ORCHESTRATOR_URL/api/worker-self/info"');
+      'curl -s -w "\\n%{http_code}" -H "X-Agentor-Worker-Token: $AGENTOR_WORKER_TOKEN" "$ORCHESTRATOR_URL/api/worker-self/info"');
     const [body, code] = [raw.slice(0, raw.lastIndexOf('\n')), raw.slice(raw.lastIndexOf('\n') + 1)];
     expect(code).toBe('200');
     const info = JSON.parse(body);

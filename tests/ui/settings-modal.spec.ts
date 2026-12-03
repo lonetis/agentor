@@ -1,111 +1,104 @@
-import { test, expect } from '@playwright/test';
-import { goToDashboard, selectSidebarTab } from '../helpers/ui-helpers';
+import { test, expect, type Locator, type Page } from '@playwright/test';
+import { goToDashboard } from '../helpers/ui-helpers';
 
-test.describe('Settings Modal', () => {
-  async function openSettingsModal(page: import('@playwright/test').Page) {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
+// System Settings (admin): a read-only view of GET /api/settings with
+// collapsible sections, Expand all / Collapse all and a filter.
 
-    const systemSettingsBtn = page.locator('button:has-text("System Settings")');
-    await expect(systemSettingsBtn).toBeVisible({ timeout: 10_000 });
-    await systemSettingsBtn.click();
+async function openSystemTab(page: Page): Promise<void> {
+  await goToDashboard(page);
+  await page.locator('aside [data-tab-id="system"]').click();
+  await expect(page.locator('aside [data-tab-id="system"]')).toHaveAttribute('aria-current', 'true');
+}
 
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog).toBeVisible({ timeout: 10_000 });
-    return dialog;
-  }
+async function openSettingsModal(page: Page): Promise<Locator> {
+  await openSystemTab(page);
+  await page.getByRole('button', { name: 'System Settings', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'System Settings' });
+  await expect(dialog).toBeVisible({ timeout: 10_000 });
+  await expect(dialog.getByText('Docker Network', { exact: true })).toBeVisible({ timeout: 10_000 });
+  return dialog;
+}
 
-  test('System tab shows System Settings button', async ({ page }) => {
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    await expect(page.getByText('System Settings').first()).toBeVisible({ timeout: 10_000 });
+function sectionHeader(dialog: Locator, label: string): Locator {
+  return dialog.getByRole('button', { name: new RegExp(`^${label.replace(/[()]/g, '\\$&')} \\d+ items?$`) });
+}
+
+test.describe('System Settings modal', () => {
+  test('the System tab offers System Settings, which opens the modal', async ({ page }) => {
+    const dialog = await openSettingsModal(page);
+    await expect(dialog.getByRole('heading', { name: 'System Settings' })).toBeVisible();
+    await expect(dialog.getByText('Read-only view of all system configuration', { exact: false })).toBeVisible();
   });
 
-  test('"System Settings" button is visible and opens modal', async ({ page }) => {
+  test('lists every configuration section, and no Init Scripts section', async ({ page }) => {
     const dialog = await openSettingsModal(page);
-    await expect(dialog).toBeVisible();
-  });
-
-  test('modal has "System Settings" title', async ({ page }) => {
-    const dialog = await openSettingsModal(page);
-    await expect(dialog.getByText('System Settings').first()).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('has "Expand all" and "Collapse all" buttons', async ({ page }) => {
-    const dialog = await openSettingsModal(page);
-    await expect(dialog.getByText('Expand all')).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.getByText('Collapse all')).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('contains expected section labels', async ({ page }) => {
-    const dialog = await openSettingsModal(page);
-
-    // Agent Authentication section was removed — agent API keys + tokens
-    // are per-user now and live in the Account modal, not System Settings.
-    const expectedSections = [
-      'Docker & Infrastructure',
-      'Worker Defaults',
-      'Git Providers',
-      'Network',
-      'Logging',
-      'Authentication',
-      'Init Scripts',
-      'App Types',
-    ];
-
-    for (const label of expectedSections) {
-      await expect(dialog.getByText(label, { exact: false }).first()).toBeVisible({ timeout: 10_000 });
+    for (const id of ['docker', 'worker-defaults', 'git-providers', 'network', 'logging', 'authentication', 'rex-gateway', 'app-types']) {
+      await expect(dialog.locator(`[data-settings-section="${id}"]`)).toBeVisible();
     }
+    for (const label of ['Docker & Infrastructure', 'Worker Defaults', 'Git Providers', 'Network', 'Logging', 'Authentication', 'Rex Gateway', 'App Types']) {
+      await expect(sectionHeader(dialog, label)).toBeVisible();
+    }
+    await expect(dialog.locator('[data-settings-section="init-scripts"]')).toHaveCount(0);
+    await expect(dialog.getByText('Init Scripts', { exact: true })).toHaveCount(0);
   });
 
-  test('sections are collapsible (click header to toggle)', async ({ page }) => {
+  test('items show their label, env var key and value', async ({ page }) => {
     const dialog = await openSettingsModal(page);
-
-    await expect(dialog.getByText('Docker & Infrastructure')).toBeVisible({ timeout: 10_000 });
-
-    // A setting item inside Docker section should be visible
-    await expect(dialog.getByText('Docker Network')).toBeVisible({ timeout: 10_000 });
-
-    // Click the section header to collapse it
-    await dialog.getByText('Docker & Infrastructure').click();
-    await expect(dialog.getByText('Docker Network')).toBeHidden({ timeout: 10_000 });
-
-    // Click again to expand
-    await dialog.getByText('Docker & Infrastructure').click();
-    await expect(dialog.getByText('Docker Network')).toBeVisible({ timeout: 10_000 });
+    const docker = dialog.locator('[data-settings-section="docker"]');
+    await expect(docker.getByText('Docker Network', { exact: true })).toBeVisible();
+    await expect(docker.getByText('DOCKER_NETWORK', { exact: true })).toBeVisible();
+    // The value is shown next to its key (the configured Docker network).
+    await expect(docker.locator('dl > div').filter({ hasText: 'DOCKER_NETWORK' }).locator('dd')).toHaveText(/^\S+$/);
+    const rex = dialog.locator('[data-settings-section="rex-gateway"]');
+    await expect(rex.getByText('REX_GATEWAY', { exact: true })).toBeVisible();
   });
 
-  test('"Expand all" expands all sections', async ({ page }) => {
+  test('a section header toggles its items', async ({ page }) => {
     const dialog = await openSettingsModal(page);
-    await expect(dialog.getByText('Docker & Infrastructure')).toBeVisible({ timeout: 10_000 });
+    const header = sectionHeader(dialog, 'Docker & Infrastructure');
+    await expect(header).toHaveAttribute('aria-expanded', 'true');
 
-    // Collapse all first
-    await dialog.getByText('Collapse all').click();
-    await page.waitForTimeout(300);
-    await expect(dialog.getByText('Docker Network')).toBeHidden({ timeout: 10_000 });
+    await header.click();
+    await expect(header).toHaveAttribute('aria-expanded', 'false');
+    await expect(dialog.getByText('Docker Network', { exact: true })).toBeHidden();
 
-    // Expand all
-    await dialog.getByText('Expand all').click();
-    await page.waitForTimeout(300);
-    await expect(dialog.getByText('Docker Network')).toBeVisible({ timeout: 10_000 });
+    await header.click();
+    await expect(header).toHaveAttribute('aria-expanded', 'true');
+    await expect(dialog.getByText('Docker Network', { exact: true })).toBeVisible();
   });
 
-  test('"Collapse all" collapses all sections', async ({ page }) => {
+  test('Collapse all and Expand all toggle every section', async ({ page }) => {
     const dialog = await openSettingsModal(page);
-    await expect(dialog.getByText('Docker & Infrastructure')).toBeVisible({ timeout: 10_000 });
+    await dialog.getByRole('button', { name: 'Collapse all' }).click();
+    await expect(dialog.getByText('Docker Network', { exact: true })).toBeHidden();
+    await expect(dialog.getByText('LOG_LEVEL', { exact: true })).toBeHidden();
+    await expect(dialog.locator('[aria-expanded="true"]')).toHaveCount(0);
 
-    await expect(dialog.getByText('Docker Network')).toBeVisible({ timeout: 10_000 });
-
-    // Collapse all
-    await dialog.getByText('Collapse all').click();
-    await page.waitForTimeout(300);
-    await expect(dialog.getByText('Docker Network')).toBeHidden({ timeout: 10_000 });
+    await dialog.getByRole('button', { name: 'Expand all' }).click();
+    await expect(dialog.getByText('Docker Network', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('LOG_LEVEL', { exact: true })).toBeVisible();
+    await expect(dialog.locator('[aria-expanded="false"]')).toHaveCount(0);
   });
 
-  test('Close button closes modal', async ({ page }) => {
+  test('the filter narrows the settings and says when nothing matches', async ({ page }) => {
     const dialog = await openSettingsModal(page);
+    const filter = dialog.getByRole('textbox', { name: 'Filter settings' });
+    await filter.fill('LOG_MAX_FILES');
+    await expect(dialog.getByText('LOG_MAX_FILES', { exact: true })).toBeVisible();
+    await expect(dialog.locator('[data-settings-section]')).toHaveCount(1);
+    await expect(dialog.locator('[data-settings-section="logging"]')).toBeVisible();
+    await expect(dialog.getByText('Docker Network', { exact: true })).toHaveCount(0);
 
-    await dialog.locator('button:has-text("Close")').click();
+    await filter.fill('no-such-setting-xyz');
+    await expect(dialog.getByText('No settings match "no-such-setting-xyz".')).toBeVisible();
+
+    await filter.fill('');
+    await expect(dialog.getByText('Docker Network', { exact: true })).toBeVisible();
+  });
+
+  test('Close closes the modal', async ({ page }) => {
+    const dialog = await openSettingsModal(page);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     await expect(dialog).toBeHidden({ timeout: 10_000 });
   });
 
@@ -115,24 +108,14 @@ test.describe('Settings Modal', () => {
       if (new URL(req.url()).pathname === '/api/settings') settingsRequests.push(req.method());
     });
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'System');
-    const systemSettingsBtn = page.locator('button:has-text("System Settings")');
-    await expect(systemSettingsBtn).toBeVisible({ timeout: 10_000 });
+    await openSystemTab(page);
+    await expect(page.getByRole('button', { name: 'System Settings', exact: true })).toBeVisible();
     // The modal is mounted with the dashboard — it must not fetch until opened.
     expect(settingsRequests).toEqual([]);
 
-    await systemSettingsBtn.click();
+    await page.getByRole('button', { name: 'System Settings', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'System Settings' });
-    await expect(dialog.getByText('Docker Network')).toBeVisible({ timeout: 10_000 });
+    await expect(dialog.getByText('Docker Network', { exact: true })).toBeVisible({ timeout: 10_000 });
     expect(settingsRequests).toEqual(['GET']);
-  });
-
-  test('settings items display key, label, and value', async ({ page }) => {
-    const dialog = await openSettingsModal(page);
-    await expect(dialog.getByText('Docker & Infrastructure')).toBeVisible({ timeout: 10_000 });
-
-    await expect(dialog.getByText('Docker Network')).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.getByText('DOCKER_NETWORK')).toBeVisible({ timeout: 10_000 });
   });
 });

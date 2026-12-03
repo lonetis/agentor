@@ -1,0 +1,48 @@
+#!/bin/bash
+# remove-user <username> — delete one gateway account (idempotent).
+#
+# Run by the orchestrator as root (`docker exec agentor-rex
+# /opt/agentor/rex-gateway/remove-user <username>`) when a user disables Rex,
+# is banned or is deleted. Stops the user's Rex server (ending every Rex
+# session of that user), kills all remaining processes of the account (ssh
+# sessions, tabs), deletes the Unix account, its home and its temp files, and
+# drops it from the registry — in that order: when the account cannot be
+# deleted, the registry entry stays, the script fails and the orchestrator
+# retries later (a passwd entry without registry entry would block the name).
+# Prints {"ok":true,"username":…,"removed":bool}; removed=false when there was
+# no such gateway account. Exit 64 on bad usage, 70 when the account could not
+# be deleted, 75 on a lock timeout.
+set -uo pipefail
+
+# shellcheck source=lib.sh
+. /opt/agentor/rex-gateway/lib.sh
+
+[ "$(id -u)" = 0 ] || rexgw_fail 64 "remove-user must run as root"
+[ $# -eq 1 ] || rexgw_fail 64 "usage: remove-user <username>"
+user=$1
+rexgw_valid_username "$user" || rexgw_fail 64 "invalid username '$user'"
+touch "$REXGW_LOCK" && chmod 0600 "$REXGW_LOCK"
+
+remove() {
+    rexgw_registry_init
+    local uid
+    uid=$(rexgw_registry_uid "$user")
+    if [ -z "$uid" ]; then
+        printf 'false'
+        return 0
+    fi
+    # Under the exclusive lock the watchdog (shared lock) cannot restart the
+    # server between these steps.
+    rexgw_delete_account "$user" "$uid" || return 70
+    rexgw_registry_update 'del(.users[$u])' --arg u "$user" || return 70
+    printf 'true'
+}
+
+result=$(rexgw_with_lock remove)
+status=$?
+case $status in
+    0) ;;
+    75) rexgw_fail 75 "timed out waiting for the gateway lock" ;;
+    *) rexgw_fail 70 "could not remove '$user'" ;;
+esac
+jq -nc --arg u "$user" --argjson removed "$result" '{ok:true, username:$u, removed:$removed}'

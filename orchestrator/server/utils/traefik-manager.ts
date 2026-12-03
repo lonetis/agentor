@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { writeFile, mkdir, access } from 'node:fs/promises';
+import { writeFile, mkdir, access, rename, rm, stat } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import Docker from 'dockerode';
 import { stringify as stringifyYaml } from 'yaml';
-import type { Config, BaseDomainConfig } from './config';
-import type { DomainMappingStore, DomainMapping } from './domain-mapping-store';
+import { TRAEFIK_DATA_SUBDIR, type Config, type BaseDomainConfig } from './config';
+import { findReservedHostConflict, mappingHost, type DomainMappingStore, type DomainMapping } from './domain-mapping-store';
 import type { PortMappingStore, PortMapping } from './port-mapping-store';
 import type { StorageManager } from './storage';
 import type { SelfSignedCertManager } from './selfsigned-certs';
@@ -17,6 +17,16 @@ const TRAEFIK_LABEL_VALUE = 'traefik';
 // `.yml` name and the YAML body written below must stay in sync (and match the
 // `--providers.file.filename` flag in buildCmd()).
 const TRAEFIK_CONFIG_FILENAME = 'traefik-config.yml';
+// Where Traefik sees TRAEFIK_DATA_SUBDIR: the config file and the self-signed
+// certs keep their historical in-container paths (/data/traefik-config.yml,
+// /data/selfsigned-certs/...), so the Cmd and the generated cert paths did not
+// change when the mount shrank from the whole data dir to this subdirectory.
+const TRAEFIK_DATA_MOUNT = '/data';
+// The dashboard router outranks every domain-mapping router. Traefik orders
+// HTTP routers by rule length by default, so a mapping such as
+// `Host(dash) && PathPrefix(/_nuxt)` would otherwise beat `Host(dash)`. Kept
+// below Traefik's reserved range (MaxInt32 - 1000).
+const DASHBOARD_ROUTER_PRIORITY = 1_000_000;
 // Hard deadline for the Traefik image pull. Without it a stalled registry pull
 // would never settle the reconcileQueue and wedge every later reconcile.
 const TRAEFIK_IMAGE_PULL_TIMEOUT_MS = 5 * 60 * 1000;
@@ -84,6 +94,7 @@ export class TraefikManager {
   }
 
   async init(): Promise<void> {
+    await this.migrateLegacyDataLayout();
     const selfSignedDomains = this.config.baseDomainConfigs
       .filter((c) => c.challengeType === 'selfsigned')
       .map((c) => c.domain);
@@ -95,8 +106,44 @@ export class TraefikManager {
     await this.reconcile();
   }
 
+  /** In-container (orchestrator) path of the Traefik data directory. */
+  private traefikDataDir(): string {
+    return join(this.config.dataDir, TRAEFIK_DATA_SUBDIR);
+  }
+
+  private configFilePath(): string {
+    return join(this.traefikDataDir(), TRAEFIK_CONFIG_FILENAME);
+  }
+
+  /** Data written before Traefik got its own subdirectory lived directly in
+   * `<DATA_DIR>`. Move the self-signed CA + certs (users trust that CA, so it
+   * must survive) and drop the old config file (it is regenerated on every
+   * reconcile). Idempotent; a failure is logged and leaves the old files. */
+  private async migrateLegacyDataLayout(): Promise<void> {
+    const exists = (p: string) => stat(p).then(() => true, () => false);
+    const legacyCerts = join(this.config.dataDir, 'selfsigned-certs');
+    const certs = join(this.traefikDataDir(), 'selfsigned-certs');
+    const legacyConfig = join(this.config.dataDir, TRAEFIK_CONFIG_FILENAME);
+    try {
+      if (await exists(legacyCerts) && !(await exists(certs))) {
+        await mkdir(this.traefikDataDir(), { recursive: true });
+        await rename(legacyCerts, certs);
+        useLogger().info(`[traefik-manager] moved self-signed certificates to ${certs}`);
+      }
+      if (await exists(legacyConfig)) {
+        await rm(legacyConfig, { force: true });
+        useLogger().info(`[traefik-manager] removed ${legacyConfig} (now written to ${this.configFilePath()})`);
+        if (this.config.traefikMode === 'external') {
+          useLogger().warn(`[traefik-manager] TRAEFIK_MODE=external: the dynamic config moved to <DATA_DIR>/${TRAEFIK_DATA_SUBDIR}/${TRAEFIK_CONFIG_FILENAME} - point your proxy at that directory (mount it at /data so the certificate paths in the file resolve)`);
+        }
+      }
+    } catch (err) {
+      useLogger().error(`[traefik-manager] migrating the Traefik data layout failed: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
   private async ensureConfigFile(): Promise<void> {
-    const configPath = join(this.config.dataDir, TRAEFIK_CONFIG_FILENAME);
+    const configPath = this.configFilePath();
     try {
       await access(configPath);
     } catch {
@@ -237,19 +284,19 @@ export class TraefikManager {
     // mapping couldn't bind its host port). Self-heal so the dashboard returns.
     if (!info.State.Running) {
       await this.writeTraefikConfig(m);
+      if (this.hasDataMountDrift(info)) {
+        // Created by an older version with a different data mount: starting it
+        // again would not help, it has to be recreated.
+        await this.removeTraefik();
+        await this.createWithSelfHeal(m);
+        return;
+      }
       await this.startOrSelfHeal(c, m);
       return;
     }
 
-    if (this.configFileJustCreated) {
-      this.configFileJustCreated = false;
-      await this.writeTraefikConfig(m);
-      await c.restart();
-      useLogger().info('[traefik-manager] restarted Traefik (config file was recreated)');
-      this.lastGoodMappings = m;
-      return;
-    }
-
+    // Drift first: a container that needs recreating must not merely be
+    // restarted below (it would keep its stale mounts / entrypoints).
     if (this.hasContainerConfigDrift(info, m)) {
       // The dangerous path: a recreate drops the running Traefik (and the
       // dashboard). Pre-flight only the NEW host ports (those the running
@@ -263,6 +310,15 @@ export class TraefikManager {
       await this.writeTraefikConfig(m);
       await this.removeTraefik();
       await this.createOrRollback(m);
+      return;
+    }
+
+    if (this.configFileJustCreated) {
+      this.configFileJustCreated = false;
+      await this.writeTraefikConfig(m);
+      await c.restart();
+      useLogger().info('[traefik-manager] restarted Traefik (config file was recreated)');
+      this.lastGoodMappings = m;
       return;
     }
 
@@ -310,6 +366,25 @@ export class TraefikManager {
     } catch (err) {
       useLogger().error(`[traefik-manager] Traefik start failed: ${err instanceof Error ? err.message : err}`);
     }
+    await this.recreateReduced(m);
+  }
+
+  /** Create Traefik for `m`; if that fails, recreate it with a reduced config
+   * like `startOrSelfHeal` does (no previous container to roll back to). */
+  private async createWithSelfHeal(m: Mappings): Promise<void> {
+    try {
+      await this.createTraefik(m);
+      this.lastGoodMappings = m;
+      return;
+    } catch (err) {
+      useLogger().error(`[traefik-manager] Traefik create failed: ${err instanceof Error ? err.message : err}`);
+    }
+    await this.recreateReduced(m);
+  }
+
+  /** Recreate Traefik without the port mappings whose host port is occupied
+   * (or from the last-good snapshot), so the dashboard comes back. */
+  private async recreateReduced(m: Mappings): Promise<void> {
     const occupied = await this.occupiedHostPorts();
     const keptPorts = m.port.filter((pm) => !occupied.has(pm.externalPort));
     const fallback: Mappings = this.lastGoodMappings ?? { domain: m.domain, port: keptPorts };
@@ -374,7 +449,7 @@ export class TraefikManager {
     const clashes = [...new Set(ports.filter((p) => occupied.has(p)))];
     if (clashes.length > 0) {
       throw new TraefikPortConflictError(
-        `Host port${clashes.length > 1 ? 's' : ''} ${clashes.join(', ')} already in use by another container — `
+        `Host port${clashes.length > 1 ? 's' : ''} ${clashes.join(', ')} already in use by another container - `
         + 'refusing to (re)create Traefik. Free the port or choose a different external port.',
       );
     }
@@ -447,7 +522,18 @@ export class TraefikManager {
   }
 
   private async writeTraefikConfig(m: Mappings): Promise<void> {
-    const { domain: domainMappings, port: portMappings } = m;
+    const { port: portMappings } = m;
+    // The store refuses new mappings on a reserved host (dashboard / public
+    // URL); this also keeps any stored before that check existed out of the
+    // routing table. TCP routers in particular would win over the dashboard
+    // router regardless of its priority.
+    const domainMappings = m.domain.filter((dm) => {
+      const reserved = findReservedHostConflict(dm, this.config.reservedHosts);
+      if (reserved) {
+        useLogger().warn(`[traefik-manager] not routing domain mapping ${dm.id} (${dm.wildcard ? '*.' : ''}${mappingHost(dm)}): it would capture the reserved host '${reserved}' - delete it`);
+      }
+      return !reserved;
+    });
     const config = {
       http: { routers: {} as Record<string, unknown>, services: {} as Record<string, unknown>, middlewares: {} as Record<string, unknown> },
       tcp: { routers: {} as Record<string, unknown>, services: {} as Record<string, unknown> },
@@ -470,6 +556,7 @@ export class TraefikManager {
       config.http.routers['dashboard'] = {
         rule: `Host(\`${dashHost}\`)`,
         service: 'dashboard',
+        priority: DASHBOARD_ROUTER_PRIORITY,
         entryPoints: [dashTls ? 'websecure' : 'web'],
         ...(dashTls ? { tls: dashTls } : {}),
         ...(dashMiddlewares.length > 0 ? { middlewares: dashMiddlewares } : {}),
@@ -630,7 +717,7 @@ export class TraefikManager {
       if (Object.keys(filtered).length > 0) clean[proto] = filtered;
     }
 
-    const configPath = join(this.config.dataDir, TRAEFIK_CONFIG_FILENAME);
+    const configPath = this.configFilePath();
     await mkdir(dirname(configPath), { recursive: true });
     // lineWidth: 0 disables line folding so each Traefik rule stays on a single
     // line — long router rules with `||`/`&&` are far more readable unwrapped.
@@ -639,7 +726,7 @@ export class TraefikManager {
 
   buildCmd(m: Mappings): string[] {
     const cmd: string[] = [
-      `--providers.file.filename=/data/${TRAEFIK_CONFIG_FILENAME}`,
+      `--providers.file.filename=${TRAEFIK_DATA_MOUNT}/${TRAEFIK_CONFIG_FILENAME}`,
       '--providers.file.watch=true',
       '--ping=true',
     ];
@@ -722,7 +809,39 @@ export class TraefikManager {
     return bindings;
   }
 
+  /** How the Traefik data directory reaches the container (read-only, at
+   * TRAEFIK_DATA_MOUNT). A bind of its host path when the storage manager
+   * resolved one (directory mode, and volume mode via the volume's _data dir);
+   * otherwise a volume mount of just that subpath (needs Docker Engine 26+). */
+  private traefikDataMount(): { bind?: string; mount?: Docker.MountSettings } {
+    const sm = this.storageManager;
+    const hostRoot = sm.dataHostPath || (sm.dataRef.startsWith('/') ? sm.dataRef : '');
+    if (hostRoot) return { bind: `${join(hostRoot, TRAEFIK_DATA_SUBDIR)}:${TRAEFIK_DATA_MOUNT}:ro` };
+    return {
+      mount: {
+        Type: 'volume',
+        Source: sm.dataRef,
+        Target: TRAEFIK_DATA_MOUNT,
+        ReadOnly: true,
+        VolumeOptions: { Subpath: TRAEFIK_DATA_SUBDIR },
+      } as Docker.MountSettings,
+    };
+  }
+
+  /** Whether the running container mounts something other than the Traefik
+   * data directory at TRAEFIK_DATA_MOUNT — e.g. a container created before the
+   * mount shrank from the whole data dir, which must be recreated (it would
+   * keep reading the old config path and see every user's secrets). */
+  private hasDataMountDrift(info: Docker.ContainerInspectInfo): boolean {
+    const expected = this.traefikDataMount();
+    if (expected.bind) return !(info.HostConfig?.Binds || []).includes(expected.bind);
+    const mounts = (info.HostConfig?.Mounts || []) as Docker.MountSettings[];
+    return !mounts.some((mt) => mt.Target === TRAEFIK_DATA_MOUNT && mt.Source === expected.mount!.Source
+      && (mt as { VolumeOptions?: { Subpath?: string } }).VolumeOptions?.Subpath === TRAEFIK_DATA_SUBDIR);
+  }
+
   private hasContainerConfigDrift(info: Docker.ContainerInspectInfo, m: Mappings): boolean {
+    if (this.hasDataMountDrift(info)) return true;
     const expectedCmd = this.buildCmd(m);
     const actualCmd = info.Config?.Cmd || [];
     if (JSON.stringify(expectedCmd) !== JSON.stringify(actualCmd)) return true;
@@ -763,6 +882,7 @@ export class TraefikManager {
     const env = this.buildEnv();
     const exposedPorts = this.buildExposedPorts(m);
     const portBindings = this.buildPortBindings(m);
+    const dataMount = this.traefikDataMount();
 
     const container = await this.docker.createContainer({
       Image: image,
@@ -784,9 +904,10 @@ export class TraefikManager {
         PortBindings: portBindings,
         RestartPolicy: { Name: 'unless-stopped' },
         Binds: [
-          this.storageManager.getDataBind(true),
+          ...(dataMount.bind ? [dataMount.bind] : []),
           this.storageManager.getCertBind(),
         ],
+        ...(dataMount.mount ? { Mounts: [dataMount.mount] } : {}),
       },
     });
 

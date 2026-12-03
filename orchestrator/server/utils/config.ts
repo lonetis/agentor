@@ -24,6 +24,13 @@ export interface GitLabInstanceConfig {
   url: string;
 }
 
+/** Subdirectory of `<DATA_DIR>` that holds everything Traefik reads — the
+ * dynamic config (`traefik-config.yml`) and the self-signed certificates
+ * (`selfsigned-certs/`). Only this directory is mounted into the Traefik
+ * container (at `/data`), so the internet-facing proxy never sees users' keys,
+ * tokens or the auth database that live elsewhere in `<DATA_DIR>`. */
+export const TRAEFIK_DATA_SUBDIR = 'traefik';
+
 export interface Config {
   dockerNetwork: string;
   containerPrefix: string;
@@ -40,6 +47,22 @@ export interface Config {
   dnsProviderConfigs: Record<string, DnsProviderConfig>;
   dashboardBaseDomain: string;
   dashboardSubdomain: string;
+  /** Lower-cased host names no domain mapping may claim, exactly or through a
+   * wildcard: the Traefik dashboard host (`DASHBOARD_SUBDOMAIN.DASHBOARD_BASE_DOMAIN`)
+   * and the host of the public base URL. A mapping on one of them would route
+   * dashboard traffic (session cookies, login passwords, the app's own JS) to a
+   * worker. See `findReservedHostConflict` in domain-mapping-store.ts. */
+  reservedHosts: string[];
+  /** `ALLOW_USER_DOCKER`: when true, regular users may enable Docker-in-Docker
+   * (a privileged container, i.e. root on the host) in their own environments.
+   * Default false: only admins can, and the built-in default environment stays
+   * under admin control either way. */
+  allowUserDocker: boolean;
+  /** `ALLOW_USER_HOST_MOUNTS`: when true, regular users may give their workers
+   * host bind mounts. Default false: admins only. A writable host mount lets a
+   * worker plant symlinks that a later mount follows, so enabling this trusts
+   * users with the host. */
+  allowUserHostMounts: boolean;
   acmeEmail: string;
   traefikImage: string;
   /** `managed` (default): the orchestrator runs its own Traefik container.
@@ -63,6 +86,19 @@ export interface Config {
   publicBaseUrl: string;
   mcpEnabled: boolean;
   gitlabInstances: GitLabInstanceConfig[];
+  /** `REX_GATEWAY`: `auto` (default) runs the Rex terminal gateway container
+   * while at least one user has Rex enabled; `off` never runs it. */
+  rexGatewayMode: 'auto' | 'off';
+  /** `REX_GATEWAY_PORT`: host port the gateway's sshd is published on (all
+   * interfaces). Default 2222. */
+  rexGatewayPort: number;
+  /** `REX_GATEWAY_HOST`: host name shown to users in their `ssh://` URL.
+   * Default: the host of the public base URL. */
+  rexGatewayHost: string;
+  /** `REX_GATEWAY_EGRESS`: `local` (default) limits gateway accounts' network
+   * traffic to the orchestrator (needs CAP_NET_ADMIN, which the orchestrator
+   * grants the gateway); `any` leaves it unrestricted. */
+  rexGatewayEgress: 'local' | 'any';
 }
 
 const DEFAULT_LOG_MAX_SIZE = 50 * 1024 * 1024;
@@ -130,6 +166,26 @@ function parseDnsProviderConfigs(baseDomainConfigs: BaseDomainConfig[]): Record<
   return configs;
 }
 
+/** `true`/`1`/`yes` (any case) → true; anything else, including unset, → false. */
+function parseBooleanFlag(value: string | undefined): boolean {
+  return ['true', '1', 'yes'].includes((value || '').trim().toLowerCase());
+}
+
+/** See `Config.reservedHosts`. */
+function resolveReservedHosts(dashboardSubdomain: string, dashboardBaseDomain: string, publicBaseUrl: string): string[] {
+  const hosts = new Set<string>();
+  if (dashboardSubdomain && dashboardBaseDomain) hosts.add(`${dashboardSubdomain}.${dashboardBaseDomain}`.toLowerCase());
+  try {
+    const host = new URL(publicBaseUrl).hostname.toLowerCase();
+    // Loopback / bare hosts can never be produced by a mapping (mappings always
+    // end in a configured base domain), so listing them would only add noise.
+    if (host.includes('.') && host !== '127.0.0.1') hosts.add(host);
+  } catch {
+    // An unparsable BETTER_AUTH_URL is reported by the auth setup.
+  }
+  return [...hosts];
+}
+
 /** See `Config.publicBaseUrl`. The dashboard URL uses https unless its base
  * domain is configured without TLS (challenge type `none`). */
 function resolvePublicBaseUrl(
@@ -195,6 +251,42 @@ export function parseTraefikMode(value: string | undefined): 'managed' | 'extern
   throw new Error(`TRAEFIK_MODE must be "managed" or "external", got "${value}"`);
 }
 
+export function parseRexGatewayMode(value: string | undefined): 'auto' | 'off' {
+  const mode = (value || '').trim().toLowerCase();
+  if (mode === '' || mode === 'auto') return 'auto';
+  if (mode === 'off') return 'off';
+  throw new Error(`REX_GATEWAY must be "auto" or "off", got "${value}"`);
+}
+
+export function parseRexGatewayEgress(value: string | undefined): 'local' | 'any' {
+  const mode = (value || '').trim().toLowerCase();
+  if (mode === '' || mode === 'local') return 'local';
+  if (mode === 'any') return 'any';
+  throw new Error(`REX_GATEWAY_EGRESS must be "local" or "any", got "${value}"`);
+}
+
+export function parseRexGatewayPort(value: string | undefined): number {
+  const raw = (value || '').trim();
+  if (raw === '') return 2222;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`REX_GATEWAY_PORT must be a port number (1-65535), got "${value}"`);
+  }
+  return port;
+}
+
+/** Host users connect to: `REX_GATEWAY_HOST`, else the public URL's host. */
+function resolveRexGatewayHost(value: string | undefined, publicBaseUrl: string): string {
+  const explicit = (value || '').trim();
+  if (explicit) return explicit;
+  try {
+    // `hostname` keeps IPv6 brackets off; the account route adds them back.
+    return new URL(publicBaseUrl).hostname.replace(/^\[|\]$/g, '') || 'localhost';
+  } catch {
+    return 'localhost';
+  }
+}
+
 export function loadConfig(): Config {
   const pmDomainsEnv = process.env.PACKAGE_MANAGER_DOMAINS?.trim();
 
@@ -209,6 +301,7 @@ export function loadConfig(): Config {
 
   const betterAuthUrl = process.env.BETTER_AUTH_URL?.trim() || '';
   const dashboardSubdomain = process.env.DASHBOARD_SUBDOMAIN || '';
+  const publicBaseUrl = resolvePublicBaseUrl(betterAuthUrl, dashboardSubdomain, dashboardBaseDomain, baseDomainConfigs);
 
   return {
     dockerNetwork: process.env.DOCKER_NETWORK || 'agentor-net',
@@ -228,6 +321,9 @@ export function loadConfig(): Config {
     dnsProviderConfigs,
     dashboardBaseDomain,
     dashboardSubdomain,
+    reservedHosts: resolveReservedHosts(dashboardSubdomain, dashboardBaseDomain, publicBaseUrl),
+    allowUserDocker: parseBooleanFlag(process.env.ALLOW_USER_DOCKER),
+    allowUserHostMounts: parseBooleanFlag(process.env.ALLOW_USER_HOST_MOUNTS),
     acmeEmail: process.env.ACME_EMAIL || '',
     traefikImage: process.env.TRAEFIK_IMAGE || 'traefik:v3',
     traefikMode: parseTraefikMode(process.env.TRAEFIK_MODE),
@@ -242,9 +338,13 @@ export function loadConfig(): Config {
       ? process.env.BETTER_AUTH_TRUSTED_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
       : [],
     betterAuthRpId: process.env.BETTER_AUTH_RP_ID?.trim() || '',
-    publicBaseUrl: resolvePublicBaseUrl(betterAuthUrl, dashboardSubdomain, dashboardBaseDomain, baseDomainConfigs),
+    publicBaseUrl,
     mcpEnabled: (process.env.MCP_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
     gitlabInstances: parseGitLabInstances(process.env.GITLAB_INSTANCES || ''),
+    rexGatewayMode: parseRexGatewayMode(process.env.REX_GATEWAY),
+    rexGatewayPort: parseRexGatewayPort(process.env.REX_GATEWAY_PORT),
+    rexGatewayHost: resolveRexGatewayHost(process.env.REX_GATEWAY_HOST, publicBaseUrl),
+    rexGatewayEgress: parseRexGatewayEgress(process.env.REX_GATEWAY_EGRESS),
   };
 }
 

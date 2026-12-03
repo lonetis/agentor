@@ -9,14 +9,14 @@ const modes = [
 </script>
 
 <template>
-  <div data-theme-toggle class="flex items-center rounded-md bg-gray-200 dark:bg-gray-800 p-0.5">
+  <div data-theme-toggle class="flex items-center rounded-md bg-elevated p-0.5" role="group" aria-label="Theme">
     <UTooltip v-for="mode in modes" :key="mode.value" :text="mode.label">
       <button
         type="button"
-        class="p-1 rounded transition-colors pointer-coarse:p-2"
+        class="rounded p-1 transition-colors pointer-coarse:p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         :class="colorMode.preference === mode.value
-          ? 'bg-white dark:bg-gray-600 text-gray-900 dark:text-white shadow-sm'
-          : 'text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300'"
+          ? 'bg-default text-highlighted shadow-sm'
+          : 'text-dimmed hover:text-highlighted'"
         :aria-label="`${mode.label} theme`"
         :aria-pressed="colorMode.preference === mode.value"
         @click="colorMode.preference = mode.value"

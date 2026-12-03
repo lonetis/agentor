@@ -1,13 +1,20 @@
 import { test, expect } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import {
+  createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment, waitForWorkerBooted,
+} from '../helpers/worker-lifecycle';
 
 test.describe.serial('Tmux Panes API', () => {
   let containerId: string;
+  let envId: string | undefined;
 
   test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request);
+    test.setTimeout(180_000);
+    envId = (await createTestEnvironment(request)).id;
+    const container = await createWorker(request, { environmentId: envId });
     containerId = container.id;
+    // The boot creates session `main` with window 0 and finally starts the init window.
+    await waitForWorkerBooted(request, containerId);
     // Wait for tmux to be fully ready — verify we can actually CREATE a window (not just list)
     const api = new ApiClient(request);
     const start = Date.now();
@@ -28,7 +35,8 @@ test.describe.serial('Tmux Panes API', () => {
   });
 
   test.afterAll(async ({ request }) => {
-    await cleanupWorker(request, containerId);
+    if (containerId) await cleanupWorker(request, containerId);
+    await cleanupEnvironment(request, envId);
   });
 
   test.describe('GET /api/containers/:id/panes', () => {
@@ -47,10 +55,15 @@ test.describe.serial('Tmux Panes API', () => {
       const api = new ApiClient(request);
       const { body } = await api.listPanes(containerId);
       for (const window of body) {
+        // `id` is tmux's window id (@N) — stable for the window's whole life.
+        expect(window.id).toMatch(/^@\d+$/);
         expect(typeof window.index).toBe('number');
         expect(typeof window.name).toBe('string');
         expect(typeof window.active).toBe('boolean');
       }
+      expect(new Set(body.map((w: { id: string }) => w.id)).size).toBe(body.length);
+      // Window 0 is the main window.
+      expect(body.find((w: { index: number }) => w.index === 0)?.name).toBe('main');
     });
   });
 
@@ -317,17 +330,40 @@ test.describe.serial('Tmux Panes API', () => {
       }
     });
 
-    test('rename main window behavior', async ({ request }) => {
+    test('the main window (index 0) cannot be renamed', async ({ request }) => {
       const api = new ApiClient(request);
-      const newName = `main-renamed-${Date.now()}`;
-      const { status } = await api.renamePane(containerId, 0, newName);
+      const { status } = await api.renamePane(containerId, 0, `main-renamed-${Date.now()}`);
+      expect(status).toBe(403);
+      const { body } = await api.listPanes(containerId);
+      expect(body.find((w: { index: number }) => w.index === 0)?.name).toBe('main');
+    });
 
-      if (status === 200) {
-        // If rename succeeded, rename it back to restore state
-        await api.renamePane(containerId, 0, 'main');
-      } else {
-        // If rename is forbidden or fails, that's also valid behavior
-        expect(status).toBeGreaterThanOrEqual(400);
+    test('created windows keep their id across a rename; ids are not reused', async ({ request }) => {
+      const api = new ApiClient(request);
+      const { status, body: created } = await api.createPane(containerId, `id-check-${Date.now()}`);
+      expect(status).toBe(201);
+      expect(created.id).toMatch(/^@\d+$/);
+      try {
+        await api.renamePane(containerId, created.index, 'id-check-renamed');
+        const { body: panes } = await api.listPanes(containerId);
+        const renamed = panes.find((w: { id: string }) => w.id === created.id);
+        expect(renamed).toMatchObject({ index: created.index, name: 'id-check-renamed' });
+      } finally {
+        await api.deletePane(containerId, created.index);
+      }
+      // A new window gets a fresh id even if it reuses the index.
+      const { body: next } = await api.createPane(containerId, `id-next-${Date.now()}`);
+      expect(next.id).not.toBe(created.id);
+      await api.deletePane(containerId, next.index);
+    });
+
+    test('window indexes must be non-negative integers', async ({ request }) => {
+      const api = new ApiClient(request);
+      for (const index of ['1abc', '1.5', '@1']) {
+        const del = await api.request.delete(`${api.baseUrl}/api/containers/${containerId}/panes/${encodeURIComponent(index)}`);
+        expect(del.status(), index).toBe(400);
+        const put = await api.request.put(`${api.baseUrl}/api/containers/${containerId}/panes/${encodeURIComponent(index)}`, { data: { newName: 'x' } });
+        expect(put.status(), index).toBe(400);
       }
     });
   });

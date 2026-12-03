@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Domain Mappings'],
     summary: 'Create multiple domain mappings',
-    description: 'Creates multiple Traefik domain mappings in a single batch, reconciling Traefik only once.',
+    description: 'Creates multiple Traefik domain mappings in a single batch, reconciling Traefik only once. All or nothing: any invalid or conflicting item rejects the whole batch. The dashboard\'s own host (and the public URL\'s host) is reserved: a mapping on it, or a wildcard that would match it (e.g. a bare-domain wildcard on the dashboard\'s base domain), is refused with 409.',
     operationId: 'createDomainMappingsBatch',
     requestBody: {
       required: true,
@@ -47,6 +47,7 @@ defineRouteMeta({
         content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/DomainMapping' } } } },
       },
       400: { description: 'Validation error', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+      409: { description: 'Route already taken, HTTPS/TCP conflict, a host reserved for the dashboard, or the mapping could not be applied', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
     },
   },
 });
@@ -125,7 +126,7 @@ export default defineEventHandler(async (event) => {
       if (!domainConfig || domainConfig.challengeType === 'http') {
         throw createError({
           statusCode: 400,
-          statusMessage: `wildcard routing is not supported on '${item.baseDomain}' — HTTP-01 ACME cannot issue wildcard certificates. Configure the base domain as plain (:none), :dns:provider, or :selfsigned to use wildcard.`,
+          statusMessage: `wildcard routing is not supported on '${item.baseDomain}': HTTP-01 ACME cannot issue wildcard certificates. Configure the base domain as plain (:none), :dns:provider, or :selfsigned to use wildcard.`,
         });
       }
     }

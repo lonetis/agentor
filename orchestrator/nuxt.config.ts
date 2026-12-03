@@ -104,16 +104,24 @@ export default defineNuxtConfig({
         'lucide:sun',
         'lucide:moon',
         'lucide:scroll-text',
+        // Sidebar header / worker cards / archived section (F1 overhaul)
+        'lucide:layers',
+        'lucide:grip-vertical',
+        'lucide:settings-2',
+        'lucide:play',
+        'lucide:cpu',
+        'lucide:memory-stick',
+        'lucide:hard-drive',
+        'lucide:arrow-up',
+        'lucide:arrow-down',
+        'lucide:archive-restore',
+        'lucide:circle-alert',
       ],
     },
   },
 
   colorMode: {
     preference: 'dark',
-  },
-
-  future: {
-    compatibilityVersion: 4,
   },
 
   experimental: {
@@ -126,6 +134,11 @@ export default defineNuxtConfig({
     // already seen the broken state. `'automatic-immediate'` recovers
     // transparently on first failure.
     emitRouteChunkError: 'automatic-immediate',
+    // No app manifest (/_nuxt/builds/*.json): the routeRules above only set
+    // response headers, which the server applies, so the client has no route
+    // rules to read, and useUpdates already reloads the page after a
+    // self-update instead of relying on the manifest's new-build polling.
+    appManifest: false,
   },
 
   css: ['@/assets/css/main.css'],
@@ -153,21 +166,13 @@ export default defineNuxtConfig({
     },
     preset: 'node-server',
     serverAssets: [
-      { baseName: 'builtin-capabilities', dir: './built-in/capabilities' },
-      { baseName: 'builtin-instructions', dir: './built-in/instructions' },
-      { baseName: 'builtin-init-scripts', dir: './built-in/init-scripts' },
       { baseName: 'builtin-environments', dir: './built-in/environments' },
       { baseName: 'mcp', dir: './mcp' },
+      // The Agentor platform guide (skill `agentor`), served to workers by
+      // GET /api/worker-self/platform-guide.
+      { baseName: 'platform', dir: './platform' },
     ],
   },
 
-  vite: {
-    resolve: {
-      alias: {
-        '#app-manifest': 'mocked-exports/empty',
-      },
-    },
-  },
-
-  compatibilityDate: '2025-01-01',
+  compatibilityDate: '2026-12-01',
 });

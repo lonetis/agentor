@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard } from '../helpers/ui-helpers';
+import { goToDashboard, workerCard } from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 import { TerminalWsClient } from '../helpers/terminal-ws';
 import { ApiClient } from '../helpers/api-client';
@@ -20,11 +20,11 @@ test.describe.serial('Terminal Pane', () => {
 
   test('opens terminal when clicking Terminal button', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
     // Click the first icon button (Terminal)
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     // Should see the xterm terminal area
@@ -34,10 +34,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('shows tmux tab bar with main tab', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
@@ -47,10 +47,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('terminal renders xterm rows', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
@@ -59,10 +59,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('shows tmux create button', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
@@ -71,10 +71,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('clicking + creates a new tmux tab', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
@@ -93,10 +93,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('non-default tab has close button', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
@@ -110,10 +110,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('main tab has no close button', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
@@ -128,10 +128,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('clicking Terminal button twice opens two terminal tabs for the same worker', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     // First click — opens the terminal pane
     await buttons.first().click();
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
@@ -211,10 +211,10 @@ test.describe.serial('Terminal Pane', () => {
 
   test('typing in terminal produces output via WebSocket', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const buttons = card.locator('button');
+    const buttons = card.getByRole('button', { name: 'Terminal', exact: true });
     await buttons.first().click();
 
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });

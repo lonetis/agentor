@@ -1,5 +1,5 @@
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
-import { goToDashboard } from '../helpers/ui-helpers';
+import { goToDashboard, workerCard } from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 import { ApiClient } from '../helpers/api-client';
 
@@ -42,9 +42,9 @@ test.describe.serial('Terminal interaction', () => {
 
   async function openTerminal(page: Page) {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    await card.locator('button').first().click();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Terminal', exact: true }).click();
     const screen = page.locator('.terminal-surface .xterm-screen').first();
     await expect(screen).toBeVisible({ timeout: 15_000 });
     return screen;
@@ -74,7 +74,7 @@ test.describe.serial('Terminal interaction', () => {
     const api = new ApiClient(request);
     // Wait for the main window to run its interactive shell. The boot loading
     // screen is a bash script too, so wait for the respawned init pane
-    // (`bash /home/agent/init.sh`) showing a prompt.
+    // (`/opt/agentor/bin/init-window …`) showing a prompt.
     await expect.poll(async () => {
       const { status, body } = await api.listPanes(containerId);
       if (status !== 200) return false;
@@ -85,7 +85,7 @@ test.describe.serial('Terminal interaction', () => {
         command: `tmux display -p -t main:${main.index} '#{pane_start_command}|#{pane_current_command}'`,
       });
       const [start, current] = String(out.stdout ?? '').trim().split('|');
-      if (!start?.includes('init.sh') || current !== 'bash') return false;
+      if (!start?.includes('init-window') || current !== 'bash') return false;
       return /\$\s*$/.test(await capture(request));
     }, { timeout: 120_000, intervals: [1000, 2000] }).toBe(true);
   });

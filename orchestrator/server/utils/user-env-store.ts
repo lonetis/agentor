@@ -13,23 +13,43 @@ export const USER_ENV_KEY_RE = /^[A-Z_][A-Z0-9_]*$/;
  * orchestrator" list surfaced in the worker Environment editor
  * (`GET /api/worker-env-vars`). */
 export const WORKER_SYSTEM_ENV_VARS: { name: string; description: string }[] = [
-  { name: 'ENVIRONMENT', description: 'Environment config JSON — network mode, allowed domains, Docker, setup script, exposed APIs, git provider access' },
-  { name: 'CAPABILITIES', description: 'Enabled capability documents (JSON array)' },
-  { name: 'INSTRUCTIONS', description: 'Enabled instruction documents (JSON array)' },
-  { name: 'WORKER', description: 'Worker identity & config JSON — id, display name, repos, init script, git identity, git providers' },
+  { name: 'ENVIRONMENT', description: 'Environment config JSON (baked at create/rebuild) — id, name, network mode, allowed domains, Docker, setup + init script, env vars, exposed APIs, platform access, git provider access' },
+  { name: 'WORKER', description: 'Worker identity & config JSON (baked at create/rebuild) — id, display name, repos, setup + init script, git identity, git providers. The worker fetches its live scripts from the orchestrator at boot; these are the fallback' },
+  { name: 'WORKER_ID', description: "This worker's UUID (the id used by every worker API route)" },
   { name: 'ORCHESTRATOR_URL', description: 'Base URL of the orchestrator API (used by worker-self calls)' },
   { name: 'WORKER_CONTAINER_NAME', description: "This worker's Docker container name" },
+  { name: 'AGENTOR_WORKER_TOKEN', description: "Secret that proves this worker's identity to the orchestrator: worker-self calls send it as the X-Agentor-Worker-Token header (the agentor CLI does this). New for every container (create, rebuild, unarchive, import); never print or share it" },
+  { name: 'AGENTOR_PLATFORM_ACCESS', description: "How much of the platform this worker may control on its owner's behalf: none, self or owner (from the environment)" },
   { name: 'EXPOSE_PORT_MAPPINGS', description: 'Whether the worker-self port-mapping API is exposed (from Expose APIs)' },
   { name: 'EXPOSE_DOMAIN_MAPPINGS', description: 'Whether the worker-self domain-mapping API is exposed (from Expose APIs)' },
   { name: 'EXPOSE_USAGE', description: 'Whether the worker-self usage API is exposed (from Expose APIs)' },
 ];
 
-/** Reserved env var names that must not appear in a user's env vars (they are
- * injected by the orchestrator or the entrypoint and would collide). The
- * orchestrator-injected names come straight from `WORKER_SYSTEM_ENV_VARS`; the
- * remaining three are OS-level vars the entrypoint relies on. */
+/** Names the worker's boot runner depends on — keep in sync with
+ * `ENV_RESERVED_RE` in `worker/agentor/lib/common.sh`: the runner's own state
+ * (`PHASE_*`, internal `AGENTOR_*` paths and flags, `AGENT_*`), variables that
+ * change how every bash parses and runs (`BASH_ENV`, `ENV`, `IFS`) and tmux's
+ * session variables. In the container env (account env vars) they would derail
+ * every boot phase; in an environment's `envVars` the boot skips them with a
+ * warning. Both inputs reject them up front instead. Tunables such as
+ * `AGENTOR_SETUP_TIMEOUT` are not reserved. */
+export const WORKER_BOOT_RESERVED_ENV_RE =
+  /^(PHASE_[A-Za-z0-9_]*|AGENTOR_(ENV_LOADED|BOOT_MS|HOME|RUN|LOG_DIR|ENV_FILE|SETTINGS_FILE|EVENTS_FILE|STATUS_FILE|GUIDE_FILE|STATE_DIR|API|WORKER_TOKEN|PLATFORM_ACCESS|INIT_KIND|MCP_NAME|MCP_URL)|AGENT_(USER|HOME|DATA|ID|DIR)|BASH_ENV|ENV|IFS|TMUX|TMUX_PANE|TMUX_TMPDIR)$/;
+
+const WORKER_SYSTEM_ENV_NAMES = new Set(WORKER_SYSTEM_ENV_VARS.map((v) => v.name));
+
+/** Whether an environment's `envVars` line may not set `key`: an
+ * orchestrator-provided variable or a name the boot runner depends on. */
+export function isReservedEnvironmentEnvVar(key: string): boolean {
+  return WORKER_SYSTEM_ENV_NAMES.has(key) || WORKER_BOOT_RESERVED_ENV_RE.test(key);
+}
+
+/** Reserved env var names that must not appear in a user's env vars: the
+ * orchestrator-injected names (`WORKER_SYSTEM_ENV_VARS`), three OS-level vars
+ * the entrypoint relies on, and the boot runner's names
+ * (`WORKER_BOOT_RESERVED_ENV_RE`). */
 const RESERVED_KEYS = new Set<string>([
-  ...WORKER_SYSTEM_ENV_VARS.map((v) => v.name),
+  ...WORKER_SYSTEM_ENV_NAMES,
   'HOME',
   'PATH',
   'USER',
@@ -204,7 +224,7 @@ function sanitizeEnvVars(input: UserEnvVar[]): UserEnvVar[] {
     if (!USER_ENV_KEY_RE.test(key)) {
       throw new Error(`Invalid env var name: "${key}". Must match ${USER_ENV_KEY_RE}.`);
     }
-    if (RESERVED_KEYS.has(key)) {
+    if (RESERVED_KEYS.has(key) || WORKER_BOOT_RESERVED_ENV_RE.test(key)) {
       throw new Error(`"${key}" is reserved and cannot be set as an env var.`);
     }
     if (seen.has(key)) {

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard } from '../helpers/ui-helpers';
+import { goToDashboard, openWorkerPane, confirmDialog } from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 import { ApiClient } from '../helpers/api-client';
 
@@ -103,7 +103,15 @@ test.describe.serial('Tmux Tabs', () => {
   test('API: cannot close the main tmux window', async ({ request }) => {
     const api = new ApiClient(request);
     const { status } = await api.deletePane(containerId, 0);
-    expect(status).toBeGreaterThanOrEqual(400);
+    expect(status).toBe(403);
+  });
+
+  test('API: cannot rename the main tmux window', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { status } = await api.renamePane(containerId, 0, 'not-main');
+    expect(status).toBe(403);
+    const { body: windows } = await api.listPanes(containerId);
+    expect((windows as { index: number; name: string }[]).find((w) => w.index === 0)?.name).toBe('main');
   });
 
   test('API: rename with invalid characters returns error', async ({ request }) => {
@@ -116,26 +124,45 @@ test.describe.serial('Tmux Tabs', () => {
     await api.deletePane(containerId, created.index);
   });
 
-  test('UI: terminal opens when clicking container', async ({ page }) => {
+  test('UI: the Terminal button opens the terminal', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-    // Click the Terminal button (not h3 which opens detail modal)
-    await card.locator('button').first().click();
-    // Terminal pane should appear (xterm container)
+    await openWorkerPane(page, displayName, 'Terminal');
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
   });
 
-  test('UI: tmux tab bar is visible with main tab', async ({ page }) => {
+  test('UI: tmux tab bar is visible with the main tab', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    await card.locator('button').first().click();
+    await openWorkerPane(page, displayName, 'Terminal');
     await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
+    const mainTab = page.locator('.tmux-tab').filter({ hasText: 'main' });
+    await expect(mainTab).toBeVisible({ timeout: 15_000 });
+    // The main window has no close button.
+    await expect(mainTab.locator('.tmux-tab-close')).toHaveCount(0);
+  });
 
-    // Tmux tab bar should show the main tab
-    await expect(page.locator('text=main').first()).toBeVisible({ timeout: 15_000 });
+  test('UI: closing a tmux tab asks first; Cancel keeps it, Close tab closes it', async ({ page, request }) => {
+    const api = new ApiClient(request);
+    const { status } = await api.createPane(containerId, 'close-me');
+    expect(status).toBe(201);
+
+    await goToDashboard(page);
+    await openWorkerPane(page, displayName, 'Terminal');
+    const tab = page.locator('.tmux-tab').filter({ hasText: 'close-me' });
+    await expect(tab).toBeVisible({ timeout: 15_000 });
+
+    // A role=button span inside the tab button, named after the window.
+    const close = tab.locator('.tmux-tab-close');
+    await expect(close).toHaveAttribute('aria-label', 'Close terminal close-me');
+    await close.click();
+    await expect(page.getByRole('dialog', { name: "Close terminal 'close-me'?" })).toBeVisible();
+    await confirmDialog(page, 'Cancel');
+    await expect(tab).toBeVisible();
+    expect((await api.listPanes(containerId)).body.some((w: { name: string }) => w.name === 'close-me')).toBe(true);
+
+    await close.click();
+    await confirmDialog(page, 'Close tab');
+    await expect(tab).toHaveCount(0, { timeout: 15_000 });
+    await expect.poll(async () => (await api.listPanes(containerId)).body.some((w: { name: string }) => w.name === 'close-me'))
+      .toBe(false);
   });
 });

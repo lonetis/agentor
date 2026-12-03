@@ -12,7 +12,10 @@ function fetchProviders(): Promise<void> {
   pending = (async () => {
     try {
       gitProviders.value = await $fetch<GitProviderInfo[]>('/api/git-providers');
-    } catch {
+    } catch (err) {
+      // Without providers the repo rows fall back to plain URL inputs — usable,
+      // so warn instead of failing the forms.
+      console.warn('[git-providers] Failed to load git providers:', err);
       gitProviders.value = [];
     }
   })();

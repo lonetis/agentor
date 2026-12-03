@@ -1,0 +1,55 @@
+#!/bin/bash
+# Install agent CLIs from their agents/<id>/install.sh (image build time, as
+# user agent). The Dockerfile installs each built-in agent in its own layer
+# before /opt/agentor is copied; this runs after that copy so a new agent
+# directory works without touching the Dockerfile:
+#   install-agents --missing     install every agent whose `command` is not on PATH
+#   install-agents --clean-home  remove the persisted paths (manifest `persist`)
+#                                installers left in $HOME — at runtime they are
+#                                symlinks into the agent-data volume, and a stale
+#                                image copy must never be mistaken for user data
+#   install-agents <id>…         (re)install the given agents
+# Fails when an installer fails — a broken agent must fail the build, not the boot.
+set -euo pipefail
+. /opt/agentor/lib/common.sh
+
+install_one() {
+    local manifest=$1 id
+    id=$(jq -r '.id' "$manifest")
+    local installer
+    installer="$(dirname "$manifest")/install.sh"
+    if [ ! -f "$installer" ]; then
+        echo "install-agents: $id has no install.sh" >&2
+        return 1
+    fi
+    echo "install-agents: installing $id"
+    bash "$installer"
+}
+
+if [ "${1:-}" = --clean-home ]; then
+    for m in $(agent_manifests); do
+        while IFS= read -r p; do
+            [[ -n $p && $p != /* && $p != *..* ]] || continue
+            rm -rf "${AGENT_HOME:?}/$p"
+        done < <(jq -r '.persist // [] | .[] | if type == "string" then . else .path end' "$m")
+    done
+    exit 0
+fi
+
+if [ "${1:-}" = --missing ]; then
+    for m in $(agent_manifests); do
+        cmd=$(jq -r '.command // empty' "$m")
+        if [ -n "$cmd" ] && command -v "$cmd" > /dev/null 2>&1; then
+            continue
+        fi
+        install_one "$m"
+    done
+    exit 0
+fi
+
+[ $# -gt 0 ] || { echo "usage: install-agents --missing | --clean-home | <agent id>…" >&2; exit 2; }
+for id in "$@"; do
+    m="$AGENTOR_HOME/agents/$id/agent.json"
+    [ -f "$m" ] || { echo "install-agents: unknown agent $id" >&2; exit 1; }
+    install_one "$m"
+done

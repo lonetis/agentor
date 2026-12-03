@@ -81,95 +81,76 @@ test.describe.serial('Resource ownership per user', () => {
     expect(aliceDel.status()).toBe(200);
   });
 
-  test('capabilities: user-created capability is not visible to other users', async () => {
-    const createRes = await aliceCtx.post('/api/capabilities', {
-      data: { name: `alice-cap-${Date.now()}`, content: '---\nname: test\ndescription: x\n---\n# Test\n' },
-    });
+  test('ssh keys: a user\'s SSH keys are invisible and untouchable for other users', async () => {
+    const createRes = await aliceCtx.post('/api/account/ssh-keys', { data: { name: `alice-key-${Date.now()}` } });
     expect(createRes.status()).toBe(201);
-    const cap = await createRes.json();
-    const capId = cap?.id;
+    const key = await createRes.json();
+    expect(key.id).toBeTruthy();
+    expect(key.privateKey).toBeUndefined();
 
-    const bobList = await (await bobCtx.get('/api/capabilities')).json();
-    const bobHas = bobList.some((c: any) => c.id === capId);
-    expect(bobHas).toBe(false);
+    try {
+      const bobList = await (await bobCtx.get('/api/account/ssh-keys')).json();
+      expect(bobList.some((k: any) => k.id === key.id)).toBe(false);
 
-    const bobGet = await bobCtx.get(`/api/capabilities/${capId}`);
-    expect(bobGet.status()).toBe(403);
+      // Account SSH key routes are per user — another user's id does not exist for bob.
+      expect((await bobCtx.patch(`/api/account/ssh-keys/${key.id}`, { data: { name: 'stolen' } })).status()).toBe(404);
+      expect((await bobCtx.delete(`/api/account/ssh-keys/${key.id}`)).status()).toBe(404);
 
-    const aliceDel = await aliceCtx.delete(`/api/capabilities/${capId}`);
-    expect(aliceDel.status()).toBe(200);
+      // Bob cannot attach alice's key to a worker either (no container is created).
+      const create = await bobCtx.post('/api/containers', { data: { displayName: `bob-steal-${Date.now()}`, sshKeyIds: [key.id] } });
+      expect(create.status()).toBe(400);
+    } finally {
+      expect((await aliceCtx.delete(`/api/account/ssh-keys/${key.id}`)).status()).toBe(200);
+    }
   });
 
-  test('instructions: user-created instruction is not visible to other users', async () => {
-    const createRes = await aliceCtx.post('/api/instructions', {
-      data: { name: `alice-inst-${Date.now()}`, content: '# Alice rules\nBe nice.' },
-    });
+  test('environments: another user\'s environment cannot be used for a worker', async () => {
+    const createRes = await aliceCtx.post('/api/environments', { data: { name: `alice-private-${Date.now()}` } });
     expect(createRes.status()).toBe(201);
-    const inst = await createRes.json();
-    const instId = inst?.id;
-
-    const bobList = await (await bobCtx.get('/api/instructions')).json();
-    const bobHas = bobList.some((i: any) => i.id === instId);
-    expect(bobHas).toBe(false);
-
-    const bobGet = await bobCtx.get(`/api/instructions/${instId}`);
-    expect(bobGet.status()).toBe(403);
-
-    const aliceDel = await aliceCtx.delete(`/api/instructions/${instId}`);
-    expect(aliceDel.status()).toBe(200);
+    const env = await createRes.json();
+    try {
+      // Rejected before any container is created.
+      const create = await bobCtx.post('/api/containers', { data: { displayName: `bob-borrow-${Date.now()}`, environmentId: env.id } });
+      expect(create.status()).toBe(403);
+      const bobWorkers = await (await bobCtx.get('/api/containers')).json();
+      expect(bobWorkers).toEqual([]);
+    } finally {
+      await aliceCtx.delete(`/api/environments/${env.id}`);
+    }
   });
 
-  test('init-scripts: user-created init script is not visible to other users', async () => {
-    const createRes = await aliceCtx.post('/api/init-scripts', {
-      data: { name: `alice-init-${Date.now()}`, content: '#!/bin/bash\necho alice\n' },
-    });
-    expect(createRes.status()).toBe(201);
-    const scr = await createRes.json();
-    const scrId = scr?.id;
-
-    const bobList = await (await bobCtx.get('/api/init-scripts')).json();
-    const bobHas = bobList.some((s: any) => s.id === scrId);
-    expect(bobHas).toBe(false);
-
-    const bobGet = await bobCtx.get(`/api/init-scripts/${scrId}`);
-    expect(bobGet.status()).toBe(403);
-
-    const aliceDel = await aliceCtx.delete(`/api/init-scripts/${scrId}`);
-    expect(aliceDel.status()).toBe(200);
-  });
-
-  test('built-in resources are visible to every user', async () => {
-    // Built-in environments/capabilities/instructions are seeded on startup.
-    // Both alice and bob should see the same built-in rows.
+  test('the built-in default environment is visible to every user', async () => {
     const aliceEnvs = await (await aliceCtx.get('/api/environments')).json();
     const bobEnvs = await (await bobCtx.get('/api/environments')).json();
     const aliceBuiltIns = aliceEnvs.filter((e: any) => e.builtIn).map((e: any) => e.id).sort();
     const bobBuiltIns = bobEnvs.filter((e: any) => e.builtIn).map((e: any) => e.id).sort();
     expect(aliceBuiltIns).toEqual(bobBuiltIns);
-    expect(aliceBuiltIns.length).toBeGreaterThan(0);
-
-    const aliceCaps = await (await aliceCtx.get('/api/capabilities')).json();
-    const bobCaps = await (await bobCtx.get('/api/capabilities')).json();
-    const aliceCapIds = aliceCaps.filter((c: any) => c.builtIn).map((c: any) => c.id).sort();
-    const bobCapIds = bobCaps.filter((c: any) => c.builtIn).map((c: any) => c.id).sort();
-    expect(aliceCapIds).toEqual(bobCapIds);
-    expect(aliceCapIds.length).toBeGreaterThan(0);
+    // Exactly one built-in: the global default (userId null).
+    expect(aliceBuiltIns).toHaveLength(1);
+    const builtIn = aliceEnvs.find((e: any) => e.builtIn);
+    expect(builtIn.userId).toBeNull();
+    expect((await bobCtx.get(`/api/environments/${builtIn.id}`)).status()).toBe(200);
   });
 
-  test('built-in resources cannot be modified by regular users', async () => {
+  test('the built-in default environment cannot be modified by regular users', async () => {
     const envs = await (await aliceCtx.get('/api/environments')).json();
     const builtIn = envs.find((e: any) => e.builtIn);
     expect(builtIn).toBeTruthy();
 
-    // PUT a built-in environment — server refuses with 400 "Cannot modify"
+    // Only admins may edit or reset the default — regular users get 403.
     const update = await aliceCtx.put(`/api/environments/${builtIn.id}`, {
       data: { name: 'hijack-attempt' },
     });
-    expect(update.status()).toBeGreaterThanOrEqual(400);
+    expect(update.status()).toBe(403);
+    const reset = await aliceCtx.post(`/api/environments/${builtIn.id}/reset`);
+    expect(reset.status()).toBe(403);
 
-    // DELETE built-in environment — refused
+    // Nobody can delete it.
     const del = await aliceCtx.delete(`/api/environments/${builtIn.id}`);
-    expect(del.status()).toBeGreaterThanOrEqual(400);
+    expect(del.status()).toBe(400);
+
+    const after = await (await aliceCtx.get(`/api/environments/${builtIn.id}`)).json();
+    expect(after.name).toBe(builtIn.name);
   });
 
   test('admin sees all users environments including alices', async ({ request }) => {

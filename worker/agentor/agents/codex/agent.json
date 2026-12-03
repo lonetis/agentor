@@ -1,0 +1,10 @@
+{
+  "id": "codex",
+  "displayName": "OpenAI Codex",
+  "command": "codex",
+  "versionCommand": "codex --version",
+  "persist": [".codex", ".agents"],
+  "skillsDir": "~/.agents/skills",
+  "legacyInstructionFiles": ["~/.codex/AGENTS.md"],
+  "setupTimeout": 60
+}

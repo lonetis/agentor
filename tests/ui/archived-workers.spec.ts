@@ -1,92 +1,102 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard, acceptNextConfirm, selectSidebarTab, findButtonByTooltip, hasButtonWithTooltip } from '../helpers/ui-helpers';
+import {
+  goToDashboard,
+  workerCard,
+  archivedToggle,
+  archivedCard,
+  expandArchived,
+  chooseWorkerMenuItem,
+  confirmDialog,
+} from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 import { ApiClient } from '../helpers/api-client';
 
+/**
+ * Archived workers live in a collapsible "Archived" section at the bottom of
+ * the Workers tab (collapsed by default, rendered while archived workers exist).
+ */
 test.describe('Archived Workers UI', () => {
-  test.describe('Archive flow via API', () => {
-    test('shows Archived tab when archived workers exist', async ({ page, request }) => {
-      // Create and archive a worker via API
-      const container = await createWorker(request);
+  test.describe.serial('Archived section', () => {
+    let containerId: string;
+    let displayName: string;
+
+    test.beforeAll(async ({ request }) => {
+      displayName = `ArcName-${Date.now()}`;
       const api = new ApiClient(request);
-      await api.archiveContainer(container.id);
-
-      await goToDashboard(page);
-
-      // Archived tab should exist (might be in overflow dropdown)
-      const { expectSidebarTabExists } = await import('../helpers/ui-helpers');
-      await expectSidebarTabExists(page, 'Archived');
-
-      // Cleanup
-      await api.deleteArchivedWorker(container.id);
+      // Assign the built-in environment explicitly so the card can show its name.
+      const { body: environments } = await api.listEnvironments();
+      const builtIn = (environments as { id: string; builtIn?: boolean }[]).find((e) => e.builtIn);
+      const container = await createWorker(request, { displayName, environmentId: builtIn?.id });
+      containerId = container.id;
+      await api.archiveContainer(containerId);
     });
 
-    test('clicking Archived tab shows archived workers', async ({ page, request }) => {
-      const container = await createWorker(request);
+    test.afterAll(async ({ request }) => {
       const api = new ApiClient(request);
-      await api.archiveContainer(container.id);
-
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Archived');
-      // Wait for content to load
-      await page.waitForTimeout(500);
-
-      // Cleanup
-      await api.deleteArchivedWorker(container.id);
-    });
-  });
-
-  test.describe('Archived worker card', () => {
-    test('shows archived worker name in Archived tab', async ({ page, request }) => {
-      const displayName = `ArcName-${Date.now()}`;
-      const container = await createWorker(request, { displayName });
-      const api = new ApiClient(request);
-      await api.archiveContainer(container.id);
-
-      await goToDashboard(page);
-
-      // Click the Archived tab
-      await selectSidebarTab(page, 'Archived');
-      // The worker display name should appear
-      await expect(page.locator('aside').locator(`text=${displayName}`)).toBeVisible({ timeout: 15_000 });
-
-      await api.deleteArchivedWorker(container.id);
+      try { await api.deleteArchivedWorker(containerId); } catch { /* ignore */ }
     });
 
-    test('archived worker has Unarchive button', async ({ page, request }) => {
-      const container = await createWorker(request);
-      const api = new ApiClient(request);
-      await api.archiveContainer(container.id);
-
+    test('the Archived section is collapsed by default and shows a count', async ({ page }) => {
       await goToDashboard(page);
-      await selectSidebarTab(page, 'Archived');
-      await page.waitForTimeout(500);
-
-      const archivedCard = page.locator('aside .rounded-lg').first();
-      expect(await hasButtonWithTooltip(archivedCard, page, 'Unarchive')).toBe(true);
-
-      await api.deleteArchivedWorker(container.id);
+      const toggle = archivedToggle(page);
+      await expect(toggle).toBeVisible({ timeout: 15_000 });
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      await expect(toggle).toContainText('Archived');
+      // A count badge (other tests archive workers in parallel — just a number ≥ 1).
+      expect(Number((await toggle.locator('.tabular-nums').textContent())?.trim())).toBeGreaterThanOrEqual(1);
+      await expect(page.locator('#archived-list')).toHaveCount(0);
     });
 
-    test('archived worker has Delete button', async ({ page, request }) => {
-      const container = await createWorker(request);
-      const api = new ApiClient(request);
-      await api.archiveContainer(container.id);
-
+    test('expanding the section lists the archived worker', async ({ page }) => {
       await goToDashboard(page);
-      await selectSidebarTab(page, 'Archived');
-      await page.waitForTimeout(500);
+      await expandArchived(page);
+      await expect(page.locator('#archived-list')).toBeVisible();
+      const card = archivedCard(page, displayName);
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      // It is not listed as an active worker.
+      await expect(workerCard(page, displayName)).toHaveCount(0);
+    });
 
-      const archivedCard = page.locator('aside .rounded-lg').first();
-      expect(await hasButtonWithTooltip(archivedCard, page, 'Delete')).toBe(true);
+    test('the collapse state persists across reloads', async ({ page }) => {
+      await goToDashboard(page);
+      await expandArchived(page);
+      await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('agentor-ui-state') ?? '{}')?.sidebar?.archivedCollapsed))
+        .toBe(false);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(archivedToggle(page)).toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 });
+      await expect(archivedCard(page, displayName)).toBeVisible();
 
-      await api.deleteArchivedWorker(container.id);
+      // Collapse again — the list goes away.
+      await archivedToggle(page).click();
+      await expect(archivedToggle(page)).toHaveAttribute('aria-expanded', 'false');
+      await expect(page.locator('#archived-list')).toHaveCount(0);
+    });
+
+    test('an archived card shows its name, archive date and environment', async ({ page }) => {
+      await goToDashboard(page);
+      await expandArchived(page);
+      const card = archivedCard(page, displayName);
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      await expect(card.getByRole('heading', { name: displayName })).toBeVisible();
+      const time = card.locator('time');
+      await expect(time).toHaveText(/^Archived \S/);
+      expect(new Date((await time.getAttribute('datetime'))!).getTime()).not.toBeNaN();
+      // The environment the worker was assigned (the built-in default).
+      await expect(card.locator('[title^="Environment:"]')).toContainText('default');
+    });
+
+    test('an archived card has Unarchive and Delete buttons', async ({ page }) => {
+      await goToDashboard(page);
+      await expandArchived(page);
+      const card = archivedCard(page, displayName);
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      await expect(card.getByRole('button', { name: 'Unarchive', exact: true })).toBeVisible();
+      await expect(card.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
     });
   });
 
   test.describe('Archive via UI', () => {
     let containerId: string;
-
     let displayName: string;
 
     test.beforeEach(async ({ request }) => {
@@ -101,18 +111,16 @@ test.describe('Archived Workers UI', () => {
       try { await api.deleteArchivedWorker(containerId); } catch { /* ignore */ }
     });
 
-    test('archiving removes container from active list', async ({ page }) => {
+    test('archiving moves the worker from the list to the Archived section', async ({ page }) => {
       await goToDashboard(page);
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName });
-      await expect(card).toBeVisible({ timeout: 15_000 });
+      await expect(workerCard(page, displayName)).toBeVisible({ timeout: 15_000 });
 
-      acceptNextConfirm(page);
-      const archiveBtn = await findButtonByTooltip(card, page, 'Archive');
-      await archiveBtn.click();
+      await chooseWorkerMenuItem(page, displayName, 'Archive');
+      await confirmDialog(page, 'Archive');
 
-      // Container should disappear from active list
-      await expect(page.locator(`h3:has-text("${displayName}")`)).toBeHidden({ timeout: 30_000 });
-      containerId = ''; // Prevent double cleanup
+      await expect(workerCard(page, displayName)).toHaveCount(0, { timeout: 30_000 });
+      await expandArchived(page);
+      await expect(archivedCard(page, displayName)).toBeVisible({ timeout: 15_000 });
     });
   });
 
@@ -124,8 +132,7 @@ test.describe('Archived Workers UI', () => {
       displayName = `UnarcAction-${Date.now()}`;
       const container = await createWorker(request, { displayName });
       containerId = container.id;
-      const api = new ApiClient(request);
-      await api.archiveContainer(containerId);
+      await new ApiClient(request).archiveContainer(containerId);
     });
 
     test.afterAll(async ({ request }) => {
@@ -134,38 +141,15 @@ test.describe('Archived Workers UI', () => {
       try { await api.deleteArchivedWorker(containerId); } catch { /* ignore */ }
     });
 
-    test('archived worker card shows date', async ({ page }) => {
+    test('Unarchive moves the worker back to the list', async ({ page }) => {
       await goToDashboard(page);
+      await expandArchived(page);
+      const card = archivedCard(page, displayName);
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      await card.getByRole('button', { name: 'Unarchive', exact: true }).click();
 
-      await selectSidebarTab(page, 'Archived');
-      await page.waitForTimeout(500);
-
-      // Find the archived worker card in the archived section
-      const card = page.locator('aside').locator('.rounded-lg').filter({ hasText: displayName });
-      await expect(card).toBeVisible({ timeout: 10_000 });
-
-      // Card should show a date (compact layout: just the date, no "Archived" prefix)
-      const dateText = card.locator('p');
-      await expect(dateText).toBeVisible();
-      const text = await dateText.textContent();
-      // Date format varies by locale, just check it's not empty
-      expect(text!.trim().length).toBeGreaterThan(0);
-    });
-
-    test('click Unarchive moves worker back to active list', async ({ page }) => {
-      await goToDashboard(page);
-
-      await selectSidebarTab(page, 'Archived');
-      await page.waitForTimeout(500);
-
-      // Find the archived worker card and click Unarchive
-      const card = page.locator('aside').locator('.rounded-lg').filter({ hasText: displayName });
-      await expect(card).toBeVisible({ timeout: 10_000 });
-      const unarchiveBtn = await findButtonByTooltip(card, page, 'Unarchive');
-      await unarchiveBtn.click();
-
-      // Worker should appear in the main active container list
-      await expect(page.locator('aside h3').filter({ hasText: displayName })).toBeVisible({ timeout: 30_000 });
+      await expect(workerCard(page, displayName)).toBeVisible({ timeout: 30_000 });
+      await expect(card).toHaveCount(0, { timeout: 30_000 });
     });
   });
 
@@ -177,8 +161,7 @@ test.describe('Archived Workers UI', () => {
       displayName = `DelAction-${Date.now()}`;
       const container = await createWorker(request, { displayName });
       containerId = container.id;
-      const api = new ApiClient(request);
-      await api.archiveContainer(containerId);
+      await new ApiClient(request).archiveContainer(containerId);
     });
 
     test.afterAll(async ({ request }) => {
@@ -187,48 +170,56 @@ test.describe('Archived Workers UI', () => {
       try { await api.deleteArchivedWorker(containerId); } catch { /* ignore */ }
     });
 
-    test('click Delete with confirm removes worker from archived list', async ({ page }) => {
+    test('cancelling the delete confirmation keeps the archived worker', async ({ page, request }) => {
       await goToDashboard(page);
+      await expandArchived(page);
+      const card = archivedCard(page, displayName);
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      await card.getByRole('button', { name: 'Delete', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: `Delete ${displayName} permanently?` })).toBeVisible();
+      await confirmDialog(page, 'Cancel');
 
-      await selectSidebarTab(page, 'Archived');
-      await page.waitForTimeout(500);
+      await expect(card).toBeVisible();
+      const { body } = await new ApiClient(request).listArchived();
+      expect((body as { id: string }[]).some((w) => w.id === containerId)).toBe(true);
+    });
 
-      // Verify the worker is visible in the archived list
-      const card = page.locator('aside').locator('.rounded-lg').filter({ hasText: displayName });
-      await expect(card).toBeVisible({ timeout: 10_000 });
+    test('confirming Delete removes the archived worker', async ({ page, request }) => {
+      await goToDashboard(page);
+      await expandArchived(page);
+      const card = archivedCard(page, displayName);
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      await card.getByRole('button', { name: 'Delete', exact: true }).click();
+      await confirmDialog(page, 'Delete');
 
-      // Accept the confirm dialog and click Delete
-      acceptNextConfirm(page);
-      const deleteBtn = await findButtonByTooltip(card, page, 'Delete');
-      await deleteBtn.click();
-
-      // Worker should disappear from the archived list
-      await expect(card).toBeHidden({ timeout: 15_000 });
+      await expect(card).toHaveCount(0, { timeout: 15_000 });
+      const api = new ApiClient(request);
+      await expect.poll(async () => {
+        const { body } = await api.listArchived();
+        return (body as { id: string }[]).some((w) => w.id === containerId);
+      }).toBe(false);
     });
   });
 
-  test.describe('Archived section count badge', () => {
-    test('shows count matching number of archived workers', async ({ page, request }) => {
+  test.describe('Several archived workers', () => {
+    test('every archived worker gets its own card', async ({ page, request }) => {
       const ts = Date.now();
-      const container1 = await createWorker(request, { displayName: `CntAction1-${ts}` });
-      const container2 = await createWorker(request, { displayName: `CntAction2-${ts}` });
       const api = new ApiClient(request);
-      await api.archiveContainer(container1.id);
-      await api.archiveContainer(container2.id);
-
+      const [w1, w2] = await Promise.all([
+        createWorker(request, { displayName: `CntAction1-${ts}` }),
+        createWorker(request, { displayName: `CntAction2-${ts}` }),
+      ]);
+      await api.archiveContainer(w1.id);
+      await api.archiveContainer(w2.id);
       try {
         await goToDashboard(page);
-
-        // The Archived tab should show a badge count
-        await selectSidebarTab(page, 'Archived');
-        await page.waitForTimeout(500);
-
-        // Both archived workers should be visible
-        await expect(page.locator('aside').locator('.rounded-lg').filter({ hasText: `CntAction1-${ts}` })).toBeVisible({ timeout: 10_000 });
-        await expect(page.locator('aside').locator('.rounded-lg').filter({ hasText: `CntAction2-${ts}` })).toBeVisible({ timeout: 10_000 });
+        await expandArchived(page);
+        await expect(archivedCard(page, `CntAction1-${ts}`)).toBeVisible({ timeout: 15_000 });
+        await expect(archivedCard(page, `CntAction2-${ts}`)).toBeVisible();
+        expect(Number((await archivedToggle(page).locator('.tabular-nums').textContent())?.trim())).toBeGreaterThanOrEqual(2);
       } finally {
-        await api.deleteArchivedWorker(container1.id);
-        await api.deleteArchivedWorker(container2.id);
+        try { await api.deleteArchivedWorker(w1.id); } catch { /* ignore */ }
+        try { await api.deleteArchivedWorker(w2.id); } catch { /* ignore */ }
       }
     });
   });

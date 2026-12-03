@@ -1,140 +1,107 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { goToDashboard } from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 
-test.describe.serial('Workspace Upload Modal', () => {
-  let containerId: string;
+// Upload to Workspace: opened from a running worker card's "More actions" menu.
+// A drop zone (click / tap opens a plain multi-file picker), a separate folder
+// picker, a file list, an upload progress bar and an inline error.
+
+test.describe.serial('Workspace upload modal', () => {
+  let workerId: string;
   let displayName: string;
 
   test.beforeAll(async ({ request }) => {
     displayName = `Upload-${Date.now()}`;
-    const container = await createWorker(request, { displayName });
-    containerId = container.id;
+    workerId = (await createWorker(request, { displayName })).id;
   });
 
   test.afterAll(async ({ request }) => {
-    if (containerId) {
-      await cleanupWorker(request, containerId);
-    }
+    if (workerId) await cleanupWorker(request, workerId);
   });
 
-  test('upload button is visible on running container', async ({ page }) => {
+  async function openUpload(page: Page): Promise<Locator> {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    // The upload button has tooltip "Upload to Workspace" — it is the 6th icon button
-    // It is a UButton wrapping an SVG (upload arrow icon)
-    // All icon buttons are in the view buttons row (only visible when running)
-    const iconButtons = card.locator('button');
-    await expect(iconButtons.first()).toBeVisible();
-    const count = await iconButtons.count();
-    // Should have at least 6 icon buttons (Terminal, Desktop, Apps, Editor, Upload, Download)
-    expect(count).toBeGreaterThanOrEqual(6);
-  });
-
-  test('clicking upload button opens upload modal', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    // The upload button is the 5th icon button (after Terminal, Editor, Desktop, Apps)
-    // It has tooltip "Upload to Workspace" and triggers showUpload = true which opens the UploadModal
-    const iconButtons = card.locator('button');
-    // Icon buttons order: Terminal(0), Editor(1), Desktop(2), Apps(3), Upload(4), Download(5)
-    await iconButtons.nth(4).click();
-    await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 10_000 });
-    // Verify it is the upload modal by checking the title
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.locator('h2')).toContainText('Upload to Workspace');
-  });
-
-  test('upload modal shows container name', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(4).click();
-    const dialog = page.locator('[role="dialog"]');
+    const card = page.getByRole('article', { name: displayName });
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Upload to workspace' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Upload to Workspace' });
     await expect(dialog).toBeVisible({ timeout: 10_000 });
-    // The modal description mentions the container name
-    await expect(dialog.locator(`text=${displayName}`)).toBeVisible();
+    return dialog;
+  }
+
+  test('the More actions menu of a running worker offers the workspace actions', async ({ page }) => {
+    await goToDashboard(page);
+    const card = page.getByRole('article', { name: displayName });
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'More actions' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Upload to workspace' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Download workspace' })).toBeVisible();
+    await page.keyboard.press('Escape');
   });
 
-  test('upload modal has drop zone', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(4).click();
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog).toBeVisible({ timeout: 10_000 });
-    // The FileDropZone shows "Drop files or folders here"
-    await expect(dialog.locator('text=Drop files or folders')).toBeVisible();
+  test('the modal names the worker and has a drop zone, a folder picker and a disabled Upload', async ({ page }) => {
+    const dialog = await openUpload(page);
+    await expect(dialog.getByText(displayName)).toBeVisible();
+    const zone = dialog.getByRole('button', { name: 'Choose files to upload' });
+    await expect(zone).toBeVisible();
+    await expect(zone).toContainText('Drop files or folders here');
+    await expect(zone).toContainText('or click to choose files');
+    await expect(dialog.getByRole('button', { name: 'Choose a folder' })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: /^Upload/ })).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
   });
 
-  test('upload modal has Upload and Cancel buttons', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(4).click();
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.locator('button:has-text("Upload")')).toBeVisible();
-    await expect(dialog.locator('button:has-text("Cancel")')).toBeVisible();
-  });
-
-  test('upload button is disabled when no files selected', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(4).click();
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog).toBeVisible({ timeout: 10_000 });
-    // The Upload button should be disabled when no files are selected
-    const uploadBtn = dialog.locator('button:has-text("Upload")');
-    await expect(uploadBtn).toBeDisabled();
-  });
-
-  test('the drop zone picks plain files (not only folders) and enables Upload', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    await card.locator('button').nth(4).click();
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.getByText('Drop files or folders here')).toBeVisible();
-
+  test('picking files lists them; a file can be removed again', async ({ page }) => {
+    const dialog = await openUpload(page);
     // Phones have no folder picker, so the drop zone opens a plain file input.
     const filesInput = dialog.locator('input[type="file"]:not([webkitdirectory])');
     await expect(filesInput).toHaveCount(1);
-    await filesInput.setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') });
-
+    await filesInput.setInputFiles([
+      { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') },
+      { name: 'other.txt', mimeType: 'text/plain', buffer: Buffer.from('world') },
+    ]);
     await expect(dialog.getByText('notes.txt', { exact: true })).toBeVisible();
-    const uploadBtn = dialog.locator('button:has-text("Upload")');
-    await expect(uploadBtn).toHaveText(/Upload \(1 file\)/);
-    await expect(uploadBtn).toBeEnabled();
+    await expect(dialog.getByRole('button', { name: /^Upload/ })).toHaveText(/Upload \(2 files\)/);
+
+    await dialog.getByRole('button', { name: 'Remove other.txt' }).click();
+    await expect(dialog.getByText('other.txt', { exact: true })).toHaveCount(0);
+    const upload = dialog.getByRole('button', { name: /^Upload/ });
+    await expect(upload).toHaveText(/Upload \(1 file\)/);
+    await expect(upload).toBeEnabled();
   });
 
-  test('upload modal can be closed with Cancel', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(4).click();
-    await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 10_000 });
-    await page.click('[role="dialog"] button:has-text("Cancel")');
-    await expect(page.locator('[role="dialog"]')).toBeHidden({ timeout: 10_000 });
+  test('uploading writes the file into /workspace and closes the modal', async ({ page, request }) => {
+    const dialog = await openUpload(page);
+    const fileName = `upload-${Date.now()}.txt`;
+    const content = `uploaded-${Date.now()}`;
+    await dialog.locator('input[type="file"]:not([webkitdirectory])').setInputFiles({
+      name: fileName, mimeType: 'text/plain', buffer: Buffer.from(content),
+    });
+    await dialog.getByRole('button', { name: /^Upload/ }).click();
+    await expect(dialog).toBeHidden({ timeout: 30_000 });
+
+    // The shell reads the file back (computed by the worker, not echoed by us).
+    const res = await request.post(`/api/containers/${workerId}/exec`, {
+      data: { command: `wc -c < /workspace/${fileName}; stat -c %U /workspace/${fileName}` },
+    });
+    expect(res.status()).toBe(200);
+    const out = await res.json();
+    expect(out.exitCode).toBe(0);
+    expect(out.stdout.trim().split(/\s+/)).toEqual([String(content.length), 'agent']);
   });
 
-  test('upload modal can be closed with Escape', async ({ page }) => {
-    await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(4).click();
-    await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 10_000 });
+  test('Cancel and Escape close the modal', async ({ page }) => {
+    let dialog = await openUpload(page);
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
+
+    const card = page.getByRole('article', { name: displayName });
+    await card.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Upload to workspace' }).click();
+    dialog = page.getByRole('dialog', { name: 'Upload to Workspace' });
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
     await page.keyboard.press('Escape');
-    await expect(page.locator('[role="dialog"]')).toBeHidden({ timeout: 10_000 });
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
   });
 });

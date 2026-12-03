@@ -1,0 +1,77 @@
+# sshd configuration of the Agentor Rex gateway (container agentor-rex).
+#
+# entrypoint.sh starts sshd with `-f` pointing at this file, so the worker
+# image's /etc/ssh/sshd_config and its sshd_config.d/ drop-ins (the `ssh` app's
+# config: AllowUsers agent, StrictModes no, X11Forwarding yes, …) are never read.
+#
+# The Rex app connects with `ssh -T … rex server status --json` to find the
+# account's Rex server socket and then forwards that Unix socket (`ssh -N -L
+# <local.sock>:<remote.sock>`). That is all an account needs: key-only login,
+# local stream forwarding, nothing else.
+
+Port 22
+ListenAddress 0.0.0.0
+ListenAddress ::
+HostKey /var/lib/agentor-rex/ssh/ssh_host_ed25519_key
+HostKey /var/lib/agentor-rex/ssh/ssh_host_ecdsa_key
+HostKey /var/lib/agentor-rex/ssh/ssh_host_rsa_key
+PidFile /run/agentor-rex-sshd.pid
+LogLevel INFO
+
+# Only gateway accounts, only with a key from ~/.ssh/authorized_keys
+# (written by ensure-user from the user's Agentor SSH public key).
+PermitRootLogin no
+AllowGroups agentor-rex
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+HostbasedAuthentication no
+PermitEmptyPasswords no
+StrictModes yes
+UsePAM no
+LoginGraceTime 30
+MaxAuthTries 6
+# Rex multiplexes the status probe and the socket forward over one connection
+# (ControlMaster), and the app may hold several forwards at once.
+MaxSessions 32
+MaxStartups 10:30:100
+
+# Forwarding: Rex's transport is `-L` to the account's Unix socket. The forward
+# is opened by the user's own session process, so it can only reach sockets
+# the account may open itself.
+#
+# AllowTcpForwarding must be `local`, not `no`: OpenSSH (verified with 9.6)
+# applies the "no local TCP forwarding" admin list to Unix-socket channels too,
+# so `AllowTcpForwarding no` (or any PermitOpen list) makes every Rex
+# connection fail with "Received request to connect to path …, but the request
+# was denied." Local TCP forwards grant nothing a gateway account's shell
+# cannot already do; what an account can reach over the network is limited by
+# the gateway's own network and the egress rules entrypoint.sh installs
+# (AGENTOR_REX_EGRESS). Remote (-R) forwards of either kind stay off.
+AllowTcpForwarding local
+AllowStreamLocalForwarding local
+GatewayPorts no
+PermitListen none
+X11Forwarding no
+AllowAgentForwarding no
+PermitTunnel no
+
+# Users can neither inject environment variables nor run ~/.ssh/rc. There is
+# deliberately no AcceptEnv: a client's locale stays out (macOS sends
+# LC_CTYPE=UTF-8, which Linux rejects).
+PermitUserEnvironment no
+PermitUserRC no
+# The status probe must never autostart a personal server with default flags
+# (restore on, 64-session limit, exits when idle): the gateway starts each
+# account's server itself (agentor-rex-shell repairs a dead one).
+SetEnv REX_AUTOSTART=0
+
+PrintMotd no
+PrintLastLog no
+Banner none
+ClientAliveInterval 30
+ClientAliveCountMax 4
+TCPKeepAlive yes
+# No Subsystem line: sftp is disabled.

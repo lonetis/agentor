@@ -10,22 +10,23 @@ Automatic image update detection and per-image or bulk updates for production de
 - `useUpdates.ts`: composable for update status polling (60s), `applyUpdates()` for bulk, `applyImage(key)` for per-image updates, `pollHealth()` for the orchestrator restart (see step 3 below)
 
 **Update flow:**
-1. Worker: pull new image → workers use new image on next create (existing workers keep the previous image until rebuilt)
+1. Worker: pull new image → workers use the new image on their next create / rebuild / unarchive (existing workers keep the previous image until rebuilt; an imported worker's derived image is re-derived then). Because every boot fetches the worker's setup and init scripts, a rebuild onto a new image restores a project whose agent persisted its setup there (@docs/worker.md). The Rex gateway runs the worker image too: its next 15 s check sees the new image id and recreates it (accounts are re-provisioned and sessions resynced, @docs/rex.md)
 2. Traefik: pull new image → recreate Traefik container (via `TraefikManager.forceRecreate()`) → TLS certs persist on named volume
-3. Orchestrator: pull new image → create replacement container with temp name (`-next`) → spawn a one-shot swapper container (`-swapper`, `AutoRemove: true`) that uses the Docker socket to stop→remove→rename→start the replacement → UI keeps the "Reconnecting..." overlay up and polls `/api/health` every 2s until the new server answers (a healthy probe only counts after an observed outage, or after ~30s since the swap must then have happened between two probes; it gives up after 5 minutes), then reloads the page to load the new client build — so installed PWAs need no manual reload. The swapper is needed because stopping the orchestrator's own container kills the Node.js process, so the remaining steps (remove, create, start) can't run in-process.
+3. Orchestrator: pull new image → create replacement container with temp name (`-next`) on the orchestrator's primary network only, then connect its other networks (e.g. `agentor-rex-net`, dropping the old container's short-id alias; host / none / `container:` network modes are left alone) — Docker < 25 refuses to create a container on several networks at once → spawn a one-shot swapper container (`-swapper`, `AutoRemove: true`) that uses the Docker socket to stop→remove→rename→start the replacement → UI keeps the "Reconnecting..." overlay up and polls `/api/health` every 2s until the new server answers (a healthy probe only counts after an observed outage, or after ~30s since the swap must then have happened between two probes; it gives up after 5 minutes), then reloads the page to load the new client build — so installed PWAs need no manual reload. The swapper is needed because stopping the orchestrator's own container kills the Node.js process, so the remaining steps (remove, create, start) can't run in-process.
 
 **Private registries:** `registry-auth.ts` resolves credentials per registry host — first from `REGISTRY_CREDENTIALS` (`host=username:password`, comma-separated; `docker.io` for Docker Hub), then from a docker `config.json` (`$DOCKER_CONFIG/config.json` or `~/.docker/config.json`, inline `auths` only, re-read on every lookup). They are passed to every pull the orchestrator makes (`authconfig`) and to the digest checks. Without either, pulls and checks stay anonymous. `ORCHESTRATOR_IMAGE` may be fully qualified (its first path segment is a registry host), in which case `WORKER_IMAGE_PREFIX` is not prepended — so a self-built orchestrator in its own registry is checked and updated in place instead of being swapped for the prefixed upstream image.
 
 **Per-image updates:** The apply endpoint accepts an optional `{ images: UpdatableImage[] }` body to pull only specific images. The `UpdatableImage` type (`'orchestrator' | 'worker' | 'traefik'`) is defined in `shared/types.ts`.
 
-**No version numbers** — only image digest hashes (sha256) are compared and displayed. Workers are NOT automatically restarted; they pick up the new image when next created or unarchived.
+**No version numbers** — only image digest hashes (sha256) are compared and displayed. Workers are NOT automatically restarted; they pick up the new image when next created, rebuilt or unarchived. With `TRAEFIK_MODE=external` the Traefik image is neither checked nor updated (`traefik: null`).
 
 ## Image Dependency Refresh (CI)
 
 The `latest` images are rebuilt on a schedule so unpinned dependencies do not
 drift. Nothing in the repo is pinned to a version — the base images, every apt
-package, and the Claude / Codex / Antigravity CLIs all resolve at build time — so a
-rebuild of the same Dockerfile is what picks up upstream updates. Without a
+package, Node.js 26, the Claude / Codex / Antigravity CLIs and the Rex binary all
+resolve at build time — so a rebuild of the same Dockerfile is what picks up
+upstream updates. Without a
 scheduled rebuild, `latest` would freeze at whatever was current on the last
 source change.
 
@@ -36,17 +37,20 @@ dispatch (Actions → Refresh Docker Images → Run workflow):
    `docker-image.yml` with `refresh: true`, which sets `no-cache` (so the
    `apt-get install` / CLI-install layers actually re-run instead of being
    restored from the GHA cache) and `pull` (so `ubuntu:24.04` and
-   `node:22-alpine` re-resolve to the current digest). The refreshed layers are
+   `node:26-alpine` re-resolve to the current digest). The refreshed layers are
    still exported to the build cache, so the next source-change build starts
    from them rather than from stale ones.
 2. **Publish under a dated tag only** — `refresh-YYYYMMDD`. `latest` is not
    touched yet.
 3. **Smoke-test on amd64 and arm64.** The worker image must report versions for
-   `claude`, `codex`, `agy`, node, npm, git, tmux, chromium, code-server and
-   glab, and carry the expected binaries (`gh`, `glab`, `code`, `docker`, `dnsmasq`,
-   `microsocks`, `x11vnc`, `Xvfb`, `maim`, `xdotool`, `sshd`). The orchestrator
-   image must boot against a Docker socket and answer `GET /api/health` with
-   `status: ok`.
+   `claude`, `codex`, `agy`, `rex` (`rex version`), node, npm, git, tmux,
+   chromium, code-server and glab, carry the expected binaries (`gh`, `glab`,
+   `code`, `docker`, `dnsmasq`, `microsocks`, `x11vnc`, `Xvfb`, `maim`,
+   `xdotool`, `sshd`), run `agentor --help`, have the CLI and the env loaders
+   linked by the install hooks, pass a syntax check of every worker script
+   (`bash -n`, `node --check`, Python `ast.parse`), and survive a re-run of
+   `install-hooks` as root (what an import does). The orchestrator image must
+   boot against a Docker socket and answer `GET /api/health` with `status: ok`.
 4. **Promote to `latest` + `main`** by retagging the verified manifest (no
    layers re-uploaded).
 
@@ -98,11 +102,13 @@ Live **per-worker** CPU / RAM / disk / network metrics, shown on each worker car
 
 ## Worker Export / Import
 
-Download a complete, portable snapshot of a worker and restore it as a brand-new worker — on the same or another machine.
+Download a complete, portable snapshot of a worker and restore it as a brand-new worker — on the same or another machine. Session-authenticated only: workers can't call either route (worker policy), and both are `x-mcp: false` (multi-GB bundles don't fit through MCP).
 
 **Export** (`GET /api/containers/:id/export`, `ContainerManager.exportWorker`) streams a single `.tar` bundle, materialised to a temp dir then packed (sizes known, no buffering):
-- `manifest.json` — the worker's own config + the **embedded environment definition** + its port/domain mappings (so it restores where that environment doesn't exist).
-- `workspace.tar.gz`, `agents.tar.gz` — the two persistent volumes (the per-user OAuth credential files inside the agents dir are **stripped** so an export never leaks another user's tokens).
-- `rootfs.tar.gz` — a `docker export` of the container filesystem (captures non-volume changes). Included by default; `?includeRootfs=false` omits it (much smaller/faster — used by the test suite).
+- `manifest.json` — the worker's own portable config (display name, repos, mounts, setup and init script — not its SSH key attachments or list position, which are per user / per install) + the **embedded environment definition** + its port/domain mappings (so it restores where that environment doesn't exist). On import the environment is normalized, so bundles from older versions (with `enabledCapabilityIds`, without `initScript` / `platformAccess`) restore cleanly.
+- `workspace.tar.gz`, `agents.tar.gz` — the two persistent volumes. Secrets that are not portable are left out (`EXPORT_SECRET_PATHS.agents` in `worker-export.ts`): every agent's OAuth login file (derived from `AGENTS`), `.vscode/cli` (the VS Code tunnel login and registration) and `.agentor/ssh-host-keys` (the SSH app's host keys); the agents' MCP configs, whose `agentor` URL carries the worker token, are redacted (`?token=***…`).
+- `rootfs.tar.gz` — a `docker export` of the container filesystem (captures non-volume changes), without `EXPORT_SECRET_PATHS.rootfs`: `/run/agentor` (the worker's secrets: SSH private keys, environment snapshot), `/opt/agentor` (Agentor's scripts — an import always gets the current ones), `/tmp`, and the gh / glab / Docker credential stores the boot fills with the owner's provider tokens (`~/.config/gh`, `~/.config/glab-cli`, `~/.docker/config.json`, for `agent` and `root`). A client that disconnects aborts the export, including the `docker export`; `<DATA_DIR>/tmp` (the scratch space of both routes) is emptied at startup. The filter works on the raw tar blocks, so kept entries — including binary extended attributes such as file capabilities — pass through unchanged. Included by default; `?includeRootfs=false` omits it (much smaller/faster — used by the test suite).
 
-**Import** (`POST /api/containers/import`, raw `.tar` body streamed to disk, `ContainerManager.importWorker`): mints a fresh UUID worker, resolves/recreates the environment, `docker import`s the rootfs into a per-worker image (`agentor-import-<id>`, replicating the standard image's entrypoint/env so it boots — falls back to the standard image on any failure), creates the container **stopped**, restores the volumes via `putArchive`, starts it, then recreates the mappings (skipping conflicts / base domains not configured locally). The per-worker image link (`importedImage` on the `WorkerRecord`) survives rebuild/unarchive and is removed on permanent delete.
+**Import** (`POST /api/containers/import`, raw `.tar` body streamed to disk, `ContainerManager.importWorker`): validates the bundle before creating anything — settings, mounts, scripts and the embedded environment go through the create routes' parsers (`parseEnvironmentInput`, `validateMounts`); an invalid bundle is a 400, disk / Docker / store errors keep their status or become 500; repos on git providers this server lacks are dropped with a warning; bundle mounts are dropped (logged) unless the importer may set host mounts, and Docker-in-Docker is coerced off for regular users unless `ALLOW_USER_DOCKER=true`. It then mints a fresh UUID worker, resolves/recreates the environment (a built-in reused by id, the importer's same-named environment reused, otherwise the embedded definition recreated as their own), `docker import`s the rootfs as the worker's **base image** `agentor-import-<id>:base` and **derives** the image it runs, `agentor-import-<id>:latest`, from it (falls back to the standard image on any failure), creates the container **stopped**, restores the volumes via `putArchive`, registers the worker, starts it, then recreates the mappings with the create routes' validation, the reserved-port / reserved-host checks and a strict Traefik apply (all at once, then one at a time; invalid, conflicting or unbindable ones and base domains not configured locally are skipped and logged). If restoring fails, everything created for it — environment, images, container, volumes, record — is removed again.
+
+**Derived image** (`DockerService.deriveImportedImage`, plain container operations — no image builder): the current worker image's `/opt/agentor` replaces any copy in the base, `worker/agentor/bin/install-hooks` (the same script the worker Dockerfile runs: the `agentor` CLI symlink, the `/etc/profile.d` and `/etc/bash.bashrc` environment loaders) runs in the imported filesystem, and the worker image's config (entrypoint, env such as `BASH_ENV` / `PLAYWRIGHT_BROWSERS_PATH`, user, workdir, healthcheck) is committed onto it, labelled with the worker image id it came from. So a rootfs exported from an older worker image — even one without `/opt/agentor` — boots with today's scripts (packages the old image lacked stay missing; the boot's port checks fall back to `/proc/net/tcp` when `ss` is absent). `importedImage` on the `WorkerRecord` keeps pointing at `:latest`; rebuild and unarchive re-derive it from `:base` whenever the worker image changed (the previous derived image is left dangling — **Prune dangling images** removes it), and a worker restored before derived images existed has its raw `:latest` re-tagged as `:base` first. Both tags are removed on permanent delete.

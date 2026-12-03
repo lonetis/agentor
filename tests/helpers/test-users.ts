@@ -20,9 +20,10 @@ export interface CreatedUser {
 }
 
 /**
- * Creates a regular (role: 'user') account via the admin API. Returns the
+ * Creates a regular (role: 'user') account via Agentor's admin REST API
+ * (`POST /api/users`, the same route the Users modal and MCP use). Returns the
  * generated email/password and the user ID. The caller is responsible for
- * cleanup if needed (delete by ID via the admin API).
+ * cleanup (`deleteTestUser`).
  */
 export async function createTestUser(name = 'Passkey Test'): Promise<CreatedUser> {
   const stamp = Date.now() + Math.floor(Math.random() * 10_000);
@@ -34,15 +35,15 @@ export async function createTestUser(name = 'Passkey Test'): Promise<CreatedUser
     storageState: ADMIN_STORAGE,
   });
   try {
-    const res = await adminCtx.post('/api/auth/admin/create-user', {
+    const res = await adminCtx.post('/api/users', {
       data: { email, password, name, role: 'user' },
     });
     if (!res.ok()) {
       throw new Error(`Failed to create test user: ${res.status()} ${await res.text()}`);
     }
     const body = await res.json();
-    const id = body?.user?.id ?? body?.id;
-    if (!id) throw new Error('Admin createUser did not return a user id');
+    const id = body?.id ?? body?.user?.id;
+    if (!id) throw new Error('POST /api/users did not return a user id');
     return { email, password, name, id };
   } finally {
     await adminCtx.dispose();
@@ -83,7 +84,9 @@ export async function signedInContext(email: string, password: string): Promise<
 }
 
 /**
- * Delete a test user (cleanup helper). Idempotent — ignores errors.
+ * Delete a test user (cleanup helper) via `DELETE /api/users/:id`, which also
+ * sweeps all of the user's Agentor data (workers, environments, SSH keys, …)
+ * right away. Idempotent — ignores errors.
  */
 export async function deleteTestUser(userId: string): Promise<void> {
   const adminCtx = await playwrightRequest.newContext({
@@ -91,9 +94,7 @@ export async function deleteTestUser(userId: string): Promise<void> {
     storageState: ADMIN_STORAGE,
   });
   try {
-    await adminCtx.post('/api/auth/admin/remove-user', {
-      data: { userId },
-    });
+    await adminCtx.delete(`/api/users/${encodeURIComponent(userId)}`);
   } catch {
     // ignore
   } finally {

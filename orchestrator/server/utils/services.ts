@@ -13,15 +13,15 @@ import { ResourceMonitor } from './resource-monitor';
 import { UserCredentialManager } from './user-credentials';
 import { UserEnvVarStore } from './user-env-store';
 import { OrphanSweeper } from './orphan-sweeper';
-import { CapabilityStore } from './capability-store';
-import { InstructionStore } from './instruction-store';
-import { InitScriptStore } from './init-script-store';
 import { StorageManager } from './storage';
 import { SelfSignedCertManager } from './selfsigned-certs';
 import { LogStore } from './log-store';
 import { LogBroadcaster } from './log-broadcaster';
 import { Logger } from './logger';
 import { LogCollector } from './log-collector';
+import { SshKeyStore } from './ssh-key-store';
+import { RexStore } from './rex-store';
+import { RexGatewayManager } from './rex-gateway';
 
 function singleton<T>(factory: () => T): () => T {
   let instance: T | undefined;
@@ -58,6 +58,8 @@ export const useUserCredentialManager = singleton(
   () => new UserCredentialManager(useStorageManager())
 );
 export const useUserEnvStore = singleton(() => new UserEnvVarStore(useConfig().dataDir));
+/** Per-user SSH key pairs (outbound ssh / git signing keys attached to workers). */
+export const useSshKeyStore = singleton(() => new SshKeyStore(useConfig().dataDir));
 export const useOrphanSweeper = singleton(
   () => new OrphanSweeper(
     useUserEnvStore(),
@@ -67,18 +69,22 @@ export const useOrphanSweeper = singleton(
     usePortMappingStore(),
     useDomainMappingStore(),
     useEnvironmentStore(),
-    useCapabilityStore(),
-    useInstructionStore(),
-    useInitScriptStore(),
   ),
 );
-export const useCapabilityStore = singleton(() => new CapabilityStore(useConfig().dataDir));
-export const useInstructionStore = singleton(() => new InstructionStore(useConfig().dataDir));
-export const useInitScriptStore = singleton(() => new InitScriptStore(useConfig().dataDir));
 export const useLogStore = singleton(() => new LogStore(useConfig()));
 export const useLogBroadcaster = singleton(() => new LogBroadcaster());
 export const useLogger = singleton(() => new Logger(useConfig(), useLogStore(), useLogBroadcaster()));
 export const useLogCollector = singleton(() => new LogCollector(useConfig(), useLogStore(), useLogBroadcaster()));
+/** Per-user Rex gateway access (`users/<id>/rex.json`). */
+export const useRexStore = singleton(() => new RexStore(useConfig().dataDir));
+/** The Rex terminal gateway container + per-user session sync. */
+export const useRexGatewayManager = singleton(() => new RexGatewayManager(
+  useConfig(),
+  useRexStore(),
+  useDockerService(),
+  useContainerManager(),
+  useStorageManager(),
+));
 
 /**
  * Removes all port and domain mappings for a worker (keyed by its globally

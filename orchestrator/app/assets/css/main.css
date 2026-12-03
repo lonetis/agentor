@@ -17,387 +17,175 @@
   height: 100%;
 }
 
-/* Theme variables for hex-color scoped styles */
+/* ===== Colour tokens =====
+   One palette for the whole app. Nuxt UI's semantic tokens (--ui-bg, --ui-border,
+   --ui-text-*) are the source; the dark values are tuned to the terminal's
+   background (#0d1117, the xterm theme in useTerminal.ts) so the sidebar, pane
+   tabs, terminal and modals share one surface instead of meeting at a seam.
+   Hand-written styles use the --app-* / --pane-tab-* / --terminal-* aliases
+   below, never raw hex. */
+.dark {
+  --ui-bg: #0d1117;
+  --ui-bg-muted: #161b22;
+  /* A step above muted, so hover fills (ghost buttons, menu items) still show
+     on cards, which sit on the muted surface. */
+  --ui-bg-elevated: #1c2128;
+  --ui-bg-accented: #262c36;
+  --ui-border: #21262d;
+  --ui-border-muted: #21262d;
+  --ui-border-accented: #30363d;
+}
+
 :root {
+  /* App chrome */
+  --app-sidebar-bg: var(--ui-bg-muted);
+  --app-card-bg: var(--ui-bg);
+  --app-card-bg-muted: color-mix(in oklab, var(--ui-bg-muted) 60%, var(--ui-bg));
+  --app-card-border: var(--ui-border);
+
   /* Pane tab bar */
-  --pane-tab-bg: #f6f8fa;
-  --pane-tab-border: #d0d7de;
-  --pane-tab-active-bg: #ffffff;
-  --pane-tab-active-text: #1f2328;
-  --pane-tab-active-accent: #0969da;
-  --pane-tab-inactive-text: #656d76;
-  --pane-tab-hover-text: #1f2328;
-  --pane-tab-hover-bg: #eaeef2;
-  --pane-tab-close-hover-bg: #d0d7de;
+  --pane-tab-bg: var(--ui-bg-muted);
+  --pane-tab-border: var(--ui-border-accented);
+  --pane-tab-active-bg: var(--ui-bg);
+  --pane-tab-active-text: var(--ui-text-highlighted);
+  --pane-tab-active-accent: var(--ui-primary);
+  --pane-tab-inactive-text: var(--ui-text-muted);
+  --pane-tab-hover-text: var(--ui-text-highlighted);
+  --pane-tab-hover-bg: var(--ui-bg-elevated);
+  --pane-tab-close-hover-bg: var(--ui-bg-accented);
 
   /* Terminal area (tmux tab bar, terminal background) */
-  --terminal-bg: #ffffff;
-  --terminal-bar-bg: #f6f8fa;
-  --terminal-bar-border: #d0d7de;
-  --terminal-text: #1f2328;
-  --terminal-text-muted: #656d76;
-  --terminal-text-dimmed: #afb8c1;
-  --terminal-hover-bg: #eaeef2;
-  --terminal-active-bg: #ffffff;
-  --terminal-accent: #0969da;
-  --terminal-danger: #cf222e;
-  --terminal-close-hover-bg: #d0d7de;
-  --terminal-input-bg: #ffffff;
-  --terminal-input-border: #d0d7de;
+  --terminal-bg: var(--ui-bg);
+  --terminal-bar-bg: var(--ui-bg-muted);
+  --terminal-bar-border: var(--ui-border-accented);
+  --terminal-text: var(--ui-text-highlighted);
+  --terminal-text-muted: var(--ui-text-muted);
+  --terminal-text-dimmed: var(--ui-text-dimmed);
+  --terminal-hover-bg: var(--ui-bg-elevated);
+  --terminal-active-bg: var(--ui-bg);
+  --terminal-accent: var(--ui-primary);
+  --terminal-danger: var(--ui-error);
+  --terminal-close-hover-bg: var(--ui-bg-accented);
+  --terminal-input-bg: var(--ui-bg);
+  --terminal-input-border: var(--ui-border-accented);
 
-  /* Scrollbar (xterm) */
-  --scrollbar-track: #f6f8fa;
-  --scrollbar-thumb: #d0d7de;
-  --scrollbar-thumb-hover: #afb8c1;
+  /* Scrollbars (log pane; the xterm themes in useTerminal.ts mirror the thumb colours) */
+  --scrollbar-track: var(--ui-bg-muted);
+  --scrollbar-thumb: var(--ui-border-accented);
+  --scrollbar-thumb-hover: var(--ui-text-dimmed);
 }
 
 .dark {
-  --pane-tab-bg: #0d1117;
-  --pane-tab-border: #21262d;
-  --pane-tab-active-bg: #161b22;
-  --pane-tab-active-text: #c9d1d9;
-  --pane-tab-active-accent: #58a6ff;
-  --pane-tab-inactive-text: #7d8590;
-  --pane-tab-hover-text: #c9d1d9;
-  --pane-tab-hover-bg: #21262d;
-  --pane-tab-close-hover-bg: #30363d;
+  /* The sidebar sits on the same surface as the panes in dark mode; cards lift off it. */
+  --app-sidebar-bg: var(--ui-bg);
+  --app-card-bg: var(--ui-bg-muted);
+  --app-card-bg-muted: color-mix(in oklab, var(--ui-bg-muted) 45%, var(--ui-bg));
 
-  --terminal-bg: #0d1117;
-  --terminal-bar-bg: #161b22;
-  --terminal-bar-border: #30363d;
+  --pane-tab-bg: var(--ui-bg);
+  --pane-tab-border: var(--ui-border);
+  --pane-tab-active-bg: var(--ui-bg-muted);
+  --pane-tab-close-hover-bg: var(--ui-border-accented);
+
   --terminal-text: #c9d1d9;
-  --terminal-text-muted: #8b949e;
-  --terminal-text-dimmed: #484f58;
-  --terminal-hover-bg: #21262d;
-  --terminal-active-bg: #0d1117;
-  --terminal-accent: #58a6ff;
-  --terminal-danger: #f85149;
-  --terminal-close-hover-bg: #30363d;
-  --terminal-input-bg: #0d1117;
-  --terminal-input-border: #30363d;
+  --terminal-active-bg: var(--ui-bg);
+  --terminal-close-hover-bg: var(--ui-border-accented);
 
-  --scrollbar-track: #0d1117;
-  --scrollbar-thumb: #30363d;
-  --scrollbar-thumb-hover: #484f58;
+  --scrollbar-track: var(--ui-bg);
 }
 
-.xterm-viewport::-webkit-scrollbar {
-  width: 8px;
-}
+/* ===== Sidebar ===== */
 
-.xterm-viewport::-webkit-scrollbar-track {
-  background: var(--scrollbar-track);
-}
-
-.xterm-viewport::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb);
-  border-radius: 4px;
-}
-
-.xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
-}
-
-/* Sidebar tab bar */
-.sidebar-tab-bar-wrap {
-  position: relative;
-  flex-shrink: 0;
-}
-
+/* Section tabs (Workers / Mappings / Usage / System) — they always fit. */
 .sidebar-tab-bar {
   display: flex;
   align-items: stretch;
-  border-bottom: 1px solid #e5e7eb;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scroll-behavior: smooth;
-  /* Hide the horizontal scrollbar cross-browser */
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.sidebar-tab-bar::-webkit-scrollbar {
-  display: none;
-}
-
-/* When overflowing, reserve space on the right so the last tab is not
-   permanently hidden behind the absolutely-positioned More button. */
-.sidebar-tab-bar-wrap.has-overflow .sidebar-tab-bar {
-  padding-right: 34px;
+  padding-inline: 0.5rem;
+  border-bottom: 1px solid var(--ui-border);
 }
 
 .sidebar-tab {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 7px 10px;
-  font-size: 12px;
+  justify-content: center;
+  gap: 0.375rem;
+  min-width: 0;
+  padding: 0.625rem 0.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
   font-weight: 500;
   white-space: nowrap;
-  color: #6b7280;
-  border-bottom: 2px solid transparent;
-  transition: color 0.15s, border-color 0.15s, background 0.1s;
-  flex-shrink: 0;
-  cursor: pointer;
+  color: var(--ui-text-muted);
   background: none;
-  border-top: none;
-  border-left: none;
-  border-right: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
 }
 
 .sidebar-tab:hover {
-  color: #374151;
-  background: rgba(0, 0, 0, 0.03);
+  color: var(--ui-text-highlighted);
 }
 
 .sidebar-tab-active {
-  color: #111827;
-  border-bottom-color: #3b82f6;
-}
-
-.sidebar-tab-active:hover {
-  background: transparent;
+  color: var(--ui-text-highlighted);
+  border-bottom-color: var(--ui-primary);
 }
 
 .sidebar-tab-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.sidebar-tab-badge {
-  font-size: 10px;
-  font-weight: 600;
-  min-width: 16px;
-  text-align: center;
-  background: #e5e7eb;
-  color: #4b5563;
-  padding: 0 5px;
-  border-radius: 9999px;
-  line-height: 16px;
-  font-variant-numeric: tabular-nums;
+/* Labels only; a narrow sidebar swaps them for icons (the tab keeps its
+   accessible name via aria-label). */
+.sidebar-tab-icon {
+  display: none;
 }
 
-/* More overflow button — absolutely pinned to the right edge of the wrap so
-   it stays put while the nav beneath it scrolls horizontally. The gradient
-   fades the scrolled content out under the button. */
-.sidebar-tab-more-btn {
-  position: absolute;
-  top: 0;
-  bottom: 1px;
-  right: 0;
-  width: 34px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #6b7280;
-  background: linear-gradient(to right, transparent 0%, var(--color-gray-50) 45%);
-  cursor: pointer;
-  border: none;
-  border-bottom: 2px solid transparent;
-  z-index: 2;
-  transition: color 0.15s, border-color 0.15s;
-}
-
-.sidebar-tab-more-btn:hover {
-  color: #374151;
-}
-
-.sidebar-tab-more-btn.sidebar-tab-active {
-  color: #111827;
-  border-bottom-color: #3b82f6;
-}
-
-.sidebar-tab-dropdown {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  min-width: 150px;
-  background: #ffffff;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.04);
-  z-index: 50;
-  padding: 4px;
-}
-
-.sidebar-tab-dropdown-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  width: 100%;
-  font-size: 12px;
-  font-weight: 500;
-  color: #6b7280;
-  border-radius: 5px;
-  cursor: pointer;
-  transition: background 0.1s, color 0.1s;
-  border: none;
-  background: none;
-  text-align: left;
-}
-
-.sidebar-tab-dropdown-item:hover {
-  background: rgba(0, 0, 0, 0.04);
-  color: #374151;
-}
-
-.sidebar-tab-dropdown-item-active {
-  background: rgba(59, 130, 246, 0.08);
-  color: #3b82f6;
-}
-
-.sidebar-tab-dropdown-item-active:hover {
-  background: rgba(59, 130, 246, 0.12);
-}
-
-.sidebar-tab-dropdown-badge {
-  font-size: 10px;
-  font-weight: 600;
-  min-width: 16px;
-  text-align: center;
-  background: #e5e7eb;
-  color: #4b5563;
-  padding: 0 5px;
-  border-radius: 9999px;
-  line-height: 16px;
-  font-variant-numeric: tabular-nums;
-  margin-left: auto;
-}
-
-/* Dark mode */
-.dark .sidebar-tab-bar {
-  border-bottom-color: #21262d;
-}
-
-.dark .sidebar-tab {
-  color: #7d8590;
-}
-
-.dark .sidebar-tab:hover {
-  color: #c9d1d9;
-  background: rgba(255, 255, 255, 0.03);
-}
-
-.dark .sidebar-tab-active {
-  color: #e6edf3;
-  border-bottom-color: #58a6ff;
-}
-
-.dark .sidebar-tab-active:hover {
-  background: transparent;
-}
-
-.dark .sidebar-tab-badge {
-  background: #30363d;
-  color: #c9d1d9;
-}
-
-.dark .sidebar-tab-dropdown {
-  background: #161b22;
-  border-color: #30363d;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3), 0 1px 3px rgba(0, 0, 0, 0.15);
-}
-
-.dark .sidebar-tab-dropdown-item {
-  color: #7d8590;
-}
-
-.dark .sidebar-tab-dropdown-item:hover {
-  background: rgba(255, 255, 255, 0.04);
-  color: #c9d1d9;
-}
-
-.dark .sidebar-tab-dropdown-item-active {
-  background: rgba(88, 166, 255, 0.1);
-  color: #58a6ff;
-}
-
-.dark .sidebar-tab-dropdown-item-active:hover {
-  background: rgba(88, 166, 255, 0.15);
-}
-
-.dark .sidebar-tab-more-btn {
-  color: #7d8590;
-  background: linear-gradient(to right, transparent 0%, var(--color-gray-900) 45%);
-}
-
-.dark .sidebar-tab-more-btn:hover {
-  color: #c9d1d9;
-}
-
-.dark .sidebar-tab-more-btn.sidebar-tab-active {
-  color: #e6edf3;
-  border-bottom-color: #58a6ff;
-}
-
-/* Three-button row in the sidebar header. Uses a container query so the
-   buttons can stack vertically when the sidebar is narrow, instead of
-   having their labels truncated.
-
-   The container-type lives on a dedicated wrapper because @container rules
-   can only style descendants of the container — the container element
-   itself cannot be targeted by its own container query. */
-.sidebar-btn-row-3-container {
-  container-type: inline-size;
-}
-
-.sidebar-btn-row-3 {
-  display: flex;
-  gap: 8px;
-}
-
-.sidebar-btn-row-3 > * {
-  flex: 1 1 0;
-  min-width: 0;
-}
-
-@container (max-width: 279px) {
-  .sidebar-btn-row-3 {
-    flex-direction: column;
+@container sidebar (max-width: 18.5rem) {
+  .sidebar-tab-label {
+    display: none;
   }
 
-  .sidebar-btn-row-3 > * {
-    flex: 0 0 auto;
-    width: 100%;
+  .sidebar-tab-icon {
+    display: block;
   }
 }
 
-.dark .sidebar-tab-dropdown-badge {
-  background: #30363d;
-  color: #c9d1d9;
-}
-
-/* System tab cards */
+/* Cards in the System / Usage tabs */
 .system-card {
-  border-radius: 8px;
-  border: 1px solid #e5e7eb;
+  border-radius: 0.5rem;
+  border: 1px solid var(--app-card-border);
+  background: var(--app-card-bg);
   overflow: hidden;
 }
 
 .system-card-header {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  font-size: 11px;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #6b7280;
-  border-bottom: 1px solid #e5e7eb;
+  color: var(--ui-text-toned);
+  border-bottom: 1px solid var(--app-card-border);
 }
 
 .system-card-link {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 0.625rem;
   width: 100%;
   text-align: left;
-  font-size: 12px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  color: #6b7280;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  padding: 0.375rem 0.5rem;
+  border-radius: 0.375rem;
+  color: var(--ui-text-toned);
   transition: color 0.15s, background 0.1s;
   cursor: pointer;
   border: none;
@@ -405,33 +193,32 @@
   text-decoration: none;
 }
 
-.system-card-link:hover {
-  color: #1f2937;
-  background: rgba(0, 0, 0, 0.04);
+.system-card-link:hover:not(:disabled) {
+  color: var(--ui-text-highlighted);
+  background: var(--ui-bg-elevated);
 }
 
-.dark .system-card {
-  border-color: #21262d;
+.system-card-link:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
-.dark .system-card-header {
-  color: #7d8590;
-  border-bottom-color: #21262d;
+/* While a worker card is dragged: no text selection, grabbing cursor everywhere. */
+body.reorder-dragging {
+  cursor: grabbing !important;
+  user-select: none;
 }
 
-.dark .system-card-link {
-  color: #7d8590;
-}
-
-.dark .system-card-link:hover {
-  color: #c9d1d9;
-  background: rgba(255, 255, 255, 0.04);
+body.reorder-dragging iframe,
+body.reorder-dragging .xterm {
+  pointer-events: none;
 }
 
 /* Sidebar panel — collapse/expand transition */
 .sidebar-panel {
   transition: width 0.2s ease;
   overflow: hidden;
+  container: sidebar / inline-size;
 }
 
 /* While actively dragging the resize handle, kill the transition so
@@ -487,29 +274,18 @@
   justify-content: center;
   padding: 7px;
   border-radius: 8px;
-  border: 1px solid #e5e7eb;
-  background: #f9fafb;
-  color: #6b7280;
+  border: 1px solid var(--ui-border-accented);
+  background: var(--ui-bg-elevated);
+  color: var(--ui-text-muted);
   cursor: pointer;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.1);
   transition: background 0.15s, color 0.15s, box-shadow 0.15s;
 }
 
 .sidebar-expand-fab:hover {
-  background: #e5e7eb;
-  color: #374151;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
-}
-
-.dark .sidebar-expand-fab {
-  background: #1f2937;
-  border-color: #374151;
-  color: #9ca3af;
-}
-
-.dark .sidebar-expand-fab:hover {
-  background: #374151;
-  color: #d1d5db;
+  background: var(--ui-bg-accented);
+  color: var(--ui-text-highlighted);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.15);
 }
 
 /* Sidebar resize handle */
@@ -537,7 +313,7 @@
 .sidebar-handle:hover,
 .sidebar-handle:focus-visible,
 .sidebar-handle.dragging {
-  background: #3b82f6;
+  background: var(--ui-primary);
 }
 
 /* During drag: prevent iframes/xterm from stealing mouse events */
@@ -577,19 +353,11 @@ body.tab-dragging .xterm {
   }
 
   .sidebar-tab {
-    padding: 10px 12px;
-  }
-
-  .sidebar-tab-more-btn {
-    width: 44px;
-  }
-
-  .sidebar-tab-dropdown-item {
-    padding: 10px 12px;
+    padding-block: 0.75rem;
   }
 
   .system-card-link {
-    padding: 10px 8px;
+    padding: 0.625rem 0.5rem;
   }
 }
 
@@ -626,31 +394,16 @@ select,
 
 /* Keyboard focus rings — inset, because these sit in scrolling tab strips. */
 .sidebar-tab:focus-visible,
-.sidebar-tab-more-btn:focus-visible,
-.sidebar-tab-dropdown-item:focus-visible,
 .system-card-link:focus-visible,
 .sidebar-expand-fab:focus-visible,
 .tab-item:focus-visible {
-  outline: 2px solid #3b82f6;
+  outline: 2px solid var(--ui-primary);
   outline-offset: -2px;
-}
-
-.dark .sidebar-tab:focus-visible,
-.dark .sidebar-tab-more-btn:focus-visible,
-.dark .sidebar-tab-dropdown-item:focus-visible,
-.dark .system-card-link:focus-visible,
-.dark .sidebar-expand-fab:focus-visible,
-.dark .tab-item:focus-visible {
-  outline-color: #58a6ff;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .sidebar-panel {
     transition: none;
-  }
-
-  .sidebar-tab-bar {
-    scroll-behavior: auto;
   }
 }
 
@@ -672,6 +425,15 @@ select,
 /* White text on primary-500 is below 4.5:1 — use the 600 shade in light mode. */
 :root:not(.dark) {
   --ui-primary: var(--ui-color-primary-600);
+}
+
+/* A UModal without a `title` prop still renders an empty, visually hidden Reka
+   DialogTitle (an <h2>). Our modals draw their own heading and name the dialog
+   with it (useDialogLabel), so the empty one would be a second, nameless
+   heading for assistive tech. display: none drops it from the accessibility
+   tree; the element stays in the DOM, so Reka's title check still passes. */
+[role='dialog'] h2[id^='reka-dialog-title']:empty {
+  display: none;
 }
 
 /* Phone modal sheets. Contract for every modal: add `modal-sheet` to the UModal
@@ -708,6 +470,25 @@ select,
   /* The sticky footer supplies the bottom inset itself. */
   .modal-sheet-body:has(.modal-sheet-footer) {
     padding-bottom: 0;
+  }
+
+  /* Short content (e.g. one settings tab): keep a footer that is a direct
+     child of the body at the bottom of the sheet instead of mid-screen. */
+  .modal-sheet-body:has(> .modal-sheet-footer) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .modal-sheet-body:has(> .modal-sheet-footer) > * {
+    flex-shrink: 0;
+  }
+
+  .modal-sheet-body:has(> .modal-sheet-footer) > :nth-last-child(2) {
+    margin-bottom: 1.5rem;
+  }
+
+  .modal-sheet-body > .modal-sheet-footer {
+    margin-top: auto;
   }
 
   .modal-sheet-footer {

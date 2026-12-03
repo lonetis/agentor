@@ -1,6 +1,20 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 // Regression suite for the "a bad port/domain mapping wedges Traefik and locks
 // me out of the dashboard" failure. The mapping-create path now (1) reserves
@@ -20,7 +34,7 @@ test.describe('Traefik robustness against port-mapping misconfig', () => {
   let containerDockerName: string;
 
   test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request);
+    const container = await newWorker(request);
     containerId = container.id;
     containerDockerName = container.containerName as string;
   });

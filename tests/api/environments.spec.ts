@@ -7,7 +7,7 @@ test.describe('Environments API', () => {
   test.afterEach(async ({ request }) => {
     const api = new ApiClient(request);
     for (const id of createdEnvIds) {
-      try { await api.deleteEnvironment(id); } catch { /* ignore */ }
+      try { await api.deleteEnvironment(id, true); } catch { /* ignore */ }
     }
     createdEnvIds.length = 0;
   });
@@ -23,8 +23,11 @@ test.describe('Environments API', () => {
     test('built-in default environment has a UUID id (not the slug)', async ({ request }) => {
       const api = new ApiClient(request);
       const { body } = await api.listEnvironments();
-      const def = body.find((e: { builtIn: boolean; name: string }) => e.builtIn && e.name === 'default');
+      // Exactly one built-in environment: the global default.
+      expect(body.filter((e: { builtIn: boolean }) => e.builtIn)).toHaveLength(1);
+      const def = body.find((e: { builtIn: boolean; name: string }) => e.builtIn);
       expect(def).toBeTruthy();
+      expect(def.userId).toBeNull();
       // Built-in env ids are stable derived UUIDs — `default` is the name, not the id.
       expect(def.id).not.toBe('default');
       expect(def.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
@@ -263,7 +266,7 @@ test.describe('Environments API', () => {
       expect(body.enabledGitProviderIds).toBeNull();
 
       const { body: list } = await api.listEnvironments();
-      const def = list.find((e: { builtIn: boolean; name: string }) => e.builtIn && e.name === 'default');
+      const def = list.find((e: { builtIn: boolean; name: string }) => e.builtIn);
       expect(def.enabledGitProviderIds).toBeNull();
     });
 
@@ -386,7 +389,7 @@ test.describe('Environments API', () => {
     test('create with non-existent environmentId fails', async ({ request }) => {
       const api = new ApiClient(request);
       const { status } = await api.createContainer({ environmentId: 'non-existent-env-id' });
-      expect(status).toBeGreaterThanOrEqual(400);
+      expect(status).toBe(400);
     });
   });
 
@@ -406,35 +409,22 @@ test.describe('Environments API', () => {
       expect(status).toBe(400);
     });
 
-    test('rejects non-array enabledCapabilityIds', async ({ request }) => {
-      const api = new ApiClient(request);
-      const { status } = await api.createEnvironment({
-        name: `BadCaps-${Date.now()}`,
-        enabledCapabilityIds: 'not-an-array',
-      });
-      expect(status).toBe(400);
-    });
-
-    test('rejects non-array enabledInstructionIds', async ({ request }) => {
-      const api = new ApiClient(request);
-      const { status } = await api.createEnvironment({
-        name: `BadInstr-${Date.now()}`,
-        enabledInstructionIds: 'not-an-array',
-      });
-      expect(status).toBe(400);
-    });
-
-    test('accepts null enabledCapabilityIds (all enabled)', async ({ request }) => {
+    test('ignores the removed enabledCapabilityIds / enabledInstructionIds fields', async ({ request }) => {
       const api = new ApiClient(request);
       const { status, body } = await api.createEnvironment({
-        name: `NullCaps-${Date.now()}`,
-        enabledCapabilityIds: null,
+        name: `LegacyCaps-${Date.now()}`,
+        enabledCapabilityIds: 'not-an-array',
+        enabledInstructionIds: null,
       });
       expect(status).toBe(201);
       createdEnvIds.push(body.id);
-      expect(body.enabledCapabilityIds).toBeNull();
+      expect(body).not.toHaveProperty('enabledCapabilityIds');
+      expect(body).not.toHaveProperty('enabledInstructionIds');
     });
   });
+
+  // initScript / platformAccess / stricter validation: environment-fields.spec.ts.
+  // Editing and resetting the built-in default: environments-default.spec.ts.
 
   test.describe('Name type validation', () => {
     test('name as number is accepted (coerced to string)', async ({ request }) => {
@@ -569,6 +559,24 @@ test.describe('Environments API', () => {
       expect(typeof body.id).toBe('string');
       expect(typeof body.createdAt).toBe('string');
       expect(typeof body.updatedAt).toBe('string');
+    });
+
+    test('rejects env var lines with reserved names (create and update); tunables are fine', async ({ request }) => {
+      const api = new ApiClient(request);
+      // Orchestrator-provided names and names the worker boot depends on: the
+      // boot would only skip them with a warning, so the API refuses them.
+      for (const line of ['ORCHESTRATOR_URL=http://x', 'PHASE_CRITICAL=yes', ' IFS=,', 'BASH_ENV=/tmp/x', 'AGENTOR_WORKER_TOKEN=x']) {
+        const { status } = await api.createEnvironment({ name: `Reserved-${Date.now()}`, envVars: `FOO=bar\n${line}` });
+        expect(status, line).toBe(400);
+      }
+      const { status, body } = await api.createEnvironment({
+        name: `Tunables-${Date.now()}`,
+        envVars: 'AGENTOR_SETUP_TIMEOUT=600\n# IFS=, (a comment)\nPATH_EXTRA=/opt/bin',
+      });
+      expect(status).toBe(201);
+      createdEnvIds.push(body.id);
+      const update = await api.updateEnvironment(body.id, { envVars: 'WORKER={}' });
+      expect(update.status).toBe(400);
     });
 
     test('stores multi-line env vars including comments and empty values', async ({ request }) => {

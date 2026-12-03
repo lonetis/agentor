@@ -1,8 +1,22 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
 
 test.describe('Containers API — Edge Cases', () => {
+  // Admin-owned test workers run in a lightweight environment (no
+  // Docker-in-Docker → not privileged, no -docker volume).
+  let lightEnvId: string | undefined;
+  const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+    createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+  test.beforeAll(async ({ request }) => {
+    lightEnvId = (await createTestEnvironment(request)).id;
+  });
+
+  test.afterAll(async ({ request }) => {
+    await cleanupEnvironment(request, lightEnvId);
+  });
+
   const createdContainerIds: string[] = [];
 
   test.afterEach(async ({ request }) => {
@@ -33,7 +47,7 @@ test.describe('Containers API — Edge Cases', () => {
 
       // Exactly at the cap → accepted and stored verbatim.
       const maxName = 'a'.repeat(100);
-      const container = await createWorker(request, { displayName: maxName });
+      const container = await newWorker(request, { displayName: maxName });
       createdContainerIds.push(container.id);
 
       const { body: containers } = await api.listContainers();
@@ -53,8 +67,8 @@ test.describe('Containers API — Edge Cases', () => {
   });
 
   test.describe('Operations on stopped containers', () => {
-    test('stop on already stopped container returns error', async ({ request }) => {
-      const container = await createWorker(request);
+    test('stop on an already stopped container succeeds (idempotent)', async ({ request }) => {
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -65,13 +79,13 @@ test.describe('Containers API — Edge Cases', () => {
       // Wait for stop
       await new Promise(r => setTimeout(r, 2000));
 
-      // Try stopping again
+      // Stopping again is a no-op success, not an error (Docker's 304).
       const { status: secondStop } = await api.stopContainer(container.id);
-      expect(secondStop).toBeGreaterThanOrEqual(400);
+      expect(secondStop).toBe(200);
     });
 
     test('workspace download fails on stopped container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -83,7 +97,7 @@ test.describe('Containers API — Edge Cases', () => {
     });
 
     test('restart on stopped container works', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -95,7 +109,7 @@ test.describe('Containers API — Edge Cases', () => {
     });
 
     test('port mappings survive stop and restart', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
       const api = new ApiClient(request);
       const port = 10000 + Math.floor(Math.random() * 50000);
@@ -152,7 +166,7 @@ test.describe('Containers API — Edge Cases', () => {
 
   test.describe('Archive and unarchive', () => {
     test('archive a running container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       // Don't add to cleanup — archive handles removal
 
       const api = new ApiClient(request);

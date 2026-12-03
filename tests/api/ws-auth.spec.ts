@@ -4,12 +4,18 @@ import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTestUser, deleteTestUser } from '../helpers/test-users';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
 const WS_URL = BASE_URL.replace(/^http/, 'ws');
 const ADMIN_STORAGE = resolve(__dirname, '..', '.auth/admin-api.json');
+/** A page origin the dashboard does not trust (cross-site WebSocket hijacking). */
+const EVIL_ORIGIN = 'https://evil.example';
+// Terminal WebSocket close codes (server/utils/terminal-handler.ts).
+const CLOSE_UNAUTHORIZED = 4401;
+const CLOSE_FORBIDDEN = 4403;
+const CLOSE_NOT_FOUND = 4404;
 
 /** Sign a fresh context in as the given user and return its Cookie header. */
 async function userCookieHeader(email: string, password: string): Promise<string> {
@@ -50,23 +56,44 @@ function dial(url: string, headers: Record<string, string> = {}): Promise<{ open
       resolvePromise(value);
     };
     ws.on('open', () => {
-      // Wait briefly in case the server closes right after open (auth fail)
-      setTimeout(() => settle({ opened: true }), 500);
+      // The server authenticates after the upgrade and then closes with a
+      // code — give it time (session lookup under load) before calling it open.
+      setTimeout(() => settle({ opened: true }), 2_000);
     });
     ws.on('close', (code) => settle({ opened: false, closeCode: code }));
     ws.on('error', () => settle({ opened: false }));
-    setTimeout(() => settle({ opened: false }), 5_000);
+    setTimeout(() => settle({ opened: false }), 8_000);
   });
 }
 
 test.describe('WebSocket authentication', () => {
-  test('terminal WebSocket without cookie is rejected', async () => {
-    // No admin — no container to connect to. Use a random container ID.
-    // Expect: the connection either closes immediately on the HTTP upgrade
-    // response (401) or opens and closes right after with an auth message.
+  test('terminal WebSocket without cookie closes with 4401', async () => {
     const result = await dial(`${WS_URL}/ws/terminal/nonexistent`);
-    // We don't require a specific close code — just that the connection
-    // doesn't stay open indefinitely.
+    expect(result.opened).toBe(false);
+    expect(result.closeCode).toBe(CLOSE_UNAUTHORIZED);
+  });
+
+  test('terminal WebSocket to an unknown worker closes with 4404', async () => {
+    const cookie = readAdminCookieHeader();
+    expect(cookie).toBeTruthy();
+    const variants: Record<string, string>[] = [{ Cookie: cookie }, { Cookie: cookie, Origin: BASE_URL }];
+    for (const headers of variants) {
+      const result = await dial(`${WS_URL}/ws/terminal/00000000-0000-4000-8000-000000000000`, headers);
+      expect(result.opened).toBe(false);
+      expect(result.closeCode).toBe(CLOSE_NOT_FOUND);
+    }
+  });
+
+  test('terminal WebSocket from an untrusted page origin closes with 4403', async () => {
+    // Checked before the session: a same-site page must not ride the cookie.
+    const cookie = readAdminCookieHeader();
+    const result = await dial(`${WS_URL}/ws/terminal/00000000-0000-4000-8000-000000000000`, { Cookie: cookie, Origin: EVIL_ORIGIN });
+    expect(result.opened).toBe(false);
+    expect(result.closeCode).toBe(CLOSE_FORBIDDEN);
+  });
+
+  test('logs WebSocket from an untrusted page origin is rejected', async () => {
+    const result = await dial(`${WS_URL}/ws/logs`, { Cookie: readAdminCookieHeader(), Origin: EVIL_ORIGIN });
     expect(result.opened).toBe(false);
   });
 
@@ -114,35 +141,62 @@ test.describe('WebSocket authentication', () => {
     }
   });
 
-  test('desktop WebSocket relay rejects a non-owning user', async ({ request }) => {
-    // Worker owned by the admin (project storageState). A regular user must not
-    // be able to open its desktop relay (ws-utils cross-user ownership branch).
-    const worker = await createWorker(request);
-    const user = await createTestUser('WS Desktop Cross-User');
-    try {
-      const cookie = await userCookieHeader(user.email, user.password);
-      expect(cookie).toBeTruthy();
-      const result = await dial(`${WS_URL}/ws/desktop/${worker.id}`, { Cookie: cookie });
-      expect(result.opened).toBe(false);
-    } finally {
-      await deleteTestUser(user.id);
-      await cleanupWorker(request, worker.id);
-    }
-  });
+  test.describe('worker WebSockets (one shared worker)', () => {
+    test.describe.configure({ mode: 'default' });
 
-  test('editor WebSocket relay rejects a non-owning user', async ({ request }) => {
-    const worker = await createWorker(request);
-    const user = await createTestUser('WS Editor Cross-User');
-    try {
-      const cookie = await userCookieHeader(user.email, user.password);
-      expect(cookie).toBeTruthy();
-      // The editor relay shares the HTTP route path (/editor/:id/).
-      const result = await dial(`${WS_URL}/editor/${worker.id}/`, { Cookie: cookie });
+    let worker: { id: string; [k: string]: unknown };
+    let envId: string | undefined;
+    let user: Awaited<ReturnType<typeof createTestUser>>;
+    let userCookie: string;
+
+    test.beforeAll(async ({ request }) => {
+      envId = (await createTestEnvironment(request)).id;
+      worker = await createWorker(request, { environmentId: envId });
+      user = await createTestUser('WS Cross-User');
+      userCookie = await userCookieHeader(user.email, user.password);
+      expect(userCookie).toBeTruthy();
+    });
+
+    test.afterAll(async ({ request }) => {
+      if (user) await deleteTestUser(user.id);
+      if (worker) await cleanupWorker(request, worker.id);
+      await cleanupEnvironment(request, envId);
+    });
+
+    test('terminal WebSocket of another user\'s worker closes with 4403', async () => {
+      const result = await dial(`${WS_URL}/ws/terminal/${worker.id}`, { Cookie: userCookie });
       expect(result.opened).toBe(false);
-    } finally {
-      await deleteTestUser(user.id);
-      await cleanupWorker(request, worker.id);
-    }
+      expect(result.closeCode).toBe(CLOSE_FORBIDDEN);
+    });
+
+    test('terminal WebSocket of the owner opens (also with a trusted Origin)', async () => {
+      const cookie = readAdminCookieHeader();
+      expect((await dial(`${WS_URL}/ws/terminal/${worker.id}`, { Cookie: cookie })).opened).toBe(true);
+      expect((await dial(`${WS_URL}/ws/terminal/${worker.id}`, { Cookie: cookie, Origin: BASE_URL })).opened).toBe(true);
+      // The owner's cookie from an untrusted page is still refused.
+      const evil = await dial(`${WS_URL}/ws/terminal/${worker.id}`, { Cookie: cookie, Origin: EVIL_ORIGIN });
+      expect(evil.opened).toBe(false);
+      expect(evil.closeCode).toBe(CLOSE_FORBIDDEN);
+    });
+
+    test('desktop WebSocket relay rejects a non-owning user', async () => {
+      // A regular user must not be able to open the admin's desktop relay
+      // (ws-utils cross-user ownership branch).
+      const result = await dial(`${WS_URL}/ws/desktop/${worker.id}`, { Cookie: userCookie });
+      expect(result.opened).toBe(false);
+    });
+
+    test('editor WebSocket relay rejects a non-owning user', async () => {
+      // The editor relay shares the HTTP route path (/editor/:id/).
+      const result = await dial(`${WS_URL}/editor/${worker.id}/`, { Cookie: userCookie });
+      expect(result.opened).toBe(false);
+    });
+
+    test('desktop and editor relays reject an untrusted page origin', async () => {
+      const cookie = readAdminCookieHeader();
+      expect((await dial(`${WS_URL}/ws/desktop/${worker.id}`, { Cookie: cookie, Origin: EVIL_ORIGIN })).opened).toBe(false);
+      expect((await dial(`${WS_URL}/editor/${worker.id}/`, { Cookie: cookie, Origin: EVIL_ORIGIN })).opened).toBe(false);
+    });
   });
 
   test('editor HTTP proxy authenticates before the trailing-slash redirect', async () => {

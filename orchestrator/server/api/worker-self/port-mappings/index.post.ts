@@ -32,30 +32,9 @@ defineRouteMeta({
   },
 });
 
-import { usePortMappingStore, useTraefikManager, useEnvironmentStore } from '../../../utils/services';
+import { usePortMappingStore, useTraefikManager } from '../../../utils/services';
 import { TraefikPortConflictError } from '../../../utils/traefik-manager';
-import { DEFAULT_ENVIRONMENT_ID } from '../../../utils/environments';
-import { requireWorkerSelf } from '../../../utils/worker-auth';
-import type { ExposeApis } from '../../../../shared/types';
-import type { WorkerSelfContext } from '../../../utils/worker-auth';
-
-// Enforces the worker environment's `exposeApis` gate. `requireWorkerSelf` only
-// proves WHICH worker is calling — it does not consult the environment. This
-// makes the server actually refuse a route (403) the operator disabled via
-// `exposeApis`, instead of the flag being documentation-only. Inlined per
-// handler because every file under server/api/** is registered as a route, so
-// a shared helper file here cannot exist. See the sibling worker-self handlers
-// for the same block (domain-mappings/*, usage/*). Fails open on an
-// unresolvable environment (the default config exposes all APIs).
-function requireExposedApi(ctx: WorkerSelfContext, api: keyof ExposeApis): void {
-  const env = useEnvironmentStore().getById(ctx.container.environmentId || DEFAULT_ENVIRONMENT_ID);
-  if (env && env.exposeApis?.[api] === false) {
-    throw createError({
-      statusCode: 403,
-      statusMessage: `This worker's environment does not expose the ${api} API (exposeApis.${api} is disabled).`,
-    });
-  }
-}
+import { requireWorkerSelf, requireExposedApi } from '../../../utils/worker-auth';
 
 export default defineEventHandler(async (event) => {
   const ctx = await requireWorkerSelf(event);

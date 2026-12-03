@@ -1,6 +1,7 @@
 import { readFile, writeFile, mkdir, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import forge from 'node-forge';
+import { TRAEFIK_DATA_SUBDIR } from './config';
 
 const CERT_DIR_NAME = 'selfsigned-certs';
 const CA_KEY_FILE = 'ca.key';
@@ -19,7 +20,10 @@ export class SelfSignedCertManager {
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
-    this.certDir = join(dataDir, CERT_DIR_NAME);
+    // Inside the Traefik data directory, the only part of <DATA_DIR> mounted
+    // into the Traefik container (TraefikManager migrates certs written to the
+    // old <DATA_DIR>/selfsigned-certs location).
+    this.certDir = join(dataDir, TRAEFIK_DATA_SUBDIR, CERT_DIR_NAME);
   }
 
   async init(selfSignedDomains: string[]): Promise<void> {
@@ -59,7 +63,8 @@ export class SelfSignedCertManager {
     return join(this.certDir, `${domain}.key`);
   }
 
-  /** Paths relative to /data (for use inside the Traefik container where /data is mounted) */
+  /** Paths inside the Traefik container, which mounts the Traefik data
+   * directory (the parent of certDir) at /data. */
   getTraefikCertPath(domain: string): string {
     return `/data/${CERT_DIR_NAME}/${domain}.crt`;
   }

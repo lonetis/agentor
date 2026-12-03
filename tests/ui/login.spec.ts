@@ -22,8 +22,10 @@ test.describe('Login page', () => {
     await page.fill('input[type="email"]', TEST_ADMIN_EMAIL);
     await page.fill('input[type="password"]', 'wrong-password');
     await page.click('button[type="submit"]');
-    // Error text should appear — any red error is fine
-    await expect(page.locator('.text-red-600, .text-red-400')).toBeVisible({ timeout: 10_000 });
+    // The error is announced (role="alert") and the page stays on /login.
+    await expect(page.getByRole('alert')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole('alert')).not.toBeEmpty();
+    expect(new URL(page.url()).pathname).toBe('/login');
   });
 
   test('correct credentials redirect to dashboard', async ({ page }) => {

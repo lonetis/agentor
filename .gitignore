@@ -25,6 +25,10 @@ tests/.auth/
 # Vitest coverage
 orchestrator/coverage/
 
+# Python bytecode caches (worker/agentor/bin/run-script is Python)
+__pycache__/
+*.pyc
+
 # OS
 .DS_Store
 

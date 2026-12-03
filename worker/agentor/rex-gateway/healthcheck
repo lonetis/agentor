@@ -1,0 +1,17 @@
+#!/bin/bash
+# Docker healthcheck of the Rex gateway: healthy while sshd listens on its port.
+# (The worker image's own HEALTHCHECK checks the worker tmux session, which the
+# gateway does not have — the orchestrator overrides it with this script.)
+port=${AGENTOR_REX_SSHD_PORT:-22}
+hex=$(printf ':%04X ' "$port")
+# State 0A = LISTEN; no dependency on ss/netstat.
+grep -q "${hex}[0-9A-F:]* 0A " /proc/net/tcp /proc/net/tcp6 2>/dev/null || {
+    echo "sshd is not listening on port $port" >&2
+    exit 1
+}
+pid=$(cat /run/agentor-rex-sshd.pid 2>/dev/null)
+[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || {
+    echo "sshd is not running" >&2
+    exit 1
+}
+exit 0

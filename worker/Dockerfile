@@ -1,8 +1,17 @@
+# Agentor worker image. Layer order matters for build caching:
+#   1. system packages and tools (rarely change)
+#   2. one layer per agent CLI (agentor/agents/<id>/install.sh, bind-mounted —
+#      a broken upstream installer is isolated to its own layer)
+#   3. the Rex binary
+#   4. ONE late COPY of worker/agentor → /opt/agentor (Agentor's own scripts),
+#      so editing a script never re-downloads the CLIs
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Basic packages + desktop dependencies
+# System packages: dev tools, the display stack (Xvfb, fluxbox, x11vnc, noVNC),
+# desktop automation (maim, xdotool), SOCKS5 proxy (microsocks), sshd (ssh app),
+# firewall (dnsmasq, ipset, iptables), iproute2 (`ss`, used by the boot scripts).
 RUN apt-get update && apt-get install -y \
     git \
     tmux \
@@ -24,6 +33,8 @@ RUN apt-get update && apt-get install -y \
     novnc \
     websockify \
     procps \
+    psmisc \
+    iproute2 \
     fonts-liberation \
     fonts-dejavu-core \
     fonts-noto-color-emoji \
@@ -46,6 +57,7 @@ RUN apt-get update && apt-get install -y \
     tar \
     gzip \
     openssh-client \
+    openssh-server \
     rsync \
     strace \
     dnsutils \
@@ -53,16 +65,29 @@ RUN apt-get update && apt-get install -y \
     iputils-ping \
     file \
     man-db \
+    microsocks \
+    dnsmasq \
+    ipset \
+    iptables \
+    maim \
+    xdotool \
     && rm -rf /var/lib/apt/lists/*
 
-# Node.js 22 LTS + npm
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+# Node.js 26 (Active LTS) + npm
+RUN curl -fsSL https://deb.nodesource.com/setup_26.x | bash - && \
     apt-get install -y --no-install-recommends nodejs && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Playwright + bundled Chromium & Firefox (version-matched for reliability)
+# Playwright + its version-matched Chromium & Firefox in a shared location the
+# agent user (uid 1000, created below) can read — and write, so `npx playwright
+# install` of another version works at runtime. Owned in the same layer: a
+# later chown would copy the browsers into a second layer. (No separate Firefox
+# package: Playwright's is the one.)
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 RUN npm install -g playwright && \
-    npx playwright install --with-deps chromium firefox
+    npx playwright install --with-deps chromium firefox && \
+    chown -R 1000:1000 /opt/ms-playwright && \
+    rm -rf /var/lib/apt/lists/*
 
 # GitHub CLI
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg && \
@@ -88,32 +113,6 @@ RUN curl -fsSL https://ftp-master.debian.org/keys/archive-key-12.asc \
     apt-get clean && rm -rf /var/lib/apt/lists/* && \
     rm -f /etc/apt/sources.list.d/debian-bookworm.list /etc/apt/preferences.d/debian-chromium
 
-# Firefox (from Mozilla PPA — Ubuntu 24.04 only ships a snap wrapper)
-RUN install -d -m 0755 /etc/apt/keyrings && \
-    curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg \
-      -o /etc/apt/keyrings/packages.mozilla.org.asc && \
-    echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
-      > /etc/apt/sources.list.d/mozilla.list && \
-    printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' \
-      > /etc/apt/preferences.d/mozilla && \
-    apt-get update && apt-get install -y --no-install-recommends firefox && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-
-# microsocks (SOCKS5 proxy)
-RUN apt-get update && apt-get install -y --no-install-recommends microsocks && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-
-# OpenSSH server (public-key auth only, launched by the `ssh` app)
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-server && \
-    apt-get clean && rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /run/sshd /etc/ssh/sshd_config.d && \
-    printf 'Port 22\nPermitRootLogin no\nPasswordAuthentication no\nChallengeResponseAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nStrictModes no\nAllowUsers agent\nAuthorizedKeysFile /home/agent/.ssh/authorized_keys\nUsePAM no\nX11Forwarding yes\nPrintMotd no\nAcceptEnv LANG LC_*\n' > /etc/ssh/sshd_config.d/10-agentor.conf && \
-    systemctl disable ssh.service 2>/dev/null || true
-
-# Network firewall: dnsmasq (DNS filtering + ipset integration) + ipset + iptables
-RUN apt-get update && apt-get install -y --no-install-recommends dnsmasq ipset iptables && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-
 # Docker Engine (for Docker-in-Docker support, opt-in per environment)
 RUN curl -fsSL https://get.docker.com | sh && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
@@ -128,6 +127,13 @@ RUN ARCH=$(dpkg --print-architecture) && \
       -o /tmp/vscode-cli.tar.gz && \
     tar -xzf /tmp/vscode-cli.tar.gz -C /usr/local/bin && \
     rm /tmp/vscode-cli.tar.gz
+
+# OpenSSH server for the `ssh` app: public-key auth only, launched on demand
+# (apps/ssh/manage.sh). Host keys are generated per worker, not baked.
+RUN mkdir -p /run/sshd /etc/ssh/sshd_config.d && \
+    printf 'Port 22\nPermitRootLogin no\nPasswordAuthentication no\nChallengeResponseAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\nStrictModes no\nAllowUsers agent\nAuthorizedKeysFile /home/agent/.ssh/authorized_keys\nUsePAM no\nX11Forwarding yes\nPrintMotd no\nAcceptEnv LANG LC_*\n' > /etc/ssh/sshd_config.d/10-agentor.conf && \
+    rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub && \
+    (systemctl disable ssh.service 2>/dev/null || true)
 
 # Prefer IPv4 for localhost in getaddrinfo (fixes SOCKS5 proxy resolving
 # localhost to ::1 when services only listen on IPv4)
@@ -146,53 +152,64 @@ RUN mkdir -p /etc/fonts/conf.d && \
 # Pre-create X11 socket directory with correct permissions (Xvfb runs as non-root)
 RUN mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 
-# Create non-root agent user with passwordless sudo.
+# Non-root agent user with passwordless sudo.
 # `useradd` leaves the shadow entry as `!` which sshd reads as "account locked"
-# and rejects even for pubkey auth. Replacing it with `*` marks the account
-# as "no usable password" (still no password login possible) without flagging
-# it as locked — public-key auth then works normally.
+# and rejects even for pubkey auth. Replacing it with `*` marks the account as
+# "no usable password" (still no password login possible) without flagging it
+# as locked — public-key auth then works normally.
 RUN userdel -r ubuntu 2>/dev/null || true && \
     useradd -m -s /bin/bash -u 1000 agent && \
     usermod -p '*' agent && \
-    echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers && \
+    printf 'agent ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/agent && \
+    chmod 0440 /etc/sudoers.d/agent && \
     usermod -aG docker agent
 
-# X11 rendering defaults (DPI + font antialiasing)
-RUN printf 'Xft.dpi: 96\nXft.antialias: true\nXft.hinting: true\nXft.hintstyle: hintslight\nXft.rgba: rgb\nXft.lcdfilter: lcddefault\n' > /home/agent/.Xresources && \
+# Directories the worker needs, owned by agent. /home/agent/.agent-data is the
+# agent-data volume's mountpoint (a new named volume copies its ownership).
+# The entry points into /opt/agentor (the `agentor` CLI, the environment
+# loaders in /etc/profile.d and /etc/bash.bashrc) are set up by
+# bin/install-hooks after the late COPY below; BASH_ENV covers every other
+# non-interactive bash (docker exec, scripts).
+RUN mkdir -p /workspace /home/agent/pids /home/agent/profiles /home/agent/.ssh /home/agent/.agent-data \
+             /var/log/agentor && \
+    chown -R agent:agent /workspace /home/agent/pids /home/agent/profiles /home/agent/.ssh \
+             /home/agent/.agent-data /var/log/agentor && \
+    chmod 700 /home/agent/.ssh && \
+    printf 'Xft.dpi: 96\nXft.antialias: true\nXft.hinting: true\nXft.hintstyle: hintslight\nXft.rgba: rgb\nXft.lcdfilter: lcddefault\n' > /home/agent/.Xresources && \
     chown agent:agent /home/agent/.Xresources
+ENV BASH_ENV=/opt/agentor/lib/env-loader.sh
 
-# Desktop automation behind the orchestrator's desktop screenshot / input API:
-# maim captures the Xvfb display as PNG, xdotool drives mouse and keyboard.
-RUN apt-get update && apt-get install -y --no-install-recommends maim xdotool && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-
-COPY --chmod=755 entrypoint.sh /home/agent/entrypoint.sh
-COPY --chmod=755 loading-screen.sh /home/agent/loading-screen.sh
-COPY --chmod=755 memfd-exec.py /home/agent/memfd-exec.py
-COPY --chmod=755 setup.sh /home/agent/setup.sh
-COPY --chmod=755 init.sh /home/agent/init.sh
-COPY --chmod=755 apps/ /home/agent/apps/
-
-RUN mkdir -p /workspace /home/agent/pids /home/agent/profiles /home/agent/.ssh && \
-    chown -R agent:agent /workspace /home/agent/pids /home/agent/profiles /home/agent/.ssh && \
-    chmod 700 /home/agent/.ssh
+# Rex (superlogical.com) binary → /usr/local/bin/rex. Only the Rex gateway
+# container (same image, run as root with its own entrypoint) uses it.
+RUN curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball && \
+    command -v rex
 
 EXPOSE 6080 8443
 
 USER agent
-
-# Agent CLIs (installed as agent user so auto-updates work)
-RUN curl -fsSL https://claude.ai/install.sh | bash
-RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
-RUN npm config set prefix ~/.local && npm install -g @openai/codex
 ENV PATH="/home/agent/.local/bin:${PATH}"
 
-# Agent setup/start scripts
-COPY --chown=agent:agent agents/ /home/agent/agents/
-RUN chmod +x /home/agent/agents/*/setup.sh
+# Agent CLIs, one layer each (as agent, so their self-updates work). Any other
+# agent directory is installed by `install-agents --missing` after the COPY.
+RUN --mount=type=bind,source=agentor/agents/claude/install.sh,target=/tmp/agent-install.sh \
+    bash /tmp/agent-install.sh
+RUN --mount=type=bind,source=agentor/agents/codex/install.sh,target=/tmp/agent-install.sh \
+    bash /tmp/agent-install.sh
+RUN --mount=type=bind,source=agentor/agents/antigravity/install.sh,target=/tmp/agent-install.sh \
+    bash /tmp/agent-install.sh
+
+# Agentor's own files — keep this the last COPY. install-hooks (as root) links
+# them into the system; the orchestrator runs the same script when it rebuilds
+# the image of an imported worker on a rootfs exported from another image.
+COPY agentor/ /opt/agentor/
+USER root
+RUN /opt/agentor/bin/install-hooks
+USER agent
+RUN /opt/agentor/bin/install-agents --missing && \
+    /opt/agentor/bin/install-agents --clean-home
 
 WORKDIR /workspace
 
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=120s CMD tmux has-session 2>/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=120s CMD tmux has-session -t main 2>/dev/null || exit 1
 
-ENTRYPOINT ["/home/agent/entrypoint.sh"]
+ENTRYPOINT ["/opt/agentor/bin/boot"]

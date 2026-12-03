@@ -1,14 +1,22 @@
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /app
-# Build tools required by better-sqlite3 native module on Alpine (musl)
-RUN apk add --no-cache python3 make g++
-COPY package.json package-lock.json* .npmrc ./
-RUN npm ci
+COPY package.json package-lock.json* ./
+# No dependency needs its install script: native code ships prebuilt
+# (better-sqlite3 13 bundles N-API prebuilds incl. linuxmusl-x64/-arm64,
+# rolldown/esbuild/@parcel/watcher come as per-platform optionalDependencies),
+# and `nuxt build` runs `nuxt prepare` itself. Skipping scripts matters for
+# better-sqlite3: the lockfile does not record its `gypfile: false`, so
+# `npm ci` would run an implicit `node-gyp rebuild`, which needs
+# python3/make/g++.
+RUN npm ci --ignore-scripts
 COPY . .
-RUN npx nuxt build
+# The build traces every better-sqlite3 prebuild (~20 MB); this image only
+# ever runs on Alpine (musl), so keep just those.
+RUN npx nuxt build \
+    && find .output/server/node_modules/better-sqlite3/prebuilds -type f ! -name 'linuxmusl-*' -delete
 
-FROM node:22-alpine
+FROM node:26-alpine
 
 WORKDIR /app
 COPY --from=builder /app/.output/ .output/

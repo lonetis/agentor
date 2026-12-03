@@ -1,7 +1,21 @@
-import { test, expect, request as playwrightRequest } from '@playwright/test';
+import { test, expect, request as playwrightRequest, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
 import { createTestUser, deleteTestUser } from '../helpers/test-users';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
 
@@ -42,9 +56,20 @@ test.describe('Logs API', () => {
   test('log entry sources are valid', async ({ request }) => {
     const api = new ApiClient(request);
     const { body } = await api.queryLogs({ limit: 50 });
-    const validSources = ['orchestrator', 'worker', 'traefik'];
+    // `rex` = the Rex terminal gateway container (label agentor.managed=rex).
+    const validSources = ['orchestrator', 'worker', 'traefik', 'rex'];
     for (const entry of body.entries) {
       expect(validSources).toContain(entry.source);
+    }
+  });
+
+  test('the rex source can be filtered on', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { status, body } = await api.queryLogs({ sources: 'rex', limit: 50 });
+    expect(status).toBe(200);
+    expect(Array.isArray(body.entries)).toBe(true);
+    for (const entry of body.entries) {
+      expect(entry.source).toBe('rex');
     }
   });
 
@@ -202,7 +227,7 @@ test.describe('Logs API', () => {
       expect(source).toHaveProperty('sourceId');
       expect(source).toHaveProperty('source');
       expect(typeof source.sourceId).toBe('string');
-      expect(typeof source.source).toBe('string');
+      expect(['orchestrator', 'worker', 'traefik', 'rex']).toContain(source.source);
     }
   });
 
@@ -254,7 +279,7 @@ test.describe('Logs API', () => {
     // Ensure at least one worker has produced TTY logs (entrypoint phases
     // emit ~30 lines per boot). Create + tear down so the test is hermetic
     // even if no other test has run a worker yet.
-    const worker = await createWorker(request);
+    const worker = await newWorker(request);
     try {
       // Give the log collector a moment to ingest the buffered entrypoint
       // output now that the container is running.
@@ -281,7 +306,7 @@ test.describe('Logs API', () => {
     // This is the contract behind FEATURES §23.3 ("display name or container
     // name") and guards the dead-label regression.
     const displayName = `LogName-${Date.now()}`;
-    const worker = await createWorker(request, { displayName });
+    const worker = await newWorker(request, { displayName });
     try {
       await new Promise((r) => setTimeout(r, 1500));
       const api = new ApiClient(request);
@@ -294,24 +319,33 @@ test.describe('Logs API', () => {
     }
   });
 
-  test('orchestrator self-stdout is captured into the orchestrator log', async ({ request }) => {
-    const api = new ApiClient(request);
-    // Anything captured by self-attach carries a sourceId (the orchestrator
-    // container name); intentional useLogger() entries do not. We don't
-    // assert any specific message because dev/prod produce different lines,
-    // but at least one stdout-captured entry should exist after enough
-    // framework activity has flushed (Nuxt/Nitro/Vite startup).
-    const { body } = await api.queryLogs({ sources: 'orchestrator', limit: 500 });
-    test.skip(body.entries.length === 0, 'No orchestrator log entries available');
-    const captured = body.entries.filter((e: { sourceId?: string; source: string }) =>
-      e.source === 'orchestrator' && typeof e.sourceId === 'string' && e.sourceId.length > 0,
-    );
-    expect(captured.length).toBeGreaterThan(0);
-  });
-
   // Log clear tests are serialized because clearLogs() wipes the global log
-  // buffer, which breaks parallel tests that read log entries.
-  test.describe.serial('Log clear operations', () => {
+  // buffer, which breaks parallel tests that read log entries. The self-stdout
+  // check runs first in the same group: the orchestrator's own stdout is mostly
+  // written at startup (Nitro's "Listening on"), so it must be read before any
+  // clear in this file wipes it.
+  test.describe.serial('Self-captured stdout and log clear operations', () => {
+    test('orchestrator self-stdout is captured into the orchestrator log', async ({ request }) => {
+      const api = new ApiClient(request);
+      // Anything captured by self-attach carries a sourceId (the orchestrator
+      // container name); intentional useLogger() entries do not. Self-attach
+      // reads from the start of the server process, so the startup lines
+      // (production prints "Listening on …", dev the Nuxt/Vite banner) are
+      // there even though they were printed before the services plugin ran.
+      // Walk back through the whole orchestrator log (newest first).
+      let captured = 0;
+      let until: string | undefined;
+      for (let page = 0; page < 50 && captured === 0; page++) {
+        const { status, body } = await api.queryLogs({ sources: 'orchestrator', limit: 5000, ...(until ? { until } : {}) });
+        expect(status).toBe(200);
+        const entries = body.entries as { sourceId?: string; source: string; timestamp: string }[];
+        captured = entries.filter((e) => e.source === 'orchestrator' && typeof e.sourceId === 'string' && e.sourceId.length > 0).length;
+        if (!body.hasMore || entries.length === 0) break;
+        until = entries[entries.length - 1].timestamp;
+      }
+      expect(captured).toBeGreaterThan(0);
+    });
+
     test('DELETE /api/logs clears logs', async ({ request }) => {
       const api = new ApiClient(request);
       const { status, body } = await api.clearLogs();

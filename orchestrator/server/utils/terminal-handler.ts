@@ -1,8 +1,27 @@
 import type { Duplex } from 'node:stream';
 import type { Peer } from 'crossws';
 import { useDockerService, useContainerManager } from './services';
-import { getPeerId, getPeerUrl, toBuffer } from './ws-utils';
+import { getPeerId, getPeerUrl, isAllowedWsOrigin, toBuffer } from './ws-utils';
 import { authenticateWsPeer } from './auth-helpers';
+
+/**
+ * Dashboard terminal WebSocket (`/ws/terminal/:workerId[/:window]`): one TTY
+ * exec per connection, attached to a grouped tmux session of the worker's
+ * session `main`. `:window` is a window index (default 0) or a tmux window id
+ * (`@N`, stable while the window exists).
+ *
+ * Protocol: keystrokes as text or binary frames, `{"type":"resize","cols","rows"}`
+ * as a text frame, terminal output as binary frames. Failures send a text line
+ * (shown in the terminal) and close with a code a client can act on:
+ *   4400 bad URL, 4401 not signed in, 4403 forbidden (other user's worker or an
+ *   untrusted page origin), 4404 worker not found, 1011 attach failed.
+ */
+
+const CLOSE_BAD_REQUEST = 4400;
+const CLOSE_UNAUTHORIZED = 4401;
+const CLOSE_FORBIDDEN = 4403;
+const CLOSE_NOT_FOUND = 4404;
+const CLOSE_INTERNAL_ERROR = 1011;
 
 interface TerminalContext {
   dockerStream?: Duplex;
@@ -31,13 +50,37 @@ function cleanupPeerContext(peer: Peer): void {
 
 // The first capture is the worker's UUID `id` (the route segment), NOT a Docker
 // container id — the handler resolves the live Docker container id from it.
-function parseWsParams(url: string | undefined): { workerId: string; windowIndex: number } | null {
+// The window segment is an index or a tmux window id (`@N`, `%40N` encoded);
+// anything else falls back to window 0 like a missing segment.
+function parseWsParams(url: string | undefined): { workerId: string; window: number | string } | null {
   if (!url) return null;
   const match = url.match(/\/ws\/terminal\/([^/?]+)(?:\/([^/?]+))?/);
   if (!match?.[1]) return null;
-  const rawIndex = match[2];
-  const windowIndex = rawIndex != null ? parseInt(rawIndex, 10) : 0;
-  return { workerId: match[1], windowIndex: Number.isNaN(windowIndex) ? 0 : windowIndex };
+  let rawWindow = match[2] ?? '';
+  try {
+    rawWindow = decodeURIComponent(rawWindow);
+  } catch {
+    rawWindow = '';
+  }
+  if (/^@\d+$/.test(rawWindow)) return { workerId: match[1], window: rawWindow };
+  const windowIndex = /^\d+$/.test(rawWindow) ? Number(rawWindow) : 0;
+  return { workerId: match[1], window: windowIndex };
+}
+
+/** Short ASCII close reasons (a WebSocket close reason is limited to 123 bytes;
+ * the full message goes out as a text frame first). */
+const CLOSE_REASONS: Record<number, string> = {
+  [CLOSE_BAD_REQUEST]: 'Bad request',
+  [CLOSE_UNAUTHORIZED]: 'Unauthorized',
+  [CLOSE_FORBIDDEN]: 'Forbidden',
+  [CLOSE_NOT_FOUND]: 'Not found',
+  [CLOSE_INTERNAL_ERROR]: 'Terminal error',
+};
+
+/** Sends a one-line error the terminal shows, then closes with `code`. */
+function reject(peer: Peer, code: number, message: string): void {
+  try { peer.send(`\r\n${message}\r\n`); } catch {}
+  try { peer.close(code, CLOSE_REASONS[code]); } catch {}
 }
 
 function cleanupTerminal(ctx: TerminalContext, peer: Peer): void {
@@ -56,36 +99,51 @@ function handleTerminalOpen(peer: Peer): void {
   const params = parseWsParams(getPeerUrl(peer));
 
   if (!params) {
-    try { peer.send('\r\nError: Could not determine container from WebSocket URL\r\n'); } catch {}
-    try { peer.close(); } catch {}
+    ctx.closed = true;
+    cleanupPeerContext(peer);
+    reject(peer, CLOSE_BAD_REQUEST, 'Error: Could not determine container from WebSocket URL');
     return;
   }
 
   // Authenticate & authorize before opening the Docker exec
   (async () => {
+    // Cross-site WebSocket hijacking: browsers attach the SameSite=Lax session
+    // cookie to WebSocket upgrades from same-site pages (e.g. a worker's domain
+    // mapping on the dashboard's base domain), so the page origin must be one
+    // the dashboard trusts — the same rule as the `/api` CSRF check.
+    if (!(await isAllowedWsOrigin(peer))) {
+      ctx.closed = true;
+      cleanupPeerContext(peer);
+      reject(peer, CLOSE_FORBIDDEN, 'Forbidden: untrusted page origin');
+      return;
+    }
     const auth = await authenticateWsPeer(peer);
     if (!auth) {
-      try { peer.send('\r\nUnauthorized\r\n'); } catch {}
-      try { peer.close(); } catch {}
+      ctx.closed = true;
+      cleanupPeerContext(peer);
+      reject(peer, CLOSE_UNAUTHORIZED, 'Unauthorized');
       return;
     }
     const info = useContainerManager().get(params.workerId);
     if (!info) {
-      try { peer.send('\r\nContainer not found\r\n'); } catch {}
-      try { peer.close(); } catch {}
+      ctx.closed = true;
+      cleanupPeerContext(peer);
+      reject(peer, CLOSE_NOT_FOUND, 'Container not found');
       return;
     }
     if (auth.user.role !== 'admin' && info.userId !== auth.user.id) {
-      try { peer.send('\r\nForbidden\r\n'); } catch {}
-      try { peer.close(); } catch {}
+      ctx.closed = true;
+      cleanupPeerContext(peer);
+      reject(peer, CLOSE_FORBIDDEN, 'Forbidden');
       return;
     }
+    if (ctx.closed) return;
 
     // `params.workerId` is the worker's UUID `id` (the route segment); Docker
     // exec needs the actual Docker container id, which lives on the resolved info.
     const dockerContainerId = info.containerId;
     dockerService
-    .execAttachTmuxWindow(dockerContainerId, params.windowIndex)
+    .execAttachTmuxWindow(dockerContainerId, params.window)
     .then(({ exec, stream, tmuxSession }) => {
       if (ctx.closed) {
         stream.end();
@@ -116,17 +174,21 @@ function handleTerminalOpen(peer: Peer): void {
       stream.on('error', (err) => {
         useLogger().error(`[terminal-ws] Docker stream error: ${err.message}`);
         cleanupTerminal(ctx, peer);
-        try { peer.close(); } catch {}
+        try { peer.close(CLOSE_INTERNAL_ERROR, CLOSE_REASONS[CLOSE_INTERNAL_ERROR]); } catch {}
       });
     })
     .catch((err) => {
       useLogger().error(`[terminal-ws] Exec error: ${err.message}`);
-      try { peer.send(`\r\nError connecting to container: ${err.message}\r\n`); } catch {}
       ctx.closed = true;
       cleanupPeerContext(peer);
-      try { peer.close(); } catch {}
+      reject(peer, CLOSE_INTERNAL_ERROR, `Error connecting to container: ${err.message}`);
     });
-  })();
+  })().catch((err: unknown) => {
+    useLogger().error(`[terminal-ws] Open failed: ${err instanceof Error ? err.message : String(err)}`);
+    ctx.closed = true;
+    cleanupPeerContext(peer);
+    reject(peer, CLOSE_INTERNAL_ERROR, 'Error opening the terminal');
+  });
 }
 
 function handleTerminalMessage(peer: Peer, message: unknown): void {

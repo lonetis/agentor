@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Environments'],
     summary: 'Update environment',
-    description: 'Updates an existing environment configuration.',
+    description: 'Updates an environment. Only the fields sent are changed (`exposeApis` flags are merged onto the existing ones). The built-in default environment (`builtIn: true`) can be updated by admins only; it applies to every worker without an explicit environment. When changes apply to the workers running it (a worker switched to or from it follows the switch only at its rebuild): platformAccess and exposeApis immediately (they gate the worker-self API live); setupScript and initScript at the next container start (fetched live); resources, network, Docker-in-Docker, env vars and git providers at the next rebuild (they are baked into the container). Docker-in-Docker makes workers privileged containers (root on the host): `dockerEnabled: true` is refused with 403 unless the caller is an admin and the environment is the default or an admin\'s, or the server sets ALLOW_USER_DOCKER=true.',
     operationId: 'updateEnvironment',
     parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Environment ID' }],
     requestBody: {
@@ -11,73 +11,42 @@ defineRouteMeta({
     },
     responses: {
       200: { description: 'Updated environment', content: { 'application/json': { schema: { $ref: '#/components/schemas/Environment' } } } },
+      400: { description: 'Validation error', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+      403: { description: 'Not the owner, a non-admin editing the default environment, or dockerEnabled true without permission', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
       404: { description: 'Environment not found', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
     },
   },
 });
 
 import { useEnvironmentStore } from '../../utils/services';
-import type { NetworkMode } from '../../../shared/types';
 import { requireAuth, canAccessResource } from '../../utils/auth-helpers';
-import { parseEnabledGitProviderIds } from '../../utils/git-providers';
+import { parseEnvironmentInput } from '../../utils/environment-input';
+import { callerMayEnableDocker, presentEnvironment, DOCKER_NOT_ALLOWED_MESSAGE } from '../../utils/worker-privileges';
 
 export default defineEventHandler(async (event) => {
   const ctx = requireAuth(event);
   const id = getRouterParam(event, 'id')!;
-  const body = await readBody(event);
-
-  if (body.networkMode) {
-    if (!['block', 'block-all', 'package-managers', 'full', 'custom'].includes(body.networkMode)) {
-      throw createError({ statusCode: 400, statusMessage: 'Invalid networkMode' });
-    }
-  }
-  if (body.name !== undefined && (!body.name || typeof body.name !== 'string')) {
-    throw createError({ statusCode: 400, statusMessage: 'name must be a non-empty string' });
-  }
-  if (body.cpuLimit !== undefined && (typeof body.cpuLimit !== 'number' || body.cpuLimit < 0)) {
-    throw createError({ statusCode: 400, statusMessage: 'cpuLimit must be a non-negative number (0 = unrestricted)' });
-  }
-  const gitProviders = body.enabledGitProviderIds !== undefined ? parseEnabledGitProviderIds(body.enabledGitProviderIds) : undefined;
-  if (gitProviders && 'error' in gitProviders) {
-    throw createError({ statusCode: 400, statusMessage: gitProviders.error });
-  }
-  if (body.enabledCapabilityIds !== undefined && body.enabledCapabilityIds !== null && !Array.isArray(body.enabledCapabilityIds)) {
-    throw createError({ statusCode: 400, statusMessage: 'enabledCapabilityIds must be null or an array of ids' });
-  }
-  if (body.enabledInstructionIds !== undefined && body.enabledInstructionIds !== null && !Array.isArray(body.enabledInstructionIds)) {
-    throw createError({ statusCode: 400, statusMessage: 'enabledInstructionIds must be null or an array of ids' });
-  }
-
-  const update: Partial<Record<string, unknown>> = {};
-  if (body.name !== undefined) update.name = body.name;
-  if (body.cpuLimit !== undefined) update.cpuLimit = body.cpuLimit;
-  if (body.memoryLimit !== undefined) update.memoryLimit = body.memoryLimit;
-  if (body.networkMode !== undefined) update.networkMode = body.networkMode as NetworkMode;
-  if (body.allowedDomains !== undefined) update.allowedDomains = body.allowedDomains;
-  if (body.includePackageManagerDomains !== undefined) update.includePackageManagerDomains = body.includePackageManagerDomains;
-  if (body.dockerEnabled !== undefined) update.dockerEnabled = body.dockerEnabled;
-  if (body.envVars !== undefined) update.envVars = body.envVars;
-  if (body.setupScript !== undefined) update.setupScript = body.setupScript;
-  if (body.exposeApis !== undefined) update.exposeApis = body.exposeApis;
-  if (gitProviders) update.enabledGitProviderIds = gitProviders.ids;
-  if (body.enabledCapabilityIds !== undefined) update.enabledCapabilityIds = body.enabledCapabilityIds;
-  if (body.enabledInstructionIds !== undefined) update.enabledInstructionIds = body.enabledInstructionIds;
-
   const store = useEnvironmentStore();
 
+  // Resolve + authorize before validating the body, so a caller probing an
+  // environment they cannot edit learns nothing from validation errors.
   const existing = store.getById(id);
   if (!existing) {
     throw createError({ statusCode: 404, statusMessage: 'Environment not found' });
   }
-  if (existing.builtIn) {
-    throw createError({ statusCode: 400, statusMessage: 'Cannot modify built-in environments' });
+  if (existing.builtIn && ctx.user.role !== 'admin') {
+    throw createError({ statusCode: 403, statusMessage: 'Only admins can modify the default environment' });
   }
-  if (!canAccessResource(ctx, existing, { allowGlobal: false })) {
-    throw createError({ statusCode: 403, statusMessage: 'Forbidden' });
+  if (!canAccessResource(ctx, existing, { allowGlobal: existing.builtIn })) {
+    throw createError({ statusCode: 403, statusMessage: 'Forbidden: you do not own this environment' });
   }
 
+  const patch = parseEnvironmentInput(await readBody(event), { partial: true });
+  if (patch.dockerEnabled === true && !callerMayEnableDocker(ctx, existing.userId)) {
+    throw createError({ statusCode: 403, statusMessage: DOCKER_NOT_ALLOWED_MESSAGE });
+  }
   try {
-    return await store.update(id, update);
+    return presentEnvironment(await store.update(id, patch));
   } catch (err: unknown) {
     if (err instanceof Error && err.message.includes('not found')) {
       throw createError({ statusCode: 404, statusMessage: 'Environment not found' });

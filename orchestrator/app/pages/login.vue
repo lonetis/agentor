@@ -118,13 +118,13 @@ async function handlePasskeySignIn() {
     <div class="w-full max-w-sm">
       <div class="text-center mb-8">
         <AppLogo class="block h-16 mx-auto mb-4" />
-        <h1 class="text-3xl font-bold text-gray-900 dark:text-gray-100">Agentor</h1>
-        <p class="text-gray-500 dark:text-gray-400 mt-1">Orchestrator</p>
+        <h1 class="text-2xl font-semibold tracking-tight text-highlighted">Agentor</h1>
+        <p class="mt-1 text-sm text-muted">Orchestrator</p>
       </div>
 
-      <div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800 p-6">
-        <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">Sign in</h2>
-        <p v-if="oauthFlow" data-testid="oauth-login-notice" class="-mt-2 mb-4 text-sm text-gray-500 dark:text-gray-400">
+      <div class="rounded-xl border border-default bg-default p-6 shadow-sm">
+        <h2 class="mb-4 text-base font-semibold text-highlighted">Sign in</h2>
+        <p v-if="oauthFlow" data-testid="oauth-login-notice" class="-mt-2 mb-4 text-sm text-muted">
           Sign in to authorize an application to access your Agentor account.
         </p>
 
@@ -153,16 +153,16 @@ async function handlePasskeySignIn() {
             />
           </UFormField>
 
-          <p v-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
+          <p v-if="error" role="alert" class="text-sm text-error">{{ error }}</p>
 
           <UButton type="submit" :loading="loading" block color="primary">Sign in</UButton>
         </form>
 
         <template v-if="passkeysEnabled">
-          <div class="my-4 flex items-center gap-3 text-xs uppercase tracking-wide text-gray-400 dark:text-gray-500">
-            <div class="flex-1 h-px bg-gray-200 dark:bg-gray-800" />
+          <div class="my-4 flex items-center gap-3 text-xs uppercase tracking-wide text-dimmed">
+            <div class="h-px flex-1 bg-(--ui-border)" />
             <span>or</span>
-            <div class="flex-1 h-px bg-gray-200 dark:bg-gray-800" />
+            <div class="h-px flex-1 bg-(--ui-border)" />
           </div>
 
           <UButton

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard } from '../helpers/ui-helpers';
+import { goToDashboard, workerCard } from '../helpers/ui-helpers';
 import { ApiClient } from '../helpers/api-client';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 
@@ -92,21 +92,18 @@ test.describe.serial('Service Panes — UI', () => {
 
   test('Desktop button opens desktop pane', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    // Desktop is the third icon button (Terminal, Editor, Desktop, ...)
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(2).click();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Desktop', exact: true }).click();
     // Should show the desktop pane content area (starting or running)
     await expect(page.locator('main').getByText(/Desktop (is starting|running)/)).toBeVisible({ timeout: 15_000 });
   });
 
   test('Desktop pane shows starting or running state', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(2).click();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Desktop', exact: true }).click();
     await expect(page.locator('main').getByText(/Desktop (is starting|running)/)).toBeVisible({ timeout: 15_000 });
     // ServicePane shows "is starting..." or "running" indicator
     const startingMsg = page.locator('main').locator('text=is starting...');
@@ -116,20 +113,17 @@ test.describe.serial('Service Panes — UI', () => {
 
   test('Editor button opens editor pane', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    // Editor is the second icon button (Terminal, Editor, Desktop, Apps, ...)
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(1).click();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Editor', exact: true }).click();
     await expect(page.locator('main').getByText(/Editor (is starting|running)/)).toBeVisible({ timeout: 15_000 });
   });
 
   test('Editor pane shows starting or running state', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(1).click();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Editor', exact: true }).click();
     await expect(page.locator('main').getByText(/Editor (is starting|running)/)).toBeVisible({ timeout: 15_000 });
     const startingMsg = page.locator('main').locator('text=is starting...');
     const runningMsg = page.locator('main').locator('text=Editor running');
@@ -138,11 +132,10 @@ test.describe.serial('Service Panes — UI', () => {
 
   test('service pane shows "Open in tab" link when running', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
     // Open desktop pane
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(2).click();
+    await card.getByRole('button', { name: 'Desktop', exact: true }).click();
     await expect(page.locator('main').getByText(/Desktop (is starting|running)/)).toBeVisible({ timeout: 15_000 });
     // Wait for service to start, then check for "Open in tab"
     const openLink = page.locator('main').locator('text=Open in tab');
@@ -153,9 +146,9 @@ test.describe.serial('Service Panes — UI', () => {
   test('running desktop iframe is titled, may go fullscreen and keeps "Open in tab"', async ({ page }) => {
     test.setTimeout(180_000);
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    await card.locator('button').nth(2).click();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Desktop', exact: true }).click();
     // The iframe only renders once the desktop service reports running.
     const iframe = page.locator('main iframe');
     await expect(iframe).toBeVisible({ timeout: 90_000 });
@@ -167,10 +160,9 @@ test.describe.serial('Service Panes — UI', () => {
 
   test('service pane renders iframe when service is running', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(2).click();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Desktop', exact: true }).click();
     await expect(page.locator('main').getByText(/Desktop (is starting|running)/)).toBeVisible({ timeout: 15_000 });
     // Wait for iframe (service needs to finish starting)
     const iframe = page.locator('main iframe');

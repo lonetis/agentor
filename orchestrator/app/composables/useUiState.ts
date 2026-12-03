@@ -52,20 +52,17 @@ function sanitizeNode(raw: unknown): PaneNode | null {
   return null;
 }
 
-interface PanelStates {
-  archived: boolean;
-  portMappings: boolean;
-  domainMappings: boolean;
-  usage: boolean;
-  images: boolean;
-  settings: boolean;
-}
+/** Which workers the sidebar's Workers tab lists. */
+export type WorkerFilter = 'all' | 'running' | 'stopped';
+const WORKER_FILTERS: readonly WorkerFilter[] = ['all', 'running', 'stopped'];
 
 interface SidebarState {
   width: number;
   collapsed: boolean;
   activeTab: string;
-  panels: PanelStates;
+  workerFilter: WorkerFilter;
+  /** The Archived section at the bottom of the Workers tab. */
+  archivedCollapsed: boolean;
 }
 
 interface PaneState {
@@ -97,22 +94,14 @@ export interface UiState {
   terminal: TerminalState;
 }
 
-const DEFAULT_PANELS: PanelStates = {
-  archived: true,
-  portMappings: false,
-  domainMappings: false,
-  usage: false,
-  images: false,
-  settings: false,
-};
-
 function defaultState(): UiState {
   return {
     sidebar: {
       width: 320,
       collapsed: false,
       activeTab: 'workers',
-      panels: { ...DEFAULT_PANELS },
+      workerFilter: 'all',
+      archivedCollapsed: true,
     },
     panes: {
       rootNode: null,
@@ -156,12 +145,11 @@ function loadState(): UiState {
           if (typeof parsed.sidebar.activeTab === 'string') {
             base.sidebar.activeTab = parsed.sidebar.activeTab;
           }
-          if (parsed.sidebar.panels && typeof parsed.sidebar.panels === 'object') {
-            for (const key of Object.keys(DEFAULT_PANELS) as (keyof PanelStates)[]) {
-              if (typeof parsed.sidebar.panels[key] === 'boolean') {
-                base.sidebar.panels[key] = parsed.sidebar.panels[key];
-              }
-            }
+          if (WORKER_FILTERS.includes(parsed.sidebar.workerFilter)) {
+            base.sidebar.workerFilter = parsed.sidebar.workerFilter;
+          }
+          if (typeof parsed.sidebar.archivedCollapsed === 'boolean') {
+            base.sidebar.archivedCollapsed = parsed.sidebar.archivedCollapsed;
           }
         }
         // Merge panes — sanitize restored tree, dropping unknown tab types and empty leaves
@@ -259,8 +247,13 @@ export function useUiState() {
     scheduleWrite();
   }
 
-  function setPanelCollapsed(panel: keyof PanelStates, collapsed: boolean) {
-    s.value.sidebar.panels[panel] = collapsed;
+  function setWorkerFilter(filter: WorkerFilter) {
+    s.value.sidebar.workerFilter = filter;
+    scheduleWrite();
+  }
+
+  function setArchivedCollapsed(collapsed: boolean) {
+    s.value.sidebar.archivedCollapsed = collapsed;
     scheduleWrite();
   }
 
@@ -309,7 +302,8 @@ export function useUiState() {
     state: s,
     setSidebarWidth,
     setSidebarCollapsed,
-    setPanelCollapsed,
+    setWorkerFilter,
+    setArchivedCollapsed,
     setActiveTab,
     setPaneLayout,
     setTmuxActiveWindow,

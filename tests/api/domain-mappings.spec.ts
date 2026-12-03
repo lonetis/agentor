@@ -1,6 +1,20 @@
 import { test, expect } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 test.describe('Domain Mappings API', () => {
   test.describe('GET /api/domain-mappings', () => {
@@ -158,7 +172,7 @@ test.describe('Domain Mappings API', () => {
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
         // Need a running container
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `test-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -186,7 +200,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `fields-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -218,7 +232,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `http-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -243,7 +257,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `auth-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -297,7 +311,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const { body: created } = await api.createDomainMapping({
             subdomain: `del-${Date.now()}`,
@@ -408,7 +422,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `a${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -431,7 +445,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -454,7 +468,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `sub.domain.t${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -477,7 +491,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           // 64-char label (DNS allows up to 63 per label, but the regex does not enforce length)
           const uniqueSub = 'a'.repeat(64);
@@ -567,7 +581,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `port1-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -591,7 +605,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `port65535-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -615,7 +629,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `portstr-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -641,7 +655,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `dup-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -678,7 +692,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `dual-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -716,7 +730,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `tcpssl-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -753,7 +767,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `httptcp-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -793,7 +807,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           // Stop the worker first
           await api.stopContainer(container.id);
@@ -821,7 +835,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `tcp-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -849,7 +863,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const { status } = await api.createDomainMapping({
             subdomain: `pathval-${Date.now()}`,
@@ -888,7 +902,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const { status, body } = await api.createDomainMapping({
             subdomain: `tcppath-${Date.now()}`,
@@ -911,7 +925,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `rootpath-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -936,7 +950,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `trailslash-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -961,7 +975,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `validpath-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -987,7 +1001,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `multipath-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -1027,7 +1041,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `duppath-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -1066,7 +1080,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `nopath-${Date.now()}`;
           const { status, body } = await api.createDomainMapping({
@@ -1142,7 +1156,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
       if (!mapperStatus.enabled || mapperStatus.baseDomains.length === 0) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `wcdef-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -1171,7 +1185,7 @@ test.describe('Domain Mappings API', () => {
       });
       test.skip(!baseDomain, 'No base domain with wildcard-capable challenge type');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `wchttp-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -1202,7 +1216,7 @@ test.describe('Domain Mappings API', () => {
       });
       test.skip(!tlsDomain, 'No base domain supporting wildcard HTTPS');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `wchttps-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -1232,7 +1246,7 @@ test.describe('Domain Mappings API', () => {
       });
       test.skip(!tlsDomain, 'No base domain supporting wildcard TCP');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `wctcp-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -1257,15 +1271,18 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
       if (!mapperStatus.enabled) return;
 
+      // A bare-domain wildcard on the dashboard's base domain would also match
+      // the dashboard host, which is reserved (dashboard-host-reservation.spec.ts).
+      const dashHost = mapperStatus.dashboardUrl ? new URL(mapperStatus.dashboardUrl).hostname : '';
       const baseDomain = mapperStatus.baseDomains.find((d: string) => {
         const dc = mapperStatus.baseDomainConfigs.find((c: { domain: string; challengeType: string }) => c.domain === d);
-        return dc && dc.challengeType !== 'http';
+        return dc && dc.challengeType !== 'http' && !dashHost.endsWith(`.${d}`);
       });
-      test.skip(!baseDomain, 'No base domain supporting wildcard');
+      test.skip(!baseDomain, 'No base domain supporting wildcard besides the dashboard\'s');
 
       // Two mappings cannot share baseDomain+subdomain+path+protocol — the
       // bare-domain slot is singular, so this test creates and deletes quickly.
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const { status, body } = await api.createDomainMapping({
           subdomain: '',
@@ -1316,7 +1333,7 @@ test.describe('Domain Mappings API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
       if (!mapperStatus.enabled || mapperStatus.baseDomains.length === 0) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const { status, body } = await api.createDomainMapping({
           subdomain: `wctruthy-${Date.now()}`,
@@ -1345,7 +1362,7 @@ test.describe('Domain Mappings API', () => {
       });
       test.skip(!baseDomain, 'No base domain supporting wildcard');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const { body: created } = await api.createDomainMapping({
           subdomain: `wclist-${Date.now()}`,
@@ -1379,7 +1396,7 @@ test.describe('Domain Mappings API', () => {
       });
       test.skip(!baseDomain, 'No base domain supporting wildcard');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `wcdup-${Date.now()}`;
         const { body: first } = await api.createDomainMapping({
@@ -1419,7 +1436,7 @@ test.describe('Domain Mappings API', () => {
       });
       test.skip(!baseDomain, 'No base domain supporting wildcard');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `wcmix-${Date.now()}`;
         const { body: first } = await api.createDomainMapping({
@@ -1464,7 +1481,7 @@ test.describe('Domain Mappings API', () => {
       });
       test.skip(!baseDomain, 'No base domain supporting wildcard');
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const parent = `wcparent-${Date.now()}`;
         const child = `wcchild-${Date.now()}.${parent}`;
@@ -1499,7 +1516,7 @@ test.describe('Domain Mappings API', () => {
       test.skip(!status.enabled || status.baseDomains.length < 2, 'Requires at least two configured base domains');
 
       const subdomain = `multi-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const { status: first, body: firstMapping } = await api.createDomainMapping({
           subdomain,

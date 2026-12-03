@@ -167,8 +167,12 @@ test.describe.serial('Git provider access selected per environment', () => {
     );
     const gh = await exec('gh auth status');
     expect(gh.exitCode).not.toBe(0);
-    const glab = await exec('echo "M=$(glab config get token --host gitlab-mock) C=[$(glab config get token --host gitlab.com 2>/dev/null)]"');
-    expect(glab.stdout.trim()).toBe(`M=${MOCK_TOKEN} C=[]`);
+    // The boot writes the credential helper first and the glab host config
+    // after it (several glab calls, ~1-2 s) — poll instead of racing it.
+    await pollStdout(
+      'echo "M=$(glab config get token --host gitlab-mock) C=[$(glab config get token --host gitlab.com 2>/dev/null)]"',
+      `M=${MOCK_TOKEN} C=[]`,
+    );
     // The private project was skipped before; now it clones with the token.
     await pollStdout('git -C /workspace/project branch --show-current', 'main');
   });

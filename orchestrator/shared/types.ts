@@ -83,9 +83,15 @@ export interface UserOwnedResource extends BaseResource {
   userId: string;
 }
 
+/** A window of the worker's tmux session `main`. */
 export interface TmuxWindow {
+  /** tmux window id (`@N`): stable for the window's whole life, unlike `index`,
+   * which tmux reuses after a window is closed. */
+  id: string;
+  /** Position in the session; 0 is the main window (never renamed or closed). */
   index: number;
   name: string;
+  /** Whether it is session `main`'s current window (viewers each keep their own). */
   active: boolean;
 }
 
@@ -179,17 +185,34 @@ export interface ContainerInfo extends UserOwnedResource {
   status: ContainerStatus;
   repos?: RepoConfig[];
   mounts?: MountConfig[];
+  /** Worker-level setup script — runs at every container start, after the
+   * environment's setup script. Fetched live by the worker at boot, so an edit
+   * applies on the next start (restart or rebuild), not only after a rebuild. */
+  setupScript?: string;
+  /** Worker-level init script — the command started in tmux once setup finished
+   * (window 0, or window 1 `init` when the environment has its own init
+   * script). Fetched live at boot like `setupScript`. */
   initScript?: string;
+  /** Ids of the owner's SSH keys attached to this worker (written to
+   * `/run/agentor/ssh/` inside the worker). Applied live. */
+  sshKeyIds?: string[];
+  /** One of `sshKeyIds` used for git commit/tag signing, or null/absent for none. */
+  gitSigningKeyId?: string | null;
+  /** User-defined position in the worker list (lower first). New workers get the
+   * owner's highest value + 1. */
+  sortOrder?: number;
   /** Foreign key to the assigned environment. The environment's own config (CPU /
-   * memory / network / docker / setup script / env vars / exposed APIs /
-   * capabilities / instructions) is NOT copied onto the worker — it is resolved
-   * live from the EnvironmentStore by this id when the container is built. The
-   * git identity is likewise resolved live from the owning `userId`. */
+   * memory / network / docker / scripts / env vars / exposed APIs / platform
+   * access) is NOT copied onto the worker — it is resolved live from the
+   * EnvironmentStore by this id when the container is built. The git identity is
+   * likewise resolved live from the owning `userId`. */
   environmentId?: string;
-  /** True when the worker's stored config carries rebuild-requiring edits
-   * (environment, repos, mounts, or init script) that have not yet been applied
-   * to the running container. Live edits (display name) never set this. Cleared
-   * whenever the container is (re)created — create, rebuild, or unarchive. */
+  /** True when the worker's stored rebuild-tier config (environment, repos,
+   * mounts) differs from what its container was built with. Recomputed on every
+   * settings change, so reverting an edit clears it again; edits saved while a
+   * rebuild runs are kept and keep it set. Live edits (display name, SSH keys)
+   * and next-start edits (setup / init script) never set it. Cleared when the
+   * container is (re)created from the stored config — create, rebuild, unarchive. */
   pendingRebuild?: boolean;
   /** Set on workers restored from an export that captured the source container's
    * filesystem. The per-worker imported image the worker runs (reused across
@@ -208,23 +231,38 @@ export interface CreateContainerRequest {
    * worker is built with. Resource limits are an environment property — there is
    * no per-worker limit override. */
   environmentId?: string;
+  setupScript?: string;
   initScript?: string;
+  /** Ids of the owner's SSH keys to attach (see `ContainerInfo.sshKeyIds`). */
+  sshKeyIds?: string[];
+  /** One of `sshKeyIds` used for git signing, or null. */
+  gitSigningKeyId?: string | null;
   /** Populated server-side from the authenticated session — never sent by clients.
    * The owner; the worker's git identity is resolved live from this user. */
   userId?: string;
 }
 
-/** Partial worker-settings update accepted by `PATCH /api/containers/:id`. Every
- * field is optional — only the keys present are changed. `displayName` is a live
- * edit (applied to the running worker immediately); `environmentId`, `initScript`,
- * `repos`, and `mounts` are baked into the container at create time, so changing
- * any of them flags the worker `pendingRebuild` until the next rebuild. */
+/** Partial worker-settings update accepted by `PATCH /api/containers/:id` (and,
+ * restricted, `PATCH /api/worker-self/settings`). Every field is optional — only
+ * the keys present are changed. Tiers:
+ * - live: `displayName`, `sshKeyIds`, `gitSigningKeyId`
+ * - next start (no rebuild needed): `setupScript`, `initScript`
+ * - rebuild (`pendingRebuild` until the next rebuild): `environmentId`, `repos`, `mounts` */
 export interface UpdateContainerSettingsRequest {
   displayName?: string;
   environmentId?: string;
+  setupScript?: string;
   initScript?: string;
   repos?: RepoConfig[];
   mounts?: MountConfig[];
+  sshKeyIds?: string[];
+  gitSigningKeyId?: string | null;
+}
+
+/** Body of `PUT /api/containers/order`. */
+export interface ReorderContainersRequest {
+  /** Worker ids in the desired order (lower position first). */
+  ids: string[];
 }
 
 export interface ImageUpdateInfo {
@@ -288,26 +326,53 @@ export interface ExposeApis {
   usage: boolean;
 }
 
-/** A reusable capability document. Built-in entries carry `userId: null` and
- * `builtIn: true`; user entries carry their owner's id and `builtIn: false`. */
-export interface CapabilityInfo {
-  id: string;
-  name: string;
-  content: string;
-  builtIn: boolean;
-  userId: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
+/** The single source of the `exposeApis` defaults (every worker-self API exposed). */
+export const DEFAULT_EXPOSE_APIS: Readonly<ExposeApis> = Object.freeze({
+  portMappings: true,
+  domainMappings: true,
+  usage: true,
+});
 
-export interface InstructionInfo {
+/** How much of the platform a worker may control on its owner's behalf:
+ * - `none`  — only the read-only worker-self routes (info, settings, guide, ssh keys)
+ *            plus the APIs enabled in `exposeApis`;
+ * - `self`  — additionally reconfigure itself (display name, scripts, repos) and
+ *            rebuild / restart itself;
+ * - `owner` — additionally switch its environment and call the whole REST API /
+ *            worker MCP endpoint as its owner (role `user`). */
+export type PlatformAccess = 'none' | 'self' | 'owner';
+
+export const PLATFORM_ACCESS_LEVELS: readonly PlatformAccess[] = ['none', 'self', 'owner'];
+
+/** A reusable worker configuration. Exactly one environment is `builtIn` — the
+ * global default (editable by admins, never deletable, `userId: null`). */
+export interface EnvironmentInfo {
   id: string;
   name: string;
-  content: string;
+  /** True only for the single global default environment. */
   builtIn: boolean;
+  /** Owner; null for the built-in default. */
   userId: string | null;
   createdAt: string;
   updatedAt: string;
+  cpuLimit: number;
+  memoryLimit: string;
+  networkMode: NetworkMode;
+  allowedDomains: string[];
+  includePackageManagerDomains: boolean;
+  dockerEnabled: boolean;
+  /** Extra env vars as `KEY=VALUE` lines. */
+  envVars: string;
+  /** Runs at every container start, before the worker's own setup script. */
+  setupScript: string;
+  /** Started in tmux window 0 at every container start; when the worker has
+   * its own init script too, that one runs in window 1 (`init`). */
+  initScript: string;
+  exposeApis: ExposeApis;
+  platformAccess: PlatformAccess;
+  /** Git providers whose owner credentials workers get: null = all (also
+   * providers configured later), [] = none, or a list of provider ids. */
+  enabledGitProviderIds: string[] | null;
 }
 
 export interface CredentialInfo {
@@ -357,14 +422,73 @@ export interface UserSshKey {
   sshPublicKey: string;
 }
 
-export interface InitScriptInfo {
-  id: string;
+// --- Per-user SSH private keys (outbound ssh / git signing) -----------------
+
+/** A user's SSH key pair, persisted in `<DATA_DIR>/users/<userId>/ssh-keys.json`.
+ * Keys attached to a worker (`ContainerInfo.sshKeyIds`) are written into it as
+ * `/run/agentor/ssh/<name>` — `name` doubles as that file name. Server-side
+ * only: the private key never leaves the orchestrator except to the workers it
+ * is attached to (`GET /api/worker-self/ssh-keys`). */
+export interface SshKeyRecord extends UserOwnedResource {
+  /** `[A-Za-z0-9._-]{1,64}`, unique per user (case-insensitive). */
   name: string;
-  content: string;
-  builtIn: boolean;
-  userId: string | null;
-  createdAt: string;
-  updatedAt: string;
+  /** OpenSSH public key line: `<keyType> <base64> agentor:<name>`. */
+  publicKey: string;
+  /** Unencrypted private key in OpenSSH `openssh-key-v1` armor. */
+  privateKey: string;
+  /** `SHA256:<base64 without padding>` — the `ssh-keygen -l` fingerprint. */
+  fingerprint: string;
+  /** SSH algorithm name, e.g. `ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`. */
+  keyType: string;
+}
+
+/** The only SSH key shape account routes ever return (no private key). */
+export type SshKeyInfo = Omit<SshKeyRecord, 'privateKey'>;
+
+/** Body of `POST /api/account/ssh-keys`. Without `privateKey` an Ed25519 key is
+ * generated; with it the key is imported (OpenSSH or PEM, unencrypted), and an
+ * optional `publicKey` must be its public half. */
+export interface CreateSshKeyRequest {
+  name: string;
+  privateKey?: string;
+  publicKey?: string;
+}
+
+/** Body of `PATCH /api/account/ssh-keys/:id`. */
+export interface UpdateSshKeyRequest {
+  name: string;
+}
+
+// --- Rex terminal gateway (per user) ----------------------------------------
+
+/** `GET /api/account/rex` — the caller's Rex gateway access. One ssh endpoint
+ * for all of the user's workers: each worker is a Rex session, each tmux
+ * window a tab. */
+export interface RexAccountStatus {
+  /** False when the server runs without a gateway (`REX_GATEWAY=off`). */
+  available: boolean;
+  enabled: boolean;
+  /** Unix account on the gateway (derived from the email local part). */
+  username: string;
+  /** Host and port users connect to (`REX_GATEWAY_HOST` / `REX_GATEWAY_PORT`). */
+  host: string;
+  port: number;
+  /** `ssh://<username>@<host>:<port>` — what `rex hosts add` takes. */
+  sshUrl: string;
+  /** Whether the user saved an SSH public key (Account → SSH); without it the
+   * gateway refuses the login. */
+  hasSshKey: boolean;
+  /** `off` (no gateway), `starting` (container or the user's account still
+   * being set up), `running` or `error`. Kept a string so new states don't
+   * break older clients. */
+  gatewayStatus: string;
+  /** What is wrong or missing (gateway error, no SSH public key, …), if anything. */
+  message?: string;
+}
+
+/** Body of `PUT /api/account/rex`. */
+export interface UpdateRexAccountRequest {
+  enabled: boolean;
 }
 
 /** Live resource metrics for a single worker container, sampled via the Docker
@@ -400,7 +524,7 @@ export interface WorkerMetricsStatus {
 }
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
-export type LogSource = 'orchestrator' | 'worker' | 'traefik';
+export type LogSource = 'orchestrator' | 'worker' | 'traefik' | 'rex';
 
 export interface LogEntry {
   timestamp: string;

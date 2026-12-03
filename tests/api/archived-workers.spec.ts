@@ -1,11 +1,25 @@
 import { test, expect, request as playwrightRequest, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
 import { createTestUser, deleteTestUser, type CreatedUser } from '../helpers/test-users';
 
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
 
 test.describe('Archived Workers API', () => {
+  // Admin-owned test workers run in a lightweight environment (no
+  // Docker-in-Docker → not privileged, no -docker volume).
+  let lightEnvId: string | undefined;
+  const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+    createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+  test.beforeAll(async ({ request }) => {
+    lightEnvId = (await createTestEnvironment(request)).id;
+  });
+
+  test.afterAll(async ({ request }) => {
+    await cleanupEnvironment(request, lightEnvId);
+  });
+
   test.describe('GET /api/archived', () => {
     test('returns list of archived workers', async ({ request }) => {
       const api = new ApiClient(request);
@@ -17,7 +31,7 @@ test.describe('Archived Workers API', () => {
 
   test.describe('Archive and unarchive flow', () => {
     test('archives a worker and lists it', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
 
       // Archive the container
@@ -35,7 +49,7 @@ test.describe('Archived Workers API', () => {
     });
 
     test('unarchives a worker', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
 
       // Archive
@@ -56,7 +70,7 @@ test.describe('Archived Workers API', () => {
     });
 
     test('permanently deletes an archived worker', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
 
       // Archive
@@ -90,7 +104,7 @@ test.describe('Archived Workers API', () => {
 
   test.describe('Response fields', () => {
     test('archived worker has expected fields', async ({ request }) => {
-      const container = await createWorker(request, { displayName: `Archived-${Date.now()}` });
+      const container = await newWorker(request, { displayName: `Archived-${Date.now()}` });
       const api = new ApiClient(request);
       await api.archiveContainer(container.id);
 
@@ -105,7 +119,7 @@ test.describe('Archived Workers API', () => {
     });
 
     test('unarchive returns the same worker id with a new Docker container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
       await api.archiveContainer(container.id);
 
@@ -123,7 +137,7 @@ test.describe('Archived Workers API', () => {
 
     test('unarchive preserves displayName', async ({ request }) => {
       const displayName = `Restore-${Date.now()}`;
-      const container = await createWorker(request, { displayName });
+      const container = await newWorker(request, { displayName });
       const api = new ApiClient(request);
       await api.archiveContainer(container.id);
 
@@ -133,22 +147,29 @@ test.describe('Archived Workers API', () => {
       await cleanupWorker(request, body.id);
     });
 
-    test('archived worker has displayName field', async ({ request }) => {
+    test('archived worker keeps its settings and list position', async ({ request }) => {
       const displayName = `FieldCheck-${Date.now()}`;
-      const container = await createWorker(request, { displayName });
+      const setupScript = 'echo archived-setup';
+      const initScript = 'echo archived-init';
+      const container = await newWorker(request, { displayName, setupScript, initScript });
       const api = new ApiClient(request);
       await api.archiveContainer(container.id);
 
       const { body: archived } = await api.listArchived();
       const found = archived.find((w: { id: string }) => w.id === container.id);
       expect(found).toBeTruthy();
-      expect(found.displayName).toBe(displayName);
+      expect(found).toMatchObject({ displayName, setupScript, initScript, environmentId: lightEnvId, sortOrder: container.sortOrder });
 
-      await api.deleteArchivedWorker(container.id);
+      // Unarchive restores the old position in the worker list.
+      const { status, body } = await api.unarchiveWorker(container.id);
+      expect(status).toBe(200);
+      expect(body).toMatchObject({ id: container.id, setupScript, initScript, sortOrder: container.sortOrder });
+
+      await cleanupWorker(request, container.id);
     });
 
     test('archived worker omits Docker-derived fields (discovered at runtime, not stored)', async ({ request }) => {
-      const container = await createWorker(request, { displayName: `Normalized-${Date.now()}` });
+      const container = await newWorker(request, { displayName: `Normalized-${Date.now()}` });
       const api = new ApiClient(request);
       await api.archiveContainer(container.id);
 
@@ -172,7 +193,7 @@ test.describe('Archived Workers API', () => {
 
   test.describe('Archive edge cases', () => {
     test('unarchive and verify running status', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
 
       // Archive
@@ -204,7 +225,7 @@ test.describe('Archived Workers API', () => {
     });
 
     test('double archive returns error for already-gone container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
 
       // First archive succeeds
@@ -222,7 +243,7 @@ test.describe('Archived Workers API', () => {
 
   test.describe('Mapping persistence across archive/unarchive', () => {
     test('port mappings survive archive and unarchive (keyed by containerName)', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
       const port = 10000 + Math.floor(Math.random() * 50000);
 
@@ -259,7 +280,7 @@ test.describe('Archived Workers API', () => {
     });
 
     test('port mappings are removed when an archived worker is permanently deleted', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
       const port = 10000 + Math.floor(Math.random() * 50000);
 
@@ -343,7 +364,7 @@ test.describe('Archived Workers API', () => {
     test('a regular user cannot unarchive another user\'s archived worker (403)', async ({ request }) => {
       // Admin creates + archives a worker (owned by admin).
       const adminApi = new ApiClient(request);
-      const worker = await createWorker(request);
+      const worker = await newWorker(request);
       await adminApi.archiveContainer(worker.id);
 
       try {

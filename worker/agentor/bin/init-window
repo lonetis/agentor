@@ -1,0 +1,21 @@
+#!/bin/bash
+# tmux pane command of an init window (see lib/init.sh):
+#   init-window environment|worker   run that init script from the live settings
+#   init-window shell                plain interactive shell
+# The script replaces this process (run-script in plain mode execs it with the
+# terminal as stdin). When it exits, the window's pane-died hook respawns a
+# clean bash — the init script is never re-run automatically.
+. /opt/agentor/lib/common.sh
+
+kind=${1:-shell}
+case $kind in
+    environment | worker) ;;
+    *) exec bash ;;
+esac
+
+script=$(settings_get ".$kind.initScript")
+has_content "$script" || exec bash
+
+cd /workspace 2>/dev/null || true
+export AGENTOR_INIT_KIND=$kind
+exec "$AGENTOR_HOME/bin/run-script" --name "init-$kind" <<< "$script"

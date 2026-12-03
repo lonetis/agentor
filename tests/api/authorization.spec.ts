@@ -1,8 +1,22 @@
-import { test, expect, request as playwrightRequest } from '@playwright/test';
+import { test, expect, request as playwrightRequest, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
@@ -55,7 +69,7 @@ test.describe('Authorization', () => {
     const password = 'test-password-12345';
 
     // Admin creates a worker
-    const adminWorker = await createWorker(request);
+    const adminWorker = await newWorker(request);
 
     // Create a regular user
     let userCtx;
@@ -86,7 +100,7 @@ test.describe('Authorization', () => {
     const email = `user2-${Date.now()}@test.example`;
     const password = 'test-password-12345';
 
-    const adminWorker = await createWorker(request);
+    const adminWorker = await newWorker(request);
 
     let userCtx;
     try {

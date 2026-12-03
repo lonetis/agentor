@@ -1,6 +1,36 @@
-import { useDockerService, useContainerManager, usePortMappingStore, useDomainMappingStore, useTraefikManager, useEnvironmentStore, useWorkerStore, useUpdateChecker, useUsageChecker, useResourceMonitor, useUserCredentialManager, useUserEnvStore, useOrphanSweeper, useStorageManager, useCapabilityStore, useInstructionStore, useInitScriptStore, useLogStore, useLogger, useLogCollector } from '../utils/services';
-import { loadBuiltInCapabilities, loadBuiltInInstructions, loadBuiltInInitScripts, loadBuiltInEnvironments } from '../utils/built-in-content';
+import { useDockerService, useContainerManager, usePortMappingStore, useDomainMappingStore, useTraefikManager, useEnvironmentStore, useWorkerStore, useUpdateChecker, useUsageChecker, useResourceMonitor, useUserCredentialManager, useUserEnvStore, useOrphanSweeper, useStorageManager, useSshKeyStore, useLogStore, useLogger, useLogCollector, useRexStore, useRexGatewayManager } from '../utils/services';
+import { loadBuiltInEnvironments } from '../utils/built-in-content';
 import { migrateAuth, getAuthDb } from '../utils/auth';
+import { readdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+
+/** Files of the removed capability / instruction / init-script stores. */
+const LEGACY_STORE_FILES = ['capabilities.json', 'instructions.json', 'init-scripts.json'];
+
+/** One-shot cleanup after the removal of capabilities, instructions and
+ * init-script presets: the platform-seeded copies under `<DATA_DIR>/defaults/`
+ * are deleted (pure copies of files that no longer ship). Users' own entries
+ * under `<DATA_DIR>/users/<id>/` are left on disk — they may hold text the user
+ * wants to copy into a worker's setup/init script — and only reported. */
+async function cleanupLegacyStoreFiles(dataDir: string): Promise<void> {
+  for (const file of LEGACY_STORE_FILES) {
+    await rm(join(dataDir, 'defaults', file), { force: true }).catch(() => {});
+  }
+  let userDirs: string[] = [];
+  try {
+    userDirs = await readdir(join(dataDir, 'users'));
+  } catch {
+    return;
+  }
+  let leftover = 0;
+  for (const userId of userDirs) {
+    const files = await readdir(join(dataDir, 'users', userId)).catch(() => [] as string[]);
+    leftover += files.filter((f) => LEGACY_STORE_FILES.includes(f)).length;
+  }
+  if (leftover > 0) {
+    useLogger().info(`[agentor] ${leftover} per-user capabilities/instructions/init-scripts file(s) are no longer used (features removed); kept under users/<id>/ for reference`);
+  }
+}
 
 export default defineNitroPlugin(async (nitroApp) => {
   // Initialize logging infrastructure first
@@ -61,9 +91,6 @@ export default defineNitroPlugin(async (nitroApp) => {
   // removal on every start), and which made worker-self API calls attribute
   // new mappings to no user until the dashboard's next list re-synced.
   const environmentStore = useEnvironmentStore();
-  const capabilityStore = useCapabilityStore();
-  const instructionStore = useInstructionStore();
-  const initScriptStore = useInitScriptStore();
   const workerStore = useWorkerStore();
   const portMappingStore = usePortMappingStore();
   const domainMappingStore = useDomainMappingStore();
@@ -72,28 +99,20 @@ export default defineNitroPlugin(async (nitroApp) => {
     userEnvStore.init(),
     (async () => {
       await environmentStore.init();
+      // Seeds the built-in default only when it is missing — admins may have
+      // edited it, so an existing one is never overwritten.
       await environmentStore.seedBuiltIns(await loadBuiltInEnvironments());
     })(),
-    (async () => {
-      await capabilityStore.init();
-      await capabilityStore.seedBuiltIns(await loadBuiltInCapabilities());
-    })(),
-    (async () => {
-      await instructionStore.init();
-      await instructionStore.seedBuiltIns(await loadBuiltInInstructions());
-    })(),
-    (async () => {
-      await initScriptStore.init();
-      await initScriptStore.seedBuiltIns(await loadBuiltInInitScripts());
-    })(),
+    cleanupLegacyStoreFiles(storageManager.dataDir),
     workerStore.init(),
     portMappingStore.init(),
     domainMappingStore.init(),
+    // Per-user SSH keys — loaded before any worker sync so key lookups for
+    // worker settings / worker-self key delivery work from the first request.
+    useSshKeyStore().init(),
   ]);
 
   containerManager.setEnvironmentStore(environmentStore);
-  containerManager.setCapabilityStore(capabilityStore);
-  containerManager.setInstructionStore(instructionStore);
   containerManager.setWorkerStore(workerStore);
   await containerManager.sync();
   await containerManager.reconcileWorkers();
@@ -124,12 +143,18 @@ export default defineNitroPlugin(async (nitroApp) => {
   const resourceMonitor = useResourceMonitor();
   await Promise.all([updateChecker.init(), usageChecker.init(), resourceMonitor.init()]);
 
+  // Rex terminal gateway: needs the synced worker list (sessions mirror
+  // workers) and must be loaded before the orphan sweeper reads its user ids.
+  // `start()` returns at once; the container is brought up in the background.
+  await useRexStore().init();
+  useRexGatewayManager().start();
+
   // Start the orphan sweeper — on a 10-minute interval, prunes per-user
   // data for users that no longer exist in the auth DB. Uses a timer rather
   // than a middleware to avoid ever touching better-auth's request pipeline.
   useOrphanSweeper().start();
 
-  logger.info(`[agentor] Synced ${containerManager.list().length} containers, ${workerStore.listArchived().length} archived, ${environmentStore.list().length} environments, ${capabilityStore.list().length} capabilities, ${instructionStore.list().length} instructions, ${initScriptStore.list().length} init scripts, ${portMappingStore.list().length} port mappings, ${domainMappingStore.list().length} domain mappings`);
+  logger.info(`[agentor] Synced ${containerManager.list().length} containers, ${workerStore.listArchived().length} archived, ${environmentStore.list().length} environments, ${portMappingStore.list().length} port mappings, ${domainMappingStore.list().length} domain mappings`);
 
   // Mark logger as ready (flushes buffered entries) and start collecting
   // logs from worker + traefik containers. Self-attach already ran at the
@@ -147,6 +172,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     try { useUpdateChecker().stop?.(); } catch {}
     try { useUsageChecker().stop?.(); } catch {}
     try { useResourceMonitor().stop?.(); } catch {}
+    try { await useRexGatewayManager().stop(); } catch {}
     try { useLogCollector().detachAll(); } catch {}
     try { await useLogStore().destroy(); } catch {}
     try { getAuthDb().close(); } catch {}

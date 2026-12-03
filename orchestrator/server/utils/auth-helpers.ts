@@ -20,6 +20,17 @@ export interface AuthContext {
     userId: string;
     expiresAt: Date;
   };
+  /** Set when a worker acts on the platform as its owner (platform proxy or
+   * worker MCP endpoint, see `worker-auth.ts`). `user` is then the worker's
+   * owner with the role forced to `user`, and the `/api` middleware applies
+   * the worker policy (`worker-policy.ts`) to every such request. */
+  worker?: {
+    /** The acting worker's UUID `id`. */
+    workerId: string;
+    containerName: string;
+    /** The environment's `platformAccess` at the time of the call. */
+    access: 'self' | 'owner';
+  };
 }
 
 /**
@@ -188,6 +199,26 @@ export async function resolveOwnedRunningContainer(
     throw createError({ statusCode: 403, statusMessage: 'Forbidden' });
   }
   return info;
+}
+
+/**
+ * Whether a browser `Origin` may drive cookie-authenticated requests: one of
+ * better-auth's trusted origins (the same list the `/api` CSRF check and
+ * better-auth's own endpoints use), or the origin of the host the request was
+ * sent to (same-origin; a DNS-rebinding page has the attacker's host and no
+ * dashboard cookie, so this adds no exposure).
+ */
+export async function isTrustedRequestOrigin(origin: string, host?: string | null): Promise<boolean> {
+  try {
+    if (host && new URL(origin).host === host) return true;
+  } catch {
+    return false;
+  }
+  try {
+    return Boolean((await useAuth().$context).isTrustedOrigin(origin));
+  } catch {
+    return false;
+  }
 }
 
 /**

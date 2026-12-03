@@ -1,40 +1,109 @@
-import { test, expect } from '@playwright/test';
-import { goToDashboard, selectSidebarTab, expectSidebarTabExists } from '../helpers/ui-helpers';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { test, expect, type Page, type Locator } from '@playwright/test';
+import { goToDashboard, openSidebarTab, sidebarTab } from '../helpers/ui-helpers';
+import { createWorker, cleanupWorker, uniquePort } from '../helpers/worker-lifecycle';
 import { ApiClient } from '../helpers/api-client';
+
+/** The Port mappings section of the Mappings tab. */
+function portSection(page: Page): Locator {
+  return page.locator('aside section[aria-labelledby="port-mappings-heading"]');
+}
+
+/** Open the "New port mapping" form and return it. */
+async function openPortForm(page: Page): Promise<Locator> {
+  const section = portSection(page);
+  await section.getByRole('button', { name: 'Add port mapping' }).click();
+  const form = section.getByRole('form', { name: 'New port mapping' });
+  await expect(form).toBeVisible({ timeout: 10_000 });
+  return form;
+}
+
+async function openMappingsTab(page: Page) {
+  await goToDashboard(page);
+  await openSidebarTab(page, 'mappings');
+  await expect(portSection(page)).toBeVisible({ timeout: 10_000 });
+}
 
 test.describe('Port Mappings Panel', () => {
   test.describe('Without workers', () => {
-    test('Ports tab is visible in sidebar', async ({ page }) => {
+    test('the Mappings tab is visible in the sidebar', async ({ page }) => {
       await goToDashboard(page);
-      await expectSidebarTabExists(page, 'Ports');
+      await expect(sidebarTab(page, 'mappings')).toBeVisible();
     });
 
-    test('shows + Map button', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      await expect(page.locator('button:has-text("+ Map")').first()).toBeVisible();
+    test('shows the Add port mapping button', async ({ page }) => {
+      await openMappingsTab(page);
+      const add = portSection(page).getByRole('button', { name: 'Add port mapping' });
+      await expect(add).toBeVisible();
+      await expect(add).toHaveText('Add');
     });
 
+    test('shows an empty state when there are no port mappings', async ({ page }) => {
+      await page.route((url) => url.pathname === '/api/port-mappings', (route) =>
+        route.request().method() === 'GET'
+          ? route.fulfill({ status: 200, contentType: 'application/json', body: '[]' })
+          : route.continue());
+      await openMappingsTab(page);
+      await expect(portSection(page).getByText(/No port mappings\./)).toBeVisible();
+    });
+
+    test('the form has the type select, worker select and both port fields', async ({ page }) => {
+      await openMappingsTab(page);
+      const form = await openPortForm(page);
+      await expect(form.getByRole('combobox', { name: 'Mapping type' })).toBeVisible();
+      await expect(form.getByRole('combobox', { name: 'Worker' })).toBeVisible();
+      await expect(form.getByLabel('External port')).toBeVisible();
+      await expect(form.getByLabel('Internal port')).toBeVisible();
+      await expect(form.getByLabel('External port')).toHaveAttribute('inputmode', 'numeric');
+      await expect(form.getByRole('button', { name: 'Add mapping' })).toBeVisible();
+      await expect(form.getByRole('button', { name: 'Cancel' })).toBeVisible();
+      // The Add button gives way to the form.
+      await expect(portSection(page).getByRole('button', { name: 'Add port mapping' })).toHaveCount(0);
+    });
+
+    test('the type select offers internal and external, internal by default', async ({ page }) => {
+      await openMappingsTab(page);
+      const form = await openPortForm(page);
+      const type = form.getByRole('combobox', { name: 'Mapping type' });
+      await expect(type).toContainText('internal');
+      await type.click();
+      const listbox = page.getByRole('listbox');
+      await expect(listbox.getByRole('option')).toHaveCount(2);
+      await expect(listbox.getByRole('option', { name: /^internal/ })).toBeVisible();
+      await expect(listbox.getByRole('option', { name: /^external/ })).toBeVisible();
+      await listbox.getByRole('option', { name: /^external/ }).click();
+      await expect(type).toContainText('external');
+    });
+
+    test('Cancel closes the form', async ({ page }) => {
+      await openMappingsTab(page);
+      const form = await openPortForm(page);
+      await form.getByRole('button', { name: 'Cancel' }).click();
+      await expect(form).toHaveCount(0);
+      await expect(portSection(page).getByRole('button', { name: 'Add port mapping' })).toBeVisible();
+    });
+
+    test('submitting without a worker or ports shows an error', async ({ page }) => {
+      await openMappingsTab(page);
+      const form = await openPortForm(page);
+      await form.getByRole('button', { name: 'Add mapping' }).click();
+      await expect(form.getByRole('alert')).toContainText('Choose a running worker and enter both ports.');
+    });
   });
 
   test.describe('With a worker', () => {
     let containerId: string;
     let containerDockerName: string;
-    let _portCounter = 0;
-    function uniquePort(): number {
-      const base = 10000 + Math.floor(Math.random() * 40000);
-      return base + (_portCounter++ % 10000);
-    }
+    let displayName: string;
 
     test.beforeEach(async ({ request }) => {
-      const container = await createWorker(request);
+      displayName = `PortRow-${Date.now()}`;
+      const container = await createWorker(request, { displayName });
       containerId = container.id;
       containerDockerName = container.containerName as string;
     });
 
     test.afterEach(async ({ request }) => {
-      // Only clean up mappings for our specific worker (not all mappings globally)
+      // Only clean up mappings for our worker (not all mappings globally).
       const api = new ApiClient(request);
       const { body: mappings } = await api.listPortMappings();
       for (const m of mappings) {
@@ -45,154 +114,64 @@ test.describe('Port Mappings Panel', () => {
       await cleanupWorker(request, containerId);
     });
 
-    test('shows API-created port mappings', async ({ page, request }) => {
-      const api = new ApiClient(request);
+    /** The row of a mapping (by external port). */
+    function mappingRow(page: Page, port: number): Locator {
+      return portSection(page).locator('li').filter({ hasText: `:${port}` });
+    }
+
+    test('shows an API-created internal mapping with its type label and ports', async ({ page, request }) => {
       const port = uniquePort();
-      await api.createPortMapping({
-        externalPort: port,
-        type: 'localhost',
-        workerId: containerId,
-        internalPort: 3000,
-      });
+      await new ApiClient(request).createPortMapping({ externalPort: port, type: 'localhost', workerId: containerId, internalPort: 3000 });
 
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      // Wait for the port mapping to appear
-      await expect(page.locator(`text=${port}`)).toBeVisible({ timeout: 15_000 });
+      await openMappingsTab(page);
+      const row = mappingRow(page, port);
+      await expect(row).toBeVisible({ timeout: 15_000 });
+      await expect(row.getByText('internal', { exact: true })).toBeVisible();
+      await expect(row.getByText(':3000', { exact: true })).toBeVisible();
+      // The worker label is in the group header, not repeated on the row.
+      await expect(row).not.toContainText(displayName);
     });
 
-    test('shows mapping type label', async ({ page, request }) => {
-      const api = new ApiClient(request);
+    test('shows the external type label for an external mapping', async ({ page, request }) => {
       const port = uniquePort();
-      await api.createPortMapping({
-        externalPort: port,
-        type: 'localhost',
-        workerId: containerId,
-        internalPort: 3000,
-      });
+      await new ApiClient(request).createPortMapping({ externalPort: port, type: 'external', workerId: containerId, internalPort: 3000 });
 
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      await expect(page.locator(`text=${port}`)).toBeVisible({ timeout: 15_000 });
-      // localhost type is rendered as "internal" badge
-      await expect(page.locator('aside').locator('text=internal').first()).toBeVisible();
+      await openMappingsTab(page);
+      const row = mappingRow(page, port);
+      await expect(row).toBeVisible({ timeout: 15_000 });
+      await expect(row.getByText('external', { exact: true })).toBeVisible();
     });
 
-    test('clicking + Map opens the form', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      const aside = page.locator('aside');
-      await aside.locator('button:has-text("+ Map")').first().click();
-      // Form should appear with Add and Cancel buttons
-      await expect(aside.locator('button:has-text("Add")').first()).toBeVisible({ timeout: 10_000 });
-      await expect(aside.locator('button:has-text("Cancel")').first()).toBeVisible();
-      // External port input should be visible
-      await expect(aside.locator('input[placeholder="External port"]')).toBeVisible();
-      await expect(aside.locator('input[placeholder="Internal port"]')).toBeVisible();
-    });
-
-    test('Cancel closes the form', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      const aside = page.locator('aside');
-      await aside.locator('button:has-text("+ Map")').first().click();
-      await expect(aside.locator('button:has-text("Cancel")').first()).toBeVisible({ timeout: 10_000 });
-      await aside.locator('button:has-text("Cancel")').first().click();
-      // Form should be hidden, + Map button should reappear
-      await expect(aside.locator('button:has-text("+ Map")').first()).toBeVisible({ timeout: 10_000 });
-      await expect(aside.locator('input[placeholder="External port"]')).toBeHidden();
-    });
-
-    test('form has type selector with internal and external options', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      const aside = page.locator('aside');
-      await aside.locator('button:has-text("+ Map")').first().click();
-      // Type selector is the first select in the form
-      const typeSelect = aside.locator('select').first();
-      await expect(typeSelect).toBeVisible({ timeout: 10_000 });
-      // Should have internal and external options
-      const options = typeSelect.locator('option');
-      await expect(options).toHaveCount(2);
-    });
-
-    test('form has worker selector with Worker placeholder', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      const aside = page.locator('aside');
-      await aside.locator('button:has-text("+ Map")').first().click();
-      // Worker selector has a disabled "Worker" placeholder
-      const workerSelect = aside.locator('select').nth(1);
-      await expect(workerSelect).toBeVisible({ timeout: 10_000 });
-      await expect(workerSelect.locator('option[disabled]')).toHaveText('Worker');
-    });
-
-    test('shows external type badge for external mapping', async ({ page, request }) => {
-      const api = new ApiClient(request);
+    test('the Remove mapping button deletes the mapping', async ({ page, request }) => {
       const port = uniquePort();
-      await api.createPortMapping({
-        externalPort: port,
-        type: 'external',
-        workerId: containerId,
-        internalPort: 3000,
-      });
+      const api = new ApiClient(request);
+      await api.createPortMapping({ externalPort: port, type: 'localhost', workerId: containerId, internalPort: 3000 });
 
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      await expect(page.locator(`text=${port}`)).toBeVisible({ timeout: 15_000 });
-      // external type is rendered as "external" badge
-      await expect(page.locator('aside').locator('text=external').first()).toBeVisible();
+      await openMappingsTab(page);
+      const row = mappingRow(page, port);
+      await expect(row).toBeVisible({ timeout: 15_000 });
+      await row.getByRole('button', { name: 'Remove mapping' }).click();
+      await expect(row).toHaveCount(0, { timeout: 15_000 });
+      await expect.poll(async () => {
+        const { body } = await api.listPortMappings();
+        return (body as { externalPort: number }[]).some((m) => m.externalPort === port);
+      }).toBe(false);
     });
 
-    test('delete button removes port mapping', async ({ page, request }) => {
-      const api = new ApiClient(request);
-      const port = uniquePort();
-      await api.createPortMapping({
-        externalPort: port,
-        type: 'localhost',
-        workerId: containerId,
-        internalPort: 3000,
-      });
-
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      await expect(page.locator(`text=${port}`)).toBeVisible({ timeout: 15_000 });
-
-      // Find the mapping row and click its delete button
-      const mappingRow = page.locator('aside').locator(`text=${port}`).locator('..');
-      await mappingRow.locator('button').first().click();
-
-      // Mapping should disappear
-      await expect(page.locator(`text=${port}`)).toBeHidden({ timeout: 10_000 });
-    });
-
-    test('shows delete button on port mapping', async ({ page, request }) => {
-      const api = new ApiClient(request);
-      const port = uniquePort();
-      await api.createPortMapping({
-        externalPort: port,
-        type: 'localhost',
-        workerId: containerId,
-        internalPort: 3000,
-      });
-
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      await expect(page.locator(`text=${port}`)).toBeVisible({ timeout: 15_000 });
-      // Each mapping row should have a delete/remove button
-      const aside = page.locator('aside');
-      // Look for a delete icon button in the port mappings area
-      const portMappingArea = aside.locator(`text=${port}`).locator('..');
-      const deleteButton = portMappingArea.locator('button').first();
-      await expect(deleteButton).toBeVisible();
+    test('the worker select lists the running worker', async ({ page }) => {
+      await openMappingsTab(page);
+      const form = await openPortForm(page);
+      await form.getByRole('combobox', { name: 'Worker' }).click();
+      await expect(page.getByRole('listbox').getByRole('option', { name: displayName, exact: true })).toBeVisible();
+      await page.keyboard.press('Escape');
     });
   });
 
   test.describe.serial('Create via UI form submission', () => {
     let containerId: string;
     let displayName: string;
-    const TEST_EXTERNAL_PORT = 19500;
-    const TEST_INTERNAL_PORT = 8080;
+    const externalPort = uniquePort();
+    const internalPort = 8080;
 
     test.beforeAll(async ({ request }) => {
       displayName = `PortMapTest-${Date.now()}`;
@@ -201,72 +180,58 @@ test.describe('Port Mappings Panel', () => {
     });
 
     test.afterAll(async ({ request }) => {
-      // Only clean up our specific port mapping
       const api = new ApiClient(request);
-      try { await api.deletePortMapping(TEST_EXTERNAL_PORT); } catch { /* ignore */ }
+      try { await api.deletePortMapping(externalPort); } catch { /* ignore */ }
       await cleanupWorker(request, containerId);
     });
 
-    test('fill out port mapping form and click Add creates a mapping', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
+    test('filling the form and clicking Add mapping creates a mapping', async ({ page, request }) => {
+      await openMappingsTab(page);
+      const form = await openPortForm(page);
 
-      const aside = page.locator('aside');
+      await form.getByRole('combobox', { name: 'Worker' }).click();
+      await page.getByRole('listbox').getByRole('option', { name: displayName, exact: true }).click();
+      await form.getByLabel('External port').fill(String(externalPort));
+      await form.getByLabel('Internal port').fill(String(internalPort));
+      await form.getByRole('button', { name: 'Add mapping' }).click();
 
-      // Click "+ Map" to open the form
-      const mapBtn = aside.locator('button:has-text("+ Map")').first();
-      await expect(mapBtn).toBeVisible({ timeout: 10_000 });
-      await mapBtn.click();
-
-      // The form should appear with an Add button
-      await expect(aside.locator('button:has-text("Add")').first()).toBeVisible({ timeout: 10_000 });
-
-      // The type select is the first <select> in the form area
-      const selects = aside.locator('select');
-      await selects.first().selectOption('localhost');
-
-      // Select the worker from the second <select>
-      await selects.nth(1).selectOption(containerId);
-
-      // Fill external port
-      const extPortInput = aside.locator('input[placeholder="External port"]');
-      await extPortInput.fill(String(TEST_EXTERNAL_PORT));
-
-      // Fill internal port
-      const intPortInput = aside.locator('input[placeholder="Internal port"]');
-      await intPortInput.fill(String(TEST_INTERNAL_PORT));
-
-      // Click Add
-      await aside.locator('button:has-text("Add")').first().click();
-
-      // Wait for the mapping to appear in the list
-      await expect(aside.getByText(String(TEST_EXTERNAL_PORT))).toBeVisible({ timeout: 15_000 });
-
-      // The + Map button should reappear (form closed)
-      await expect(aside.locator('button:has-text("+ Map")').first()).toBeVisible({ timeout: 10_000 });
+      // The form closes and the mapping is listed.
+      await expect(form).toHaveCount(0, { timeout: 30_000 });
+      await expect(portSection(page).locator('li').filter({ hasText: `:${externalPort}` })).toBeVisible({ timeout: 15_000 });
+      const { body } = await new ApiClient(request).listPortMappings();
+      const created = (body as { externalPort: number; workerId: string; type: string; internalPort: number }[])
+        .find((m) => m.externalPort === externalPort);
+      expect(created).toMatchObject({ workerId: containerId, type: 'localhost', internalPort });
     });
 
-    test('created mapping shows correct type badge, ports, and worker name', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
+    test('the created mapping shows its type badge and ports under the worker group', async ({ page }) => {
+      await openMappingsTab(page);
+      const section = portSection(page);
+      const header = section.getByRole('button', { name: new RegExp(displayName) });
+      await expect(header).toBeVisible({ timeout: 15_000 });
+      const row = section.locator('li').filter({ hasText: `:${externalPort}` });
+      await expect(row.getByText('internal', { exact: true })).toBeVisible();
+      await expect(row.getByText(`:${internalPort}`, { exact: true })).toBeVisible();
+    });
 
-      const aside = page.locator('aside');
-
-      // Wait for the mapping to appear
-      await expect(aside.getByText(`:${TEST_EXTERNAL_PORT}`)).toBeVisible({ timeout: 15_000 });
-
-      // Verify "internal" type badge is shown
-      await expect(aside.getByText('internal', { exact: true }).first()).toBeVisible();
-
-      // Verify internal port is displayed
-      await expect(aside.getByText(`:${TEST_INTERNAL_PORT}`)).toBeVisible();
+    test('a port already in use keeps the form open with the error', async ({ page }) => {
+      await openMappingsTab(page);
+      const form = await openPortForm(page);
+      await form.getByRole('combobox', { name: 'Worker' }).click();
+      await page.getByRole('listbox').getByRole('option', { name: displayName, exact: true }).click();
+      await form.getByLabel('External port').fill(String(externalPort));
+      await form.getByLabel('Internal port').fill('9090');
+      await form.getByRole('button', { name: 'Add mapping' }).click();
+      await expect(form.getByRole('alert')).toBeVisible({ timeout: 15_000 });
+      // The entered values stay for correction.
+      await expect(form.getByLabel('External port')).toHaveValue(String(externalPort));
     });
   });
 
   test.describe.serial('Grouped by worker', () => {
     let containerId: string;
     let displayName: string;
-    const ports = [19610, 19611];
+    const ports = [uniquePort(), uniquePort()];
 
     test.beforeAll(async ({ request }) => {
       displayName = `PortGroup-${Date.now()}`;
@@ -287,29 +252,27 @@ test.describe('Port Mappings Panel', () => {
     });
 
     test('mappings render under a collapsible worker group header with a count', async ({ page }) => {
-      await goToDashboard(page);
-      await selectSidebarTab(page, 'Ports');
-      const aside = page.locator('aside');
+      await openMappingsTab(page);
+      const section = portSection(page);
 
       // The group header is a button labelled with the worker's display name.
-      const header = aside.locator('button', { hasText: displayName }).first();
+      const header = section.getByRole('button', { name: new RegExp(displayName) });
       await expect(header).toBeVisible({ timeout: 15_000 });
-      // Count badge shows the number of mappings in the group.
+      await expect(header).toHaveAttribute('aria-expanded', 'true');
       await expect(header.getByText(String(ports.length), { exact: true })).toBeVisible();
 
-      // Both rows are visible (groups default to expanded).
-      await expect(aside.getByText(`:${ports[0]}`)).toBeVisible({ timeout: 15_000 });
-      await expect(aside.getByText(`:${ports[1]}`)).toBeVisible();
+      await expect(section.getByText(`:${ports[0]}`, { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(section.getByText(`:${ports[1]}`, { exact: true })).toBeVisible();
 
-      // Collapsing the group hides its rows.
+      // Collapsing the group hides its rows; the header stays.
       await header.click();
-      await expect(aside.getByText(`:${ports[0]}`)).toBeHidden({ timeout: 10_000 });
-      // The header itself stays visible.
+      await expect(header).toHaveAttribute('aria-expanded', 'false');
+      await expect(section.getByText(`:${ports[0]}`, { exact: true })).toBeHidden({ timeout: 10_000 });
       await expect(header).toBeVisible();
 
       // Expanding again brings the rows back.
       await header.click();
-      await expect(aside.getByText(`:${ports[0]}`)).toBeVisible({ timeout: 10_000 });
+      await expect(section.getByText(`:${ports[0]}`, { exact: true })).toBeVisible({ timeout: 10_000 });
     });
   });
 });

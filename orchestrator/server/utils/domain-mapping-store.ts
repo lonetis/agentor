@@ -30,6 +30,33 @@ export interface DomainMapping extends UserOwnedResource {
  * are minted by the store. */
 export type DomainMappingInput = Omit<DomainMapping, 'id' | 'createdAt' | 'updatedAt'>;
 
+/** The host a mapping routes exactly (`sub.base`, or the bare base domain). */
+export function mappingHost(m: Pick<DomainMapping, 'subdomain' | 'baseDomain'>): string {
+  return (m.subdomain ? `${m.subdomain}.${m.baseDomain}` : m.baseDomain).toLowerCase();
+}
+
+/** The reserved host (see `Config.reservedHosts`) a mapping would capture, or
+ * null. A mapping captures a host when its exact host equals it, or when it is
+ * a wildcard and the host is a single-label child of the mapping's host (the
+ * router matches `^[^.]+\.<host>$`, see TraefikManager.hostRegexFor) — so a
+ * bare-base-domain wildcard on the dashboard's base domain captures the
+ * dashboard too. Path and protocol do not matter: TCP routers claim the SNI
+ * name before any HTTP router runs, and a path still serves a worker's content
+ * on the dashboard origin. */
+export function findReservedHostConflict(
+  m: Pick<DomainMapping, 'subdomain' | 'baseDomain' | 'wildcard'>,
+  reservedHosts: readonly string[],
+): string | null {
+  const host = mappingHost(m);
+  for (const reserved of reservedHosts) {
+    if (reserved === host) return reserved;
+    if (m.wildcard && reserved.endsWith(`.${host}`) && !reserved.slice(0, -host.length - 1).includes('.')) {
+      return reserved;
+    }
+  }
+  return null;
+}
+
 /** Per-user store of Traefik domain mappings
  * (`<DATA_DIR>/users/<userId>/domain-mappings.json`, keyed by UUID `id`). Removal
  * of a non-existent mapping is intentionally idempotent (logs at `debug`, returns
@@ -55,6 +82,18 @@ export class DomainMappingStore extends UserScopedJsonStore<string, DomainMappin
   async add(input: DomainMappingInput): Promise<DomainMapping> {
     const fullDomain = input.subdomain ? `${input.subdomain}.${input.baseDomain}` : input.baseDomain;
     const fullRoute = input.path ? `${fullDomain}${input.path}` : fullDomain;
+
+    // Every creation path (dashboard, batch, worker-self, import) ends here, so
+    // this is the one place that keeps a mapping off the dashboard's host.
+    const reserved = findReservedHostConflict(input, useConfig().reservedHosts);
+    if (reserved) {
+      useLogger().warn(`[domain-mappings] mapping for '${input.wildcard ? '*.' : ''}${fullDomain}' rejected: it would capture the reserved host '${reserved}'`);
+      throw new Error(
+        reserved === mappingHost(input)
+          ? `'${reserved}' is reserved for the Agentor dashboard`
+          : `a wildcard on '${fullDomain}' would also match '${reserved}', which is reserved for the Agentor dashboard`,
+      );
+    }
 
     for (const existing of this.list()) {
       if (existing.subdomain !== input.subdomain || existing.baseDomain !== input.baseDomain) continue;

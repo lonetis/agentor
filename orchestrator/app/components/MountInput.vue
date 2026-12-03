@@ -16,41 +16,44 @@ function update(field: keyof MountConfig, value: string | boolean) {
 </script>
 
 <template>
+  <!-- Wraps on narrow screens instead of squeezing the two paths. -->
   <div class="flex flex-wrap sm:flex-nowrap gap-2 items-center">
     <UInput
       :model-value="modelValue.source"
-      placeholder="Host path"
+      placeholder="/host/path"
       aria-label="Host path"
       autocapitalize="off"
       autocorrect="off"
       spellcheck="false"
-      size="xs"
-      class="flex-1 min-w-[8rem]"
+      size="sm"
+      class="flex-1 min-w-[8rem] font-mono"
       @update:model-value="update('source', $event)"
     />
-    <span class="text-gray-400 dark:text-gray-500 text-xs" aria-hidden="true">:</span>
+    <UIcon name="i-lucide-arrow-right" class="size-3.5 text-dimmed shrink-0" aria-hidden="true" />
     <UInput
       :model-value="modelValue.target"
-      placeholder="Container path"
+      placeholder="/container/path"
       aria-label="Container path"
       autocapitalize="off"
       autocorrect="off"
       spellcheck="false"
-      size="xs"
-      class="flex-1 min-w-[8rem]"
+      size="sm"
+      class="flex-1 min-w-[8rem] font-mono"
       @update:model-value="update('target', $event)"
     />
     <UCheckbox
       :model-value="modelValue.readOnly || false"
-      label="ro"
-      size="xs"
-      @update:model-value="update('readOnly', $event)"
+      label="Read-only"
+      size="sm"
+      class="shrink-0"
+      @update:model-value="update('readOnly', $event === true)"
     />
     <UButton
       icon="i-lucide-x"
-      size="xs"
+      size="sm"
       color="neutral"
       variant="ghost"
+      class="shrink-0"
       aria-label="Remove mount"
       @click="emit('remove')"
     />

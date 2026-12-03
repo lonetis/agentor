@@ -1,28 +1,29 @@
-import { test, expect, type Locator } from '@playwright/test';
-import { goToDashboard, selectSidebarTab, expectSidebarTabExists } from '../helpers/ui-helpers';
+import { test, expect, type Locator, type Page } from '@playwright/test';
+import { goToDashboard, openSidebarTab } from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 import { ApiClient } from '../helpers/api-client';
 
-/** Click the Domain Mappings "+ Map" button and verify the form opens. Retries up to 3 times. */
-async function openDmForm(aside: Locator) {
-  const subdomainInput = aside.locator('input[placeholder="subdomain (optional)"]');
-  const mapBtn = aside.locator('button:has-text("+ Map")');
-  await expect(mapBtn).toBeVisible({ timeout: 10_000 });
-  await mapBtn.scrollIntoViewIfNeeded();
+/** The Domain mappings section of the Mappings tab. */
+function domainSection(page: Page): Locator {
+  return page.locator('aside section[aria-labelledby="domain-mappings-heading"]');
+}
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (await mapBtn.isVisible().catch(() => false)) {
-      await mapBtn.click({ force: attempt > 0 });
-    }
-    try {
-      await expect(subdomainInput).toBeVisible({ timeout: 3_000 });
-      return; // Form opened successfully
-    } catch {
-      // Retry
-    }
-  }
-  // Final assertion — form must be open
-  await expect(subdomainInput).toBeVisible({ timeout: 10_000 });
+/** Open the Mappings tab, then the "New domain mapping" form, and return the form. */
+async function openDmForm(page: Page): Promise<Locator> {
+  await goToDashboard(page);
+  await openSidebarTab(page, 'mappings');
+  const section = domainSection(page);
+  const add = section.getByRole('button', { name: 'Add domain mapping' });
+  await expect(add).toBeVisible({ timeout: 15_000 });
+  await add.click();
+  const form = section.getByRole('form', { name: 'New domain mapping' });
+  await expect(form).toBeVisible({ timeout: 10_000 });
+  return form;
+}
+
+/** A protocol toggle of the form ("http" / "https" / "tcp"). */
+function protocolButton(form: Locator, protocol: 'http' | 'https' | 'tcp'): Locator {
+  return form.getByRole('group', { name: 'Protocol' }).getByRole('button', { name: protocol, exact: true });
 }
 
 test.describe('Domain Mappings Panel — Advanced API', () => {
@@ -47,8 +48,9 @@ test.describe('Domain Mappings Panel — Advanced API', () => {
 
     try {
       const baseDomain = statusBody.baseDomains[0];
+      const sub = `test-ui-${Date.now()}`;
       await api.createDomainMapping({
-        subdomain: `test-ui-${Date.now()}`,
+        subdomain: sub,
         baseDomain,
         protocol: 'https',
         workerId: container.id,
@@ -56,7 +58,8 @@ test.describe('Domain Mappings Panel — Advanced API', () => {
       });
 
       await goToDashboard(page);
-      await selectSidebarTab(page, 'Domains');
+      await openSidebarTab(page, 'mappings');
+      await expect(domainSection(page).locator('li').filter({ hasText: sub })).toBeVisible({ timeout: 15_000 });
 
       const { body: mappings } = await api.listDomainMappings();
       expect(mappings.length).toBeGreaterThan(0);
@@ -140,29 +143,26 @@ test.describe('Domain Mappings Panel — Advanced API', () => {
 });
 
 test.describe('Domain Mappings Panel — UI', () => {
-  test('Domains tab visible or hidden based on config', async ({ page, request }) => {
-    const api = new ApiClient(request);
-    const { body } = await api.getDomainMapperStatus();
-
-    await goToDashboard(page);
-
-    if (body.enabled) {
-      await expectSidebarTabExists(page, 'Domains');
-    }
-    // When not enabled, the Domains tab simply doesn't appear in the tab list
-  });
-
-  test('+ Map button opens the form when enabled', async ({ page, request }) => {
+  test('the Mappings tab shows the Domain mappings section when enabled', async ({ page, request }) => {
     const api = new ApiClient(request);
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
     await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    await expect(aside.locator('input[placeholder="subdomain (optional)"]')).toBeVisible({ timeout: 10_000 });
-    await expect(aside.locator('input[placeholder="Internal port"]')).toBeVisible();
+    await openSidebarTab(page, 'mappings');
+    await expect(domainSection(page)).toBeVisible({ timeout: 10_000 });
+    // Port and domain mappings share the tab.
+    await expect(page.locator('aside').getByRole('heading', { name: 'Port mappings' })).toBeVisible();
+  });
+
+  test('Add opens the form when enabled', async ({ page, request }) => {
+    const api = new ApiClient(request);
+    const { body } = await api.getDomainMapperStatus();
+    test.skip(!body.enabled, 'Domain mapping not enabled');
+
+    const form = await openDmForm(page);
+    await expect(form.getByLabel('Subdomain (optional)')).toBeVisible({ timeout: 10_000 });
+    await expect(form.getByLabel('Internal port')).toBeVisible();
   });
 
   test('form has protocol selector', async ({ page, request }) => {
@@ -170,13 +170,10 @@ test.describe('Domain Mappings Panel — UI', () => {
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    await expect(aside.locator('button:has-text("http")').first()).toBeVisible({ timeout: 10_000 });
-    await expect(aside.locator('button:has-text("https")').first()).toBeVisible();
-    await expect(aside.locator('button:has-text("tcp")').first()).toBeVisible();
+    const form = await openDmForm(page);
+    await expect(protocolButton(form, 'http')).toBeVisible({ timeout: 10_000 });
+    await expect(protocolButton(form, 'https')).toBeVisible();
+    await expect(protocolButton(form, 'tcp')).toBeVisible();
   });
 
   test('switching protocol to TCP hides Basic auth checkbox', async ({ page, request }) => {
@@ -184,13 +181,10 @@ test.describe('Domain Mappings Panel — UI', () => {
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    const basicAuthCheckbox = aside.locator('[data-testid="basic-auth-checkbox"]');
+    const form = await openDmForm(page);
+    const basicAuthCheckbox = form.locator('[data-testid="basic-auth-checkbox"]');
     await expect(basicAuthCheckbox).toBeVisible({ timeout: 10_000 });
-    await aside.locator('button:has-text("tcp")').first().click();
+    await protocolButton(form, 'tcp').click();
     await expect(basicAuthCheckbox).toBeHidden({ timeout: 10_000 });
   });
 
@@ -199,14 +193,11 @@ test.describe('Domain Mappings Panel — UI', () => {
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    await aside.locator('button:has-text("tcp")').first().click();
-    await expect(aside.locator('input[placeholder*="path"]')).toBeHidden({ timeout: 10_000 });
-    await aside.locator('button:has-text("http")').first().click();
-    await expect(aside.locator('input[placeholder*="path"]')).toBeVisible({ timeout: 10_000 });
+    const form = await openDmForm(page);
+    await protocolButton(form, 'tcp').click();
+    await expect(form.getByLabel('Path (optional)')).toBeHidden({ timeout: 10_000 });
+    await protocolButton(form, 'http').click();
+    await expect(form.getByLabel('Path (optional)')).toBeVisible({ timeout: 10_000 });
   });
 
   test('switching protocol back from TCP restores Basic auth', async ({ page, request }) => {
@@ -214,14 +205,11 @@ test.describe('Domain Mappings Panel — UI', () => {
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    const basicAuthCheckbox = aside.locator('[data-testid="basic-auth-checkbox"]');
-    await aside.locator('button:has-text("tcp")').first().click();
+    const form = await openDmForm(page);
+    const basicAuthCheckbox = form.locator('[data-testid="basic-auth-checkbox"]');
+    await protocolButton(form, 'tcp').click();
     await expect(basicAuthCheckbox).toBeHidden({ timeout: 10_000 });
-    await aside.locator('button:has-text("http")').first().click();
+    await protocolButton(form, 'http').click();
     await expect(basicAuthCheckbox).toBeVisible({ timeout: 10_000 });
   });
 
@@ -230,14 +218,11 @@ test.describe('Domain Mappings Panel — UI', () => {
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    await expect(aside.locator('input[placeholder="Username"]')).toBeHidden();
-    await aside.locator('[data-testid="basic-auth-checkbox"]').check();
-    await expect(aside.locator('input[placeholder="Username"]')).toBeVisible({ timeout: 10_000 });
-    await expect(aside.locator('input[placeholder="Password"]')).toBeVisible();
+    const form = await openDmForm(page);
+    await expect(form.getByLabel('Username', { exact: true })).toBeHidden();
+    await form.locator('[data-testid="basic-auth-checkbox"]').check();
+    await expect(form.getByLabel('Username', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(form.getByLabel('Password', { exact: true })).toBeVisible();
   });
 
   test('form shows base domain suffix', async ({ page, request }) => {
@@ -245,18 +230,8 @@ test.describe('Domain Mappings Panel — UI', () => {
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
-    // Start listening for domain-mapper status API before navigating so we catch the first response
-    const statusResponsePromise = page.waitForResponse(
-      resp => resp.url().includes('/api/domain-mapper/status') && resp.ok(),
-      { timeout: 15_000 },
-    );
-    await goToDashboard(page);
-    await statusResponsePromise;
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    // Use first() to avoid strict mode if a parallel test created a mapping with the same domain
-    await expect(aside.locator(`text=.${body.baseDomains[0]}`).first()).toBeVisible({ timeout: 10_000 });
+    const form = await openDmForm(page);
+    await expect(form.getByText(`.${body.baseDomains[0]}`, { exact: true }).first()).toBeVisible({ timeout: 10_000 });
   });
 
   test('form shows base domain selector when multiple domains configured', async ({ page, request }) => {
@@ -265,14 +240,34 @@ test.describe('Domain Mappings Panel — UI', () => {
     test.skip(!body.enabled, 'Domain mapping not enabled');
     test.skip(body.baseDomains.length < 2, 'Only one base domain configured');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    // With multiple base domains, toggle buttons should appear for each domain
+    const form = await openDmForm(page);
+    const group = form.getByRole('group', { name: 'Base domains' });
     for (const domain of body.baseDomains) {
-      await expect(aside.locator(`button:has-text(".${domain}")`)).toBeVisible({ timeout: 10_000 });
+      await expect(group.getByRole('button', { name: `.${domain}`, exact: true })).toBeVisible({ timeout: 10_000 });
     }
+  });
+
+  test('toggling base domains keeps at least one selected', async ({ page, request }) => {
+    const api = new ApiClient(request);
+    const { body } = await api.getDomainMapperStatus();
+    test.skip(!body.enabled, 'Domain mapping not enabled');
+    test.skip(body.baseDomains.length < 2, 'Only one base domain configured');
+
+    const form = await openDmForm(page);
+    const group = form.getByRole('group', { name: 'Base domains' });
+    const first = group.getByRole('button', { name: `.${body.baseDomains[0]}`, exact: true });
+    const second = group.getByRole('button', { name: `.${body.baseDomains[1]}`, exact: true });
+    await expect(first).toHaveAttribute('aria-pressed', 'true');
+    await expect(second).toHaveAttribute('aria-pressed', 'false');
+    // The only selected domain cannot be deselected.
+    await first.click();
+    await expect(first).toHaveAttribute('aria-pressed', 'true');
+    // Both can be selected (one mapping per domain), then either deselected.
+    await second.click();
+    await expect(second).toHaveAttribute('aria-pressed', 'true');
+    await first.click();
+    await expect(first).toHaveAttribute('aria-pressed', 'false');
+    await expect(second).toHaveAttribute('aria-pressed', 'true');
   });
 
   test('Cancel button closes the form', async ({ page, request }) => {
@@ -280,11 +275,8 @@ test.describe('Domain Mappings Panel — UI', () => {
     const { body } = await api.getDomainMapperStatus();
     test.skip(!body.enabled, 'Domain mapping not enabled');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    await openDmForm(aside);
-    await aside.locator('button:has-text("Cancel")').click();
-    await expect(aside.locator('input[placeholder="subdomain (optional)"]')).toBeHidden({ timeout: 10_000 });
+    const form = await openDmForm(page);
+    await form.getByRole('button', { name: 'Cancel' }).click();
+    await expect(form).toHaveCount(0, { timeout: 10_000 });
   });
 });

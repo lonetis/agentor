@@ -1,11 +1,11 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard, selectSidebarTab } from '../helpers/ui-helpers';
+import { goToDashboard, openSidebarTab, confirmDialog } from '../helpers/ui-helpers';
 
 /**
  * Helper: open the log pane from the System tab.
  */
 async function openLogPane(page: import('@playwright/test').Page) {
-  await selectSidebarTab(page, 'System');
+  await openSidebarTab(page, 'system');
   await page.locator('.system-card-link').filter({ hasText: 'Logs' }).click();
   await expect(page.locator('.log-pane')).toBeVisible({ timeout: 10_000 });
 }
@@ -26,10 +26,11 @@ test.describe('Log Pane', () => {
     await goToDashboard(page);
   });
 
-  test('Logs button visible in System tab', async ({ page }) => {
-    await selectSidebarTab(page, 'System');
-    const logsBtn = page.locator('.system-card-link').filter({ hasText: 'Logs' });
-    await expect(logsBtn).toBeVisible({ timeout: 10_000 });
+  test('Logs button visible in the System tab Tools card', async ({ page }) => {
+    await openSidebarTab(page, 'system');
+    const tools = page.locator('aside section[aria-labelledby="system-links-heading"]');
+    await expect(tools.getByRole('heading', { name: 'Tools' })).toBeVisible({ timeout: 10_000 });
+    await expect(tools.getByRole('button', { name: 'Logs', exact: true })).toBeVisible();
   });
 
   test('clicking Logs opens a log pane', async ({ page }) => {
@@ -50,6 +51,52 @@ test.describe('Log Pane', () => {
     await expect(page.locator('.log-filter-btn').filter({ hasText: 'Orchestrator' })).toBeVisible();
     await expect(page.locator('.log-filter-btn').filter({ hasText: 'Worker' })).toBeVisible();
     await expect(page.locator('.log-filter-btn').filter({ hasText: 'Traefik' })).toBeVisible();
+  });
+
+  test('log pane has a Rex source filter', async ({ page }) => {
+    await openLogPane(page);
+
+    // Logs of the Rex gateway container (source "rex").
+    const rex = page.locator('.log-filter-btn').filter({ hasText: /^\s*Rex\s*$/ });
+    await expect(rex).toBeVisible();
+    await rex.click();
+    await expect(rex).toHaveAttribute('aria-pressed', 'true');
+    await expect(rex).toHaveClass(/log-filter-btn-active/);
+  });
+
+  test('log pane chrome and badges use 12px text', async ({ page }) => {
+    await page.route((url) => url.pathname === '/api/logs', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          entries: [{ timestamp: new Date().toISOString(), level: 'info', source: 'worker', sourceId: 'agentor-worker-x', sourceName: 'size-probe', message: 'font-size probe' }],
+          hasMore: false,
+        }),
+      }),
+    );
+    await openLogPane(page);
+    const entry = page.locator('.log-entry').filter({ hasText: 'font-size probe' });
+    await expect(entry).toHaveCount(1, { timeout: 10_000 });
+
+    const sizes = await page.evaluate(() => {
+      const size = (selector: string) => {
+        const el = document.querySelector(selector);
+        return el ? getComputedStyle(el).fontSize : null;
+      };
+      return {
+        filterLabel: size('.log-filter-label'),
+        filterButton: size('.log-filter-btn'),
+        search: size('.log-search-input'),
+        levelBadge: size('.log-level-badge'),
+        sourceBadge: size('.log-source-badge'),
+        sourceId: size('.log-source-id'),
+        statusBar: size('.log-status-bar'),
+      };
+    });
+    for (const [part, size] of Object.entries(sizes)) {
+      expect(size, part).toBe('12px');
+    }
   });
 
   test('log pane has level filter buttons', async ({ page }) => {
@@ -247,6 +294,29 @@ test.describe('Log Pane', () => {
       const newFirstEntryText = await page.locator('.log-entry').first().textContent();
       expect(newFirstEntryText).not.toBe(firstEntryTextBefore);
     }
+  });
+
+  test('Clear all logs asks first; Cancel and Escape keep the logs', async ({ page }) => {
+    let deleted = false;
+    await page.route((url) => url.pathname === '/api/logs', (route) => {
+      if (route.request().method() === 'DELETE') deleted = true;
+      return route.continue();
+    });
+    await openLogPane(page);
+
+    await page.getByRole('button', { name: 'Clear all logs' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Clear all logs?' });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Clear logs', exact: true })).toBeVisible();
+    await confirmDialog(page, 'Cancel');
+
+    await page.getByRole('button', { name: 'Clear all logs' }).click();
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+
+    expect(deleted).toBe(false);
+    await expect(page.locator('.log-pane')).toBeVisible();
   });
 
   test('log tab can be closed', async ({ page }) => {

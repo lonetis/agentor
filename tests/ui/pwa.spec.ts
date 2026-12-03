@@ -45,6 +45,25 @@ async function openControlledDashboard(page: Page): Promise<void> {
     .toMatch(/\/sw\.js$/);
 }
 
+/**
+ * Waits until the dashboard has mounted, run its idle-time work and gone quiet
+ * on the network, like a dashboard a user has had open for a while. Nuxt UI's
+ * Toaster loads its Toast chunk from an idle callback after mount, and a lazy
+ * chunk that fails to load makes Nuxt reload the page right away
+ * (`emitRouteChunkError: 'automatic-immediate'`). Cutting the network before
+ * that load finished would make the app reload itself on top of the test's own
+ * navigation, which then fails with net::ERR_ABORTED.
+ */
+async function waitForDashboardSettled(page: Page): Promise<void> {
+  await expect(page.locator('aside h1:has-text("Agentor")')).toBeVisible();
+  // Idle callbacks run in the order they were requested, so once this one has
+  // run, the Toaster's (requested on mount) has started its import.
+  await page.evaluate(
+    () => new Promise<void>((resolve) => requestIdleCallback(() => resolve(), { timeout: 5_000 })),
+  );
+  await page.waitForLoadState('networkidle');
+}
+
 test.describe('Progressive Web App', () => {
   test('web manifest describes an installable standalone app with maskable icons', async ({ request }) => {
     const res = await request.get('/site.webmanifest');
@@ -55,8 +74,9 @@ test.describe('Progressive Web App', () => {
     expect(manifest.scope).toBe('/');
     expect(manifest.start_url).toBe('/');
     expect(manifest.display).toBe('standalone');
-    expect(manifest.background_color).toBe('#030712');
-    expect(manifest.theme_color).toBe('#030712');
+    // The dark page background (the terminal's #0d1117).
+    expect(manifest.background_color).toBe('#0d1117');
+    expect(manifest.theme_color).toBe('#0d1117');
 
     const icons = manifest.icons as ManifestIcon[];
     for (const purpose of ['any', 'maskable']) {
@@ -90,6 +110,9 @@ test.describe('Progressive Web App', () => {
       expect(offline.headers()['cache-control']).toContain('no-cache');
       const html = await offline.text();
       expect(html).toContain('Retry');
+      // Dark by default, in the app's dark background colour.
+      expect(html).toContain('#0d1117');
+      expect(html).not.toContain('#030712');
       // Self-contained: it is shown exactly when the server is unreachable.
       const references = [...html.matchAll(/\s(?:src|href)\s*=\s*["']([^"']*)["']/gi)].map((m) => m[1]);
       expect(references.filter((ref) => /^(?:https?:)?\/\//i.test(ref))).toEqual([]);
@@ -106,6 +129,8 @@ test.describe('Progressive Web App', () => {
     await openControlledDashboard(page);
     expect(await page.evaluate(async () => (await navigator.serviceWorker.ready).scope === `${location.origin}/`)).toBe(true);
     expect(await page.evaluate(async () => !!(await caches.match('/offline.html')))).toBe(true);
+    // The current cache version holds it; older agentor-* caches are deleted on activate.
+    expect(await page.evaluate(async () => (await caches.keys()).filter((k) => k.startsWith('agentor-')))).toEqual(['agentor-offline-v2']);
   });
 
   test('page navigations go through the worker while API requests bypass it', async ({ page }) => {
@@ -118,6 +143,7 @@ test.describe('Progressive Web App', () => {
 
   test('shows the offline page while unreachable and recovers on its own', async ({ page, context }) => {
     await openControlledDashboard(page);
+    await waitForDashboardSettled(page);
     // The worker's own fetch of the page must fail like a dropped connection.
     // Offline emulation alone does not reliably reach the worker's requests in
     // every Chromium build; context routes do (Playwright routes service-worker
@@ -130,10 +156,18 @@ test.describe('Progressive Web App', () => {
     await expect(page.getByRole('heading', { name: 'Agentor is unreachable' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
 
-    // Back online: the page's own health polling reloads into the dashboard.
+    // Back online: the offline page reloads into the dashboard, exactly once
+    // (its `online` handler and health check share one reload, and the
+    // dashboard does not reload itself again).
+    let documentLoads = 0;
+    const countLoad = () => { documentLoads += 1; };
+    page.on('domcontentloaded', countLoad);
     await context.unroute(isDashboardDocument, dropConnection);
     await context.setOffline(false);
     await expect(page.locator('aside h1:has-text("Agentor")')).toBeVisible({ timeout: 15_000 });
+    await page.waitForLoadState('networkidle');
+    page.off('domcontentloaded', countLoad);
+    expect(documentLoads).toBe(1);
   });
 
   test('an unreachable session check shows the offline page instead of the login form', async ({ page, context }) => {
@@ -159,8 +193,17 @@ test.describe('Progressive Web App', () => {
     await themeButtons.nth(1).click(); // White
     await expect(themeColor).toHaveAttribute('content', '#f9fafb');
     await themeButtons.nth(2).click(); // Dark
-    await expect(themeColor).toHaveAttribute('content', '#030712');
+    await expect(themeColor).toHaveAttribute('content', '#0d1117');
     await expect(themeColor).toHaveCount(1);
+  });
+
+  test('the launch screen in the page shell uses the dark app background', async ({ request }) => {
+    const res = await request.get('/');
+    expect(res.status()).toBe(200);
+    const html = await res.text();
+    // Shown until the SPA mounts (bridges the installed app's splash screen).
+    expect(html).toContain('#0d1117');
+    expect(html).not.toContain('#030712');
   });
 
   test('offers an Install app button once the browser allows installing', async ({ page }) => {

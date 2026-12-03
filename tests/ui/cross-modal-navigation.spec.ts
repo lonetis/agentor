@@ -1,120 +1,62 @@
-import { test, expect } from '@playwright/test';
-import { goToDashboard, openCreateWorkerModal } from '../helpers/ui-helpers';
+import { test, expect, type Locator, type Page } from '@playwright/test';
+import { goToDashboard } from '../helpers/ui-helpers';
 
-test.describe('Cross-Modal Navigation from Create Worker Modal', () => {
+// The New Worker modal links to the modals that manage what it references:
+// "Manage" next to Environment opens Environments, "Manage SSH keys" (or
+// "Add an SSH key" without keys) opens Account settings on the SSH section.
+// The New Worker modal closes first and keeps its unsent draft.
 
-  test('clicking Manage next to Environment opens Environments Modal', async ({ page }) => {
+async function openNewWorker(page: Page): Promise<Locator> {
+  await page.getByRole('button', { name: 'New Worker', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'New Worker' });
+  await expect(dialog).toBeVisible({ timeout: 10_000 });
+  return dialog;
+}
+
+test.describe('Cross-modal navigation from New Worker', () => {
+  test.beforeEach(async ({ page }) => {
     await goToDashboard(page);
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
-
-    // The first Manage button is for Environments
-    const manageButtons = dialog.locator('button:has-text("Manage")');
-    await manageButtons.first().click();
-
-    // After a delay (350ms setTimeout in index.vue), the Environments Modal should open
-    // The same dialog locator will find the new modal
-    await expect(dialog.locator('h2')).toHaveText('Environments', { timeout: 10_000 });
   });
 
-  test('clicking Manage next to Init Script opens Init Scripts Modal', async ({ page }) => {
-    await goToDashboard(page);
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
+  test('Manage next to Environment closes New Worker and opens Environments', async ({ page }) => {
+    const newWorker = await openNewWorker(page);
+    await newWorker.getByRole('button', { name: 'Manage', exact: true }).click();
 
-    // The second Manage button is for Init Scripts
-    const manageButtons = dialog.locator('button:has-text("Manage")');
-    await manageButtons.nth(1).click();
-
-    // After a delay, the Init Scripts Modal should open
-    await expect(dialog.locator('h2')).toHaveText('Init Scripts', { timeout: 10_000 });
+    const environments = page.getByRole('dialog', { name: 'Environments' });
+    await expect(environments).toBeVisible({ timeout: 10_000 });
+    await expect(newWorker).toBeHidden();
+    await expect(environments.getByTestId('environment-row').first()).toBeVisible();
   });
 
-  test('Create Worker Modal closes when Manage (Environments) is clicked', async ({ page }) => {
-    await goToDashboard(page);
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
+  test('after closing Environments, New Worker reopens with its unsent draft', async ({ page }) => {
+    const draftName = `draft-${Date.now()}`;
+    let newWorker = await openNewWorker(page);
+    await newWorker.getByRole('textbox', { name: 'Display name', exact: true }).fill(draftName);
+    await newWorker.getByRole('textbox', { name: 'Init script', exact: true }).fill('echo kept');
+    await newWorker.getByRole('button', { name: 'Manage', exact: true }).click();
 
-    // Click the first Manage button (Environments)
-    const manageButtons = dialog.locator('button:has-text("Manage")');
-    await manageButtons.first().click();
+    const environments = page.getByRole('dialog', { name: 'Environments' });
+    await expect(environments).toBeVisible({ timeout: 10_000 });
+    await environments.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(environments).toBeHidden({ timeout: 10_000 });
 
-    // Wait for the transition — the dialog h2 should switch away from "New Worker"
-    await page.waitForTimeout(500);
-
-    // If a dialog is visible, it should NOT be the Create Worker modal
-    const visibleDialog = page.locator('[role="dialog"]');
-    if (await visibleDialog.isVisible()) {
-      const title = await visibleDialog.locator('h2').textContent();
-      expect(title).not.toBe('New Worker');
-    }
+    newWorker = await openNewWorker(page);
+    await expect(newWorker.getByRole('textbox', { name: 'Display name', exact: true })).toHaveValue(draftName);
+    await expect(newWorker.getByRole('textbox', { name: 'Init script', exact: true })).toHaveValue('echo kept');
   });
 
-  test('Create Worker Modal closes when Manage (Init Scripts) is clicked', async ({ page }) => {
-    await goToDashboard(page);
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
+  test('the SSH key picker opens Account settings on the SSH section', async ({ page }) => {
+    const newWorker = await openNewWorker(page);
+    const picker = newWorker.getByTestId('ssh-key-picker');
+    // "Add an SSH key" without keys, "Manage SSH keys" below the key list.
+    const manage = picker.getByRole('button', { name: /^(Manage SSH keys|Add an SSH key)$/ });
+    await expect(manage).toBeVisible({ timeout: 10_000 });
+    await manage.click();
 
-    // Click the second Manage button (Init Scripts)
-    const manageButtons = dialog.locator('button:has-text("Manage")');
-    await manageButtons.nth(1).click();
-
-    // Wait for the transition
-    await page.waitForTimeout(500);
-
-    // If a dialog is visible, it should NOT be the Create Worker modal
-    const visibleDialog = page.locator('[role="dialog"]');
-    if (await visibleDialog.isVisible()) {
-      const title = await visibleDialog.locator('h2').textContent();
-      expect(title).not.toBe('New Worker');
-    }
-  });
-
-  test('after closing Environments Modal, Create Worker Modal can be re-opened', async ({ page }) => {
-    await goToDashboard(page);
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
-
-    // Click Manage (Environments) to navigate away
-    const manageButtons = dialog.locator('button:has-text("Manage")');
-    await manageButtons.first().click();
-
-    // Wait for Environments Modal to appear
-    await expect(dialog.locator('h2')).toHaveText('Environments', { timeout: 10_000 });
-
-    // Close the Environments Modal
-    await dialog.locator('button:has-text("Close")').click();
-    await page.waitForTimeout(500);
-
-    // Re-open the Create Worker Modal
-    await openCreateWorkerModal(page);
-    await expect(page.locator('[role="dialog"]').locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
-  });
-
-  test('after closing Init Scripts Modal, Create Worker Modal can be re-opened', async ({ page }) => {
-    await goToDashboard(page);
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
-
-    // Click Manage (Init Scripts) to navigate away
-    const manageButtons = dialog.locator('button:has-text("Manage")');
-    await manageButtons.nth(1).click();
-
-    // Wait for Init Scripts Modal to appear
-    await expect(dialog.locator('h2')).toHaveText('Init Scripts', { timeout: 10_000 });
-
-    // Close the Init Scripts Modal
-    await dialog.locator('button:has-text("Close")').click();
-    await page.waitForTimeout(500);
-
-    // Re-open the Create Worker Modal
-    await openCreateWorkerModal(page);
-    await expect(page.locator('[role="dialog"]').locator('h2')).toHaveText('New Worker', { timeout: 10_000 });
+    const account = page.getByRole('dialog', { name: 'Account settings' });
+    await expect(account).toBeVisible({ timeout: 10_000 });
+    await expect(newWorker).toBeHidden();
+    await expect(account.getByRole('tab', { name: 'SSH', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(account.getByTestId('ssh-keys-section')).toBeVisible();
   });
 });

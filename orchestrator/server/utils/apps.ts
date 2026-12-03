@@ -17,6 +17,7 @@ export interface AppType {
   description: string;
   ports: AppPort[];
   maxInstances: number;
+  /** Path of the app's manage.sh relative to /opt/agentor/apps/ in the worker (worker/agentor/apps/ in the repo). */
   manageScript: string;
   /** Only one instance can run at a time and its id is fixed to `id`. */
   singleton?: boolean;
@@ -69,7 +70,7 @@ export const APP_REGISTRY: Record<string, AppType> = {
   ssh: {
     id: 'ssh',
     displayName: 'SSH Server',
-    description: 'OpenSSH server with public-key auth — uses your public key from Account → SSH Access',
+    description: 'OpenSSH server with public-key auth — uses your public key from Account → SSH (Your public key)',
     ports: [
       {
         id: 'ssh',

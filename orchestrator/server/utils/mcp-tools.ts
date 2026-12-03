@@ -2,8 +2,11 @@ import { OpenAPIToolGenerator, buildHttpRequest, toSdkTool } from 'mcp-from-open
 import type { McpOpenAPITool } from 'mcp-from-openapi';
 import { fromJsonSchema } from '@modelcontextprotocol/server';
 import type { CallToolResult, JsonSchemaType, McpServer, StandardSchemaWithJSON } from '@modelcontextprotocol/server';
+import type { IncomingMessage } from 'node:http';
 import type { AuthContext } from './auth-helpers';
 import { INTERNAL_AUTH_HEADER, issueInternalAuthToken } from './internal-auth';
+import { workerMayCall } from './worker-policy';
+import { loopbackRequest } from './loopback';
 
 /**
  * OpenAPI → MCP tool bridge.
@@ -26,12 +29,15 @@ import { INTERNAL_AUTH_HEADER, issueInternalAuthToken } from './internal-auth';
 const OPENAPI_SPEC_PATH = '/api/docs/openapi.json';
 
 /** The orchestrator's own listener. Tool calls go through real loopback HTTP
- * rather than Nitro's `localFetch`, whose mock response buffers the whole body
- * with a copy per chunk — a large workspace download would stall the event
- * loop before any size limit could apply. */
+ * (`loopbackRequest`, node:http — no 300 s fetch timeouts) rather than Nitro's
+ * `localFetch`, whose mock response buffers the whole body with a copy per
+ * chunk — a large workspace download would stall the event loop before any
+ * size limit could apply. */
 export const LOCAL_ORIGIN = `http://127.0.0.1:${process.env.NITRO_PORT || process.env.PORT || 3000}`;
 
-/** Tags whose routes are never exposed: worker-internal (source-IP auth),
+/** Tags whose routes are never exposed: worker-internal (source-IP auth — a
+ * loopback re-dispatch would never resolve to a worker; this also keeps the
+ * worker platform proxy and the worker MCP endpoint from becoming tools),
  * first-run setup, the unauthenticated health probe, and the browser-only
  * proxy / WebSocket routes. */
 const EXCLUDED_TAGS = ['Worker Self', 'Setup', 'Health', 'Internal'];
@@ -111,8 +117,13 @@ function errorResult(text: string): CallToolResult {
   return { isError: true, content: [{ type: 'text', text }] };
 }
 
-function mediaType(res: Response): string {
-  return (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+function header(res: IncomingMessage, name: string): string | undefined {
+  const value = res.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function mediaType(res: IncomingMessage): string {
+  return (header(res, 'content-type') ?? '').split(';')[0]!.trim().toLowerCase();
 }
 
 function isJson(type: string): boolean {
@@ -123,26 +134,25 @@ function isText(type: string): boolean {
   return type.startsWith('text/') || type === 'application/x-pem-file' || type === 'application/x-yaml';
 }
 
-function attachmentName(res: Response): string | undefined {
-  return res.headers.get('content-disposition')?.match(/filename="?([^";]+)"?/)?.[1];
+function attachmentName(res: IncomingMessage): string | undefined {
+  return header(res, 'content-disposition')?.match(/filename="?([^";]+)"?/)?.[1];
 }
 
-/** Reads the body up to `limit` bytes; null (and the stream cancelled) beyond it. */
-async function readBodyCapped(res: Response, limit: number): Promise<Buffer | null> {
-  if (!res.body) return Buffer.alloc(0);
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
+/** Reads the body up to `limit` bytes; null beyond it, with the connection
+ * closed — which makes the route stop producing the rest (a workspace download
+ * ends Docker's archive stream instead of buffering it). */
+async function readBodyCapped(res: IncomingMessage, limit: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return Buffer.concat(chunks);
-    size += value.length;
+  for await (const chunk of res as AsyncIterable<Buffer>) {
+    size += chunk.length;
     if (size > limit) {
-      await reader.cancel();
+      res.destroy();
       return null;
     }
-    chunks.push(value);
+    chunks.push(chunk);
   }
+  return Buffer.concat(chunks);
 }
 
 function errorMessage(body: Buffer, fallback: string): string {
@@ -157,7 +167,9 @@ function errorMessage(body: Buffer, fallback: string): string {
 
 /** Maps the route's HTTP response onto MCP content: JSON/text → text, images →
  * image content, any other binary → an embedded blob resource. */
-async function toToolResult(res: Response, tool: McpOpenAPITool): Promise<CallToolResult> {
+async function toToolResult(res: IncomingMessage, tool: McpOpenAPITool): Promise<CallToolResult> {
+  const status = res.statusCode ?? 0;
+  const ok = status >= 200 && status < 300;
   const type = mediaType(res);
   const body = await readBodyCapped(res, MAX_RESPONSE_BYTES);
   if (!body) {
@@ -166,8 +178,8 @@ async function toToolResult(res: Response, tool: McpOpenAPITool): Promise<CallTo
       + 'Narrow the request (e.g. a sub-path) or inspect the data with exec_command instead.',
     );
   }
-  if (!res.ok) {
-    return errorResult(`HTTP ${res.status}: ${errorMessage(body, res.statusText)}`);
+  if (!ok) {
+    return errorResult(`HTTP ${status}: ${errorMessage(body, res.statusMessage ?? '')}`);
   }
   if (body.length === 0) {
     return { content: [{ type: 'text', text: 'OK' }] };
@@ -197,9 +209,34 @@ async function toToolResult(res: Response, tool: McpOpenAPITool): Promise<CallTo
   };
 }
 
+/** The built request body as bytes for node:http. JSON / text bodies arrive as
+ * strings; `FormData` / `Blob` (multipart operations) are encoded by the WHATWG
+ * body machinery fetch would have used, which also yields the multipart
+ * boundary for `content-type`. */
+async function serializeBody(body: unknown, headers: Record<string, string>): Promise<string | Buffer | undefined> {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === 'string' || Buffer.isBuffer(body)) return body;
+  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (body instanceof Blob || body instanceof FormData || body instanceof URLSearchParams) {
+    const encoded = new Response(body);
+    const type = encoded.headers.get('content-type');
+    if (type && !Object.keys(headers).some((h) => h.toLowerCase() === 'content-type')) headers['content-type'] = type;
+    return Buffer.from(await encoded.arrayBuffer());
+  }
+  return JSON.stringify(body);
+}
+
 /** Executes a generated tool by re-dispatching its HTTP request to the REST
- * route over loopback, authenticated as `auth`. */
-export async function callApiTool(tool: McpOpenAPITool, input: Record<string, unknown>, auth: AuthContext): Promise<CallToolResult> {
+ * route over loopback, authenticated as `auth`. `signal` (the MCP request's
+ * cancellation) aborts the route call. There is deliberately no time limit:
+ * routes bound their own work (e.g. `exec_command`'s `timeoutSeconds`). */
+export async function callApiTool(
+  tool: McpOpenAPITool,
+  input: Record<string, unknown>,
+  auth: AuthContext,
+  signal?: AbortSignal,
+): Promise<CallToolResult> {
   let request;
   try {
     request = buildHttpRequest(tool, input, { baseUrl: LOCAL_ORIGIN });
@@ -207,11 +244,12 @@ export async function callApiTool(tool: McpOpenAPITool, input: Record<string, un
     return errorResult(`Invalid arguments: ${err instanceof Error ? err.message : String(err)}`);
   }
   try {
-    const res = await fetch(request.url, {
+    const headers: Record<string, string> = { ...request.headers, [INTERNAL_AUTH_HEADER]: issueInternalAuthToken(auth) };
+    const res = await loopbackRequest(request.url, {
       method: request.method,
-      headers: { ...request.headers, [INTERNAL_AUTH_HEADER]: issueInternalAuthToken(auth) },
-      body: request.body as BodyInit | undefined,
-      redirect: 'manual',
+      headers,
+      body: await serializeBody(request.body, headers),
+      signal,
     });
     return await toToolResult(res, tool);
   } catch (err) {
@@ -219,12 +257,21 @@ export async function callApiTool(tool: McpOpenAPITool, input: Record<string, un
   }
 }
 
-/** Registers every tool `auth` may use on `server` (admin-only tools are
- * hidden from regular users; the routes enforce the role regardless). */
+/** Whether `auth` may use a tool: admin-only tools are hidden from regular
+ * users, and a worker acting as its owner (worker MCP endpoint) only sees the
+ * tools the worker policy lets it call. The routes enforce both regardless —
+ * this only keeps the tool list honest. */
+export function isToolAvailableTo(apiTool: ApiTool, auth: AuthContext): boolean {
+  if (apiTool.adminOnly && auth.user.role !== 'admin') return false;
+  if (auth.worker && !workerMayCall(apiTool.tool.metadata.method, apiTool.tool.metadata.path, auth.worker.access)) return false;
+  return true;
+}
+
+/** Registers every tool `auth` may use on `server`. */
 export function registerApiTools(server: McpServer, tools: ApiTool[], auth: AuthContext): void {
-  const isAdmin = auth.user.role === 'admin';
-  for (const { tool, name, config, adminOnly } of tools) {
-    if (adminOnly && !isAdmin) continue;
-    server.registerTool(name, config, (input) => callApiTool(tool, input as Record<string, unknown>, auth));
+  for (const apiTool of tools) {
+    if (!isToolAvailableTo(apiTool, auth)) continue;
+    const { tool, name, config } = apiTool;
+    server.registerTool(name, config, (input, ctx) => callApiTool(tool, input as Record<string, unknown>, auth, ctx.mcpReq.signal));
   }
 }

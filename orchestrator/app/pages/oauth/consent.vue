@@ -11,7 +11,7 @@ interface PublicClient {
 
 /** What each OAuth scope lets the application do, in user-facing terms. */
 const SCOPE_DESCRIPTIONS: Record<string, string> = {
-  agentor: 'Full control of your Agentor account: create, run and delete workers, execute commands and read their screens, and manage environments, capabilities, instructions, init scripts, port and domain mappings, account settings and usage. Admins additionally grant user management and system administration.',
+  agentor: 'Full control of your Agentor account: create, run and delete workers, execute commands and read their screens, and manage environments, SSH keys, port and domain mappings, account settings and usage. Admins additionally grant user management and system administration.',
   openid: 'Confirm your identity',
   profile: 'Read your name',
   email: 'Read your email address',
@@ -78,43 +78,43 @@ async function respond(accept: boolean) {
     <div class="w-full max-w-md">
       <div class="text-center mb-8">
         <AppLogo class="block h-16 mx-auto mb-4" />
-        <h1 class="text-3xl font-bold text-gray-900 dark:text-gray-100">Agentor</h1>
-        <p class="text-gray-500 dark:text-gray-400 mt-1">Orchestrator</p>
+        <h1 class="text-2xl font-semibold tracking-tight text-highlighted">Agentor</h1>
+        <p class="mt-1 text-sm text-muted">Orchestrator</p>
       </div>
 
-      <div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800 p-6" data-testid="oauth-consent">
-        <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">
+      <div class="rounded-xl border border-default bg-default p-6 shadow-sm" data-testid="oauth-consent">
+        <h2 class="text-base font-semibold text-highlighted">
           Authorize <span data-testid="oauth-client-name">{{ appName }}</span>
         </h2>
-        <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-          wants to access your Agentor account<template v-if="user"> as <span class="font-medium text-gray-700 dark:text-gray-300">{{ user.email }}</span></template>.
+        <p class="mt-1 text-sm text-muted">
+          wants to access your Agentor account<template v-if="user"> as <span class="font-medium text-default">{{ user.email }}</span></template>.
         </p>
         <a
           v-if="appHomepage"
           :href="appHomepage"
           target="_blank"
           rel="noopener noreferrer"
-          class="mt-1 block text-xs text-primary-600 dark:text-primary-400 truncate"
+          class="mt-1 block truncate text-xs text-primary"
         >{{ appHomepage }}</a>
-        <p v-if="redirectOrigin" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-          Approving sends you back to <span class="font-mono text-gray-700 dark:text-gray-300" data-testid="oauth-redirect-origin">{{ redirectOrigin }}</span>
+        <p v-if="redirectOrigin" class="mt-2 text-xs text-muted">
+          Approving sends you back to <span class="font-mono text-default" data-testid="oauth-redirect-origin">{{ redirectOrigin }}</span>
         </p>
 
-        <ul v-if="scopes.length" class="mt-5 space-y-3" data-testid="oauth-scopes">
+        <ul v-if="scopes.length" class="mt-5 space-y-3 rounded-lg border border-default bg-elevated/40 p-3" data-testid="oauth-scopes">
           <li v-for="scope in scopes" :key="scope" class="flex gap-3 text-sm">
-            <UIcon name="i-lucide-check" class="mt-0.5 size-4 shrink-0 text-green-600 dark:text-green-400" />
+            <UIcon name="i-lucide-check" class="mt-0.5 size-4 shrink-0 text-success" />
             <div>
-              <div class="font-mono text-xs text-gray-500 dark:text-gray-400">{{ scope }}</div>
-              <div class="text-gray-700 dark:text-gray-300">{{ SCOPE_DESCRIPTIONS[scope] ?? scope }}</div>
+              <div class="font-mono text-xs text-muted">{{ scope }}</div>
+              <div class="text-default">{{ SCOPE_DESCRIPTIONS[scope] ?? scope }}</div>
             </div>
           </li>
         </ul>
 
-        <p class="mt-5 text-xs text-gray-500 dark:text-gray-400">
+        <p class="mt-5 text-xs text-muted">
           Only approve applications you trust. You can revoke access at any time from your account settings.
         </p>
 
-        <p v-if="error" role="alert" class="mt-4 text-sm text-red-600 dark:text-red-400" data-testid="oauth-consent-error">{{ error }}</p>
+        <p v-if="error" role="alert" class="mt-4 text-sm text-error" data-testid="oauth-consent-error">{{ error }}</p>
 
         <div class="mt-6 flex gap-3">
           <UButton

@@ -1,4 +1,4 @@
-import type { NetworkMode, RepoConfig, MountConfig, ExposeApis as ExposeApisType } from '../../shared/types';
+import type { RepoConfig, MountConfig } from '../../shared/types';
 
 export type {
   RepoConfig,
@@ -17,6 +17,9 @@ export type {
   ContainerStatus,
   CreateContainerRequest,
   UpdateContainerSettingsRequest,
+  ReorderContainersRequest,
+  EnvironmentInfo,
+  PlatformAccess,
   ImageUpdateInfo,
   UpdatableImage,
   UpdateStatus,
@@ -29,19 +32,40 @@ export type {
   WorkerMetrics,
   WorkerMetricsStatus,
   ExposeApis,
-  CapabilityInfo,
-  InstructionInfo,
   CredentialInfo,
-  InitScriptInfo,
+  SshKeyInfo,
+  CreateSshKeyRequest,
   LogLevel,
   LogSource,
   LogEntry,
 } from '../../shared/types';
 
-// Client-local API view types. PortMapping, DomainMapping, and EnvironmentInfo
-// below are defined here (not re-exported from shared/types) and must be kept in
-// field-parity with their server-side counterparts by hand until they are
-// consolidated into shared/types.
+/** The editable worker configuration shared by the New Worker and Worker
+ * Settings forms (`WorkerConfigForm.vue`). Empty strings / empty lists mean
+ * "not set"; the modals turn the draft into a create body or a PATCH. */
+export interface WorkerConfigDraft {
+  displayName: string;
+  environmentId: string;
+  repos: RepoConfig[];
+  mounts: MountConfig[];
+  setupScript: string;
+  initScript: string;
+  sshKeyIds: string[];
+  gitSigningKeyId: string | null;
+}
+
+/** The blocks `WorkerConfigForm` can render (Worker Settings shows them on tabs). */
+export type WorkerConfigSection = 'general' | 'repos' | 'mounts' | 'scripts' | 'ssh';
+
+/** How a worker setting takes effect (the badges in Worker Settings):
+ * `live` = applied at once, `start` = on the next container start,
+ * `rebuild` = only after a rebuild. */
+export type WorkerSettingTier = 'live' | 'start' | 'rebuild';
+
+// Client-local API view types. PortMapping and DomainMapping below are defined
+// here (not re-exported from shared/types) and must be kept in field-parity with
+// their server-side counterparts by hand until they are consolidated into
+// shared/types. (EnvironmentInfo now lives in shared/types.)
 
 export interface AppTypeInfo {
   id: string;
@@ -113,28 +137,6 @@ export interface DomainMapperStatus {
   dashboardUrl?: string;
 }
 
-export interface EnvironmentInfo {
-  id: string;
-  name: string;
-  cpuLimit: number;
-  memoryLimit: string;
-  networkMode: NetworkMode;
-  allowedDomains: string[];
-  includePackageManagerDomains: boolean;
-  dockerEnabled: boolean;
-  envVars: string;
-  setupScript: string;
-  exposeApis: ExposeApisType;
-  /** null = all git providers, [] = none; absent on environments saved before
-   * the setting existed (= all). */
-  enabledGitProviderIds?: string[] | null;
-  enabledCapabilityIds: string[] | null;
-  enabledInstructionIds: string[] | null;
-  builtIn: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
 /** A system environment variable the orchestrator/entrypoint injects into every
  * worker (from `GET /api/worker-env-vars`). Always present and non-secret, so it
  * carries a human-readable description instead of a configured/not-set flag. */
@@ -160,7 +162,13 @@ export interface ArchivedWorker {
   environmentId?: string;
   repos?: RepoConfig[];
   mounts?: MountConfig[];
+  setupScript?: string;
   initScript?: string;
+  sshKeyIds?: string[];
+  gitSigningKeyId?: string | null;
+  sortOrder?: number;
+  pendingRebuild?: boolean;
+  importedImage?: string;
 }
 
 export type TabType = 'terminal' | 'desktop' | 'apps' | 'editor' | 'logs';

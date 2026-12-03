@@ -1,6 +1,17 @@
 import { test, expect, Page } from '@playwright/test';
-import { goToDashboard, collapseSidebar, expandSidebar, selectSidebarTab, findButtonByTooltip } from '../helpers/ui-helpers';
+import {
+  goToDashboard,
+  collapseSidebar,
+  expandSidebar,
+  openSidebarTab,
+  sidebarTab,
+  workerCard,
+  chooseWorkerMenuItem,
+  confirmDialog,
+  type SidebarTabId,
+} from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { ApiClient } from '../helpers/api-client';
 
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
 const STORAGE_KEY = 'agentor-ui-state';
@@ -39,12 +50,30 @@ async function freshStart(page: Page, seeds?: Record<string, string>): Promise<v
 /** Build a full seeded UiState JSON string with overrides */
 function buildSeededState(overrides: Record<string, unknown> = {}): string {
   const base = {
-    sidebar: { width: 320, collapsed: false, activeTab: 'workers', panels: { archived: true, portMappings: false, domainMappings: false, usage: false, images: false, settings: false } },
+    sidebar: { width: 320, collapsed: false, activeTab: 'workers', workerFilter: 'all', archivedCollapsed: true },
     panes: { rootNode: null, focusedNodeId: null },
     tmux: { activeWindows: {} },
     ...overrides,
   };
   return JSON.stringify(base);
+}
+
+/** Build the sidebar part of a seeded state. */
+function seededSidebar(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { width: 320, collapsed: false, activeTab: 'workers', workerFilter: 'all', archivedCollapsed: true, ...overrides };
+}
+
+/** Click a worker card's Terminal button once the worker is running. */
+async function openTerminalFromCard(page: Page, name: string): Promise<void> {
+  const card = workerCard(page, name);
+  await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+  await card.getByRole('button', { name: 'Terminal', exact: true }).click();
+  await expect(page.locator('.xterm').first()).toBeVisible({ timeout: 15_000 });
+}
+
+/** Switch the sidebar tab by id. */
+async function selectTab(page: Page, id: SidebarTabId): Promise<void> {
+  await openSidebarTab(page, id);
 }
 
 /** Wait for debounced write (500ms) + margin */
@@ -69,6 +98,10 @@ test.describe('UI State Persistence', () => {
       expect(sidebar.width).toBe(320);
       expect(sidebar.collapsed).toBe(false);
       expect(sidebar.activeTab).toBe('workers');
+      expect(sidebar.workerFilter).toBe('all');
+      expect(sidebar.archivedCollapsed).toBe(true);
+      // The per-section panel flags of earlier versions are gone.
+      expect(sidebar).not.toHaveProperty('panels');
 
       const panes = state!.panes as Record<string, unknown>;
       expect(panes.rootNode).toBeNull();
@@ -76,11 +109,41 @@ test.describe('UI State Persistence', () => {
 
       const tmux = state!.tmux as Record<string, unknown>;
       expect(tmux.activeWindows).toEqual({});
+
+      expect(state!.terminal).toEqual({ fontSize: null, toolbar: 'auto' });
+    });
+
+    test('an invalid worker filter falls back to all', async ({ page }) => {
+      await freshStart(page, {
+        [STORAGE_KEY]: buildSeededState({ sidebar: seededSidebar({ workerFilter: 'bogus', archivedCollapsed: 'nope' }) }),
+      });
+      await waitForWrite(page);
+
+      const sidebar = (await getUiState(page))!.sidebar as Record<string, unknown>;
+      expect(sidebar.workerFilter).toBe('all');
+      expect(sidebar.archivedCollapsed).toBe(true);
+    });
+
+    test('a state from an earlier version (panels, no filter) loads with the new defaults', async ({ page }) => {
+      await freshStart(page, {
+        [STORAGE_KEY]: JSON.stringify({
+          version: 1,
+          sidebar: { width: 380, collapsed: false, activeTab: 'domains', panels: { archived: false, portMappings: true } },
+        }),
+      });
+      await waitForWrite(page);
+
+      const sidebar = (await getUiState(page))!.sidebar as Record<string, unknown>;
+      expect(sidebar.width).toBe(380);
+      expect(sidebar.workerFilter).toBe('all');
+      expect(sidebar.archivedCollapsed).toBe(true);
+      // The stored legacy tab id shows its new home.
+      await expect(sidebarTab(page, 'mappings')).toHaveAttribute('aria-current', 'true');
     });
 
     test('width is clamped to min 200 when loading', async ({ page }) => {
       await freshStart(page, {
-        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 50, collapsed: false, activeTab: 'workers', panels: { archived: true, portMappings: false, domainMappings: false, usage: false, images: false, settings: false } } }),
+        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 50, collapsed: false, activeTab: 'workers', workerFilter: 'all', archivedCollapsed: true } }),
       });
       await waitForWrite(page);
 
@@ -90,7 +153,7 @@ test.describe('UI State Persistence', () => {
 
     test('width is clamped to max 3000 when loading', async ({ page }) => {
       await freshStart(page, {
-        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 5000, collapsed: false, activeTab: 'workers', panels: { archived: true, portMappings: false, domainMappings: false, usage: false, images: false, settings: false } } }),
+        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 5000, collapsed: false, activeTab: 'workers', workerFilter: 'all', archivedCollapsed: true } }),
       });
       await waitForWrite(page);
 
@@ -104,7 +167,7 @@ test.describe('UI State Persistence', () => {
 
     test('rendered width is clamped to 90% of viewport while the stored width is kept', async ({ page }) => {
       await freshStart(page, {
-        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 2500, collapsed: false, activeTab: 'workers', panels: { archived: true, portMappings: false, domainMappings: false, usage: false, images: false, settings: false } } }),
+        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 2500, collapsed: false, activeTab: 'workers', workerFilter: 'all', archivedCollapsed: true } }),
       });
       await waitForWrite(page);
 
@@ -159,7 +222,7 @@ test.describe('UI State Persistence', () => {
   test.describe('Sidebar Width Persistence', () => {
     test('seeded width persists across reload', async ({ page }) => {
       await freshStart(page, {
-        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 450, collapsed: false, activeTab: 'workers', panels: { archived: true, portMappings: false, domainMappings: false, usage: false, images: false, settings: false } } }),
+        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 450, collapsed: false, activeTab: 'workers', workerFilter: 'all', archivedCollapsed: true } }),
       });
 
       const state = await getUiState(page);
@@ -285,7 +348,7 @@ test.describe('UI State Persistence', () => {
       await freshStart(page);
 
       // Switch to Usage tab
-      await selectSidebarTab(page, 'Usage');
+      await selectTab(page, 'usage');
       await waitForWrite(page);
 
       const state = await getUiState(page);
@@ -302,7 +365,7 @@ test.describe('UI State Persistence', () => {
     test('System tab persists across reload', async ({ page }) => {
       await freshStart(page);
 
-      await selectSidebarTab(page, 'System');
+      await selectTab(page, 'system');
       await waitForWrite(page);
 
       await page.reload({ waitUntil: 'networkidle' });
@@ -312,17 +375,18 @@ test.describe('UI State Persistence', () => {
       expect((state!.sidebar as Record<string, unknown>).activeTab).toBe('system');
     });
 
-    test('Ports tab persists across reload', async ({ page }) => {
+    test('Mappings tab persists across reload', async ({ page }) => {
       await freshStart(page);
 
-      await selectSidebarTab(page, 'Ports');
+      await selectTab(page, 'mappings');
       await waitForWrite(page);
 
       await page.reload({ waitUntil: 'networkidle' });
       await page.waitForSelector('text=Agentor', { timeout: 10_000 });
 
-      const activeTab = page.locator('aside .sidebar-tab-active');
-      await expect(activeTab).toContainText('Ports');
+      await expect(sidebarTab(page, 'mappings')).toHaveAttribute('aria-current', 'true');
+      const state = await getUiState(page);
+      expect((state!.sidebar as Record<string, unknown>).activeTab).toBe('mappings');
     });
 
     test('switching tabs updates persisted state', async ({ page }) => {
@@ -333,21 +397,21 @@ test.describe('UI State Persistence', () => {
       expect((state!.sidebar as Record<string, unknown>).activeTab).toBe('workers');
 
       // Switch to System
-      await selectSidebarTab(page, 'System');
+      await selectTab(page, 'system');
       await waitForWrite(page);
 
       state = await getUiState(page);
       expect((state!.sidebar as Record<string, unknown>).activeTab).toBe('system');
 
       // Switch to Usage
-      await selectSidebarTab(page, 'Usage');
+      await selectTab(page, 'usage');
       await waitForWrite(page);
 
       state = await getUiState(page);
       expect((state!.sidebar as Record<string, unknown>).activeTab).toBe('usage');
 
       // Switch back to Workers
-      await selectSidebarTab(page, 'Workers');
+      await selectTab(page, 'workers');
       await waitForWrite(page);
 
       state = await getUiState(page);
@@ -356,12 +420,13 @@ test.describe('UI State Persistence', () => {
 
     test('seeded activeTab is restored on load', async ({ page }) => {
       await freshStart(page, {
-        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 320, collapsed: false, activeTab: 'system', panels: { archived: true, portMappings: false, domainMappings: false, usage: false, images: false, settings: false } } }),
+        [STORAGE_KEY]: buildSeededState({ sidebar: { width: 320, collapsed: false, activeTab: 'system', workerFilter: 'all', archivedCollapsed: true } }),
       });
 
       // Verify persisted state was restored
       const state = await getUiState(page);
       expect((state!.sidebar as Record<string, unknown>).activeTab).toBe('system');
+      await expect(sidebarTab(page, 'system')).toHaveAttribute('aria-current', 'true');
     });
   });
 
@@ -386,13 +451,7 @@ test.describe('UI State Persistence', () => {
     test('single terminal tab persists across reload', async ({ page }) => {
       await freshStart(page);
 
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      // Open terminal
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
+      await openTerminalFromCard(page, displayName);
 
       await waitForWrite(page);
 
@@ -414,13 +473,7 @@ test.describe('UI State Persistence', () => {
     test('focusedNodeId is restored after reload', async ({ page }) => {
       await freshStart(page);
 
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      // Open terminal
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
+      await openTerminalFromCard(page, displayName);
 
       await waitForWrite(page);
 
@@ -443,13 +496,7 @@ test.describe('UI State Persistence', () => {
     test('node IDs do not collide after restore (rehydration)', async ({ page }) => {
       await freshStart(page);
 
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      // Open terminal
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
+      await openTerminalFromCard(page, displayName);
 
       await waitForWrite(page);
 
@@ -463,13 +510,10 @@ test.describe('UI State Persistence', () => {
       await page.waitForSelector('text=Agentor', { timeout: 10_000 });
       await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
 
-      // Now open desktop tab (creates a new node)
-      // Click the desktop button (second icon button on the card)
-      const card2 = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card2.locator('text=running')).toBeVisible({ timeout: 15_000 });
-      const desktopButtons = card2.locator('button');
-      // Desktop is typically the second button
-      await desktopButtons.nth(1).click();
+      // Now open a desktop tab (lands in the same, restored group)
+      const card2 = workerCard(page, displayName);
+      await expect(card2).toHaveAttribute('data-status', 'running', { timeout: 15_000 });
+      await card2.getByRole('button', { name: 'Desktop', exact: true }).click();
       await page.waitForTimeout(1000);
 
       await waitForWrite(page);
@@ -479,35 +523,30 @@ test.describe('UI State Persistence', () => {
       const state2 = await getUiState(page);
       const rootNode2 = (state2!.panes as Record<string, unknown>).rootNode as Record<string, unknown>;
       expect(rootNode2).not.toBeNull();
-      // The old node ID should still be present (restored), and tabs should include both
+      // The restored node is reused (no collision), and holds both tabs
+      expect(rootNode2.id).toBe(nodeId1);
       const tabs = rootNode2.tabs as Array<Record<string, unknown>>;
-      expect(tabs.length).toBe(2);
+      expect(tabs.map((t) => t.type)).toEqual(['terminal', 'desktop']);
     });
 
     test('container removal clears persisted pane tabs', async ({ page }) => {
       await freshStart(page);
 
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
-
+      await openTerminalFromCard(page, displayName);
       await waitForWrite(page);
 
       let state = await getUiState(page);
       expect((state!.panes as Record<string, unknown>).rootNode).not.toBeNull();
 
-      // Remove via UI
-      page.once('dialog', (dialog) => dialog.accept());
-      const removeBtn = await findButtonByTooltip(card, page, 'Remove');
-      await removeBtn.click();
+      // Remove via the card menu + confirm dialog
+      await chooseWorkerMenuItem(page, displayName, 'Remove');
+      await confirmDialog(page, 'Remove');
 
-      await page.waitForTimeout(3000);
-
-      state = await getUiState(page);
-      expect((state!.panes as Record<string, unknown>).rootNode).toBeNull();
+      await expect(workerCard(page, displayName)).toHaveCount(0, { timeout: 30_000 });
+      await expect.poll(async () => {
+        state = await getUiState(page);
+        return (state!.panes as Record<string, unknown>).rootNode;
+      }, { timeout: 10_000 }).toBeNull();
     });
   });
 
@@ -525,148 +564,72 @@ test.describe('UI State Persistence', () => {
       await cleanupWorker(request, containerId);
     });
 
+    async function savedWindow(page: Page): Promise<number | undefined> {
+      const state = await getUiState(page);
+      return ((state!.tmux as Record<string, unknown>).activeWindows as Record<string, number>)[containerId];
+    }
+
     test('default active window is persisted', async ({ page }) => {
       await freshStart(page);
-
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      // Open terminal
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
-
+      await openTerminalFromCard(page, displayName);
+      await expect(page.locator('.tmux-tab.active')).toContainText('main', { timeout: 15_000 });
       await waitForWrite(page);
 
-      const state = await getUiState(page);
-      const tmux = state!.tmux as Record<string, unknown>;
-      const activeWindows = tmux.activeWindows as Record<string, number>;
-      expect(Object.keys(activeWindows).length).toBeGreaterThan(0);
-      // The default window index should be a number (0 for the first window)
-      const windowIndex = Object.values(activeWindows)[0];
-      expect(typeof windowIndex).toBe('number');
+      // Window 0 ("main") is active on first open.
+      await expect.poll(() => savedWindow(page)).toBe(0);
     });
 
-    test('creating a new tmux window persists the new active window', async ({ page }) => {
+    test('creating a new tmux window persists the new active window', async ({ page, request }) => {
       await freshStart(page);
+      await openTerminalFromCard(page, displayName);
+      await expect(page.locator('.tmux-tab.active')).toContainText('main', { timeout: 15_000 });
 
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      // Open terminal
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
-
-      // Wait for tmux tab bar to appear
-      await page.waitForTimeout(1000);
-
-      // Find and click the "+" button to create a new tmux window
-      // Type a name in the input field first
-      const tabBar = page.locator('main');
-      const newTabInput = tabBar.locator('input[placeholder]').first();
-      if (await newTabInput.isVisible()) {
-        await newTabInput.fill('test-tab');
-      }
-      const plusBtn = tabBar.locator('button:has-text("+")').first();
-      if (await plusBtn.isVisible()) {
-        await plusBtn.click();
-        await page.waitForTimeout(1000);
-      }
-
+      await page.locator('.tmux-create-field').fill('persist-new');
+      await page.locator('.tmux-create-btn').click();
+      await expect(page.locator('.tmux-tab.active')).toContainText('persist-new', { timeout: 15_000 });
       await waitForWrite(page);
 
-      const state = await getUiState(page);
-      const tmux = state!.tmux as Record<string, unknown>;
-      const activeWindows = tmux.activeWindows as Record<string, number>;
-      // Should have an entry for this container
-      const savedWindow = activeWindows[containerId];
-      expect(savedWindow).toBeDefined();
+      const { body: windows } = await new ApiClient(request).listPanes(containerId);
+      const created = (windows as { index: number; name: string }[]).find((w) => w.name === 'persist-new');
+      expect(created).toBeTruthy();
+      await expect.poll(() => savedWindow(page)).toBe(created!.index);
     });
 
     test('switching tmux window persists the new selection', async ({ page }) => {
       await freshStart(page);
+      await openTerminalFromCard(page, displayName);
+      // localStorage was cleared: the first window is active.
+      await expect(page.locator('.tmux-tab.active')).toContainText('main', { timeout: 15_000 });
 
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      // Open terminal
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm')).toBeVisible({ timeout: 15_000 });
-
-      // Wait for tmux tabs to load
-      await page.waitForTimeout(2000);
-
-      // Check current persisted state
+      await page.locator('.tmux-tab').filter({ hasText: 'persist-new' }).click();
+      await expect(page.locator('.tmux-tab.active')).toContainText('persist-new');
       await waitForWrite(page);
-      const stateBefore = await getUiState(page);
-      const tmuxBefore = stateBefore!.tmux as Record<string, unknown>;
-      const windowsBefore = tmuxBefore.activeWindows as Record<string, string>;
-      const firstWindow = windowsBefore[containerId];
+      await expect.poll(() => savedWindow(page)).toBeGreaterThan(0);
 
-      // Look for another tmux tab to click (if there are multiple)
-      // The inner tab bar contains tmux window tabs
-      const tmuxTabs = page.locator('main button').filter({ hasText: /^(?!.*\+)/ });
-      const tabCount = await tmuxTabs.count();
-
-      if (tabCount > 1) {
-        // Click a different tab
-        for (let i = 0; i < tabCount; i++) {
-          const tabText = await tmuxTabs.nth(i).textContent();
-          if (tabText && tabText.trim() !== firstWindow) {
-            await tmuxTabs.nth(i).click();
-            await page.waitForTimeout(500);
-            break;
-          }
-        }
-
-        await waitForWrite(page);
-
-        const stateAfter = await getUiState(page);
-        const tmuxAfter = stateAfter!.tmux as Record<string, unknown>;
-        const windowsAfter = tmuxAfter.activeWindows as Record<string, number>;
-        // The persisted window should have changed
-        expect(windowsAfter[containerId]).toBeDefined();
-      }
-      // If only one tab, the test passes trivially (nothing to switch to)
+      await page.locator('.tmux-tab').filter({ hasText: 'main' }).click();
+      await expect(page.locator('.tmux-tab.active')).toContainText('main');
+      await waitForWrite(page);
+      await expect.poll(() => savedWindow(page)).toBe(0);
     });
 
     test('active tmux window is restored when reopening terminal tab', async ({ page }) => {
       await freshStart(page);
-
-      const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-      await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-
-      // Open terminal
-      const buttons = card.locator('button');
-      await buttons.first().click();
-      await expect(page.locator('.xterm').first()).toBeVisible({ timeout: 15_000 });
-
+      await openTerminalFromCard(page, displayName);
+      await page.locator('.tmux-tab').filter({ hasText: 'persist-new' }).click();
+      await expect(page.locator('.tmux-tab.active')).toContainText('persist-new');
       await waitForWrite(page);
+      const window1 = await savedWindow(page);
+      expect(window1).toBeGreaterThan(0);
 
-      // Get the persisted window name
-      const state1 = await getUiState(page);
-      const window1 = ((state1!.tmux as Record<string, unknown>).activeWindows as Record<string, number>)[containerId];
-      expect(window1).toBeDefined();
+      // Close the terminal pane tab, then reopen the terminal from the card.
+      await page.locator('main .pane-tab-bar .tab-item').first().getByRole('button').click();
+      await expect(page.locator('main .pane-tab-bar .tab-item')).toHaveCount(0);
+      await openTerminalFromCard(page, displayName);
 
-      // Close the terminal tab via the X button on the pane tab bar
-      // The close button is opacity-0 until hover, so hover the tab first
-      const paneTab = page.locator('main .pane-tab-close').first();
-      await paneTab.evaluate((el) => (el as HTMLElement).style.opacity = '1');
-      await paneTab.click();
-      await page.waitForTimeout(500);
-
-      // Reopen terminal
-      await buttons.first().click();
-      await expect(page.locator('.xterm').first()).toBeVisible({ timeout: 15_000 });
-
+      // The same tmux window is active again (restored from persisted state).
+      await expect(page.locator('.tmux-tab.active')).toContainText('persist-new', { timeout: 15_000 });
       await waitForWrite(page);
-
-      // The same window should be active (restored from persisted state)
-      const state2 = await getUiState(page);
-      const window2 = ((state2!.tmux as Record<string, unknown>).activeWindows as Record<string, string>)[containerId];
-      expect(window2).toBe(window1);
+      expect(await savedWindow(page)).toBe(window1);
     });
   });
 });

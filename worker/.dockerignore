@@ -1,0 +1,5 @@
+**/.DS_Store
+# Python bytecode caches (e.g. from running py_compile on bin/run-script on the
+# host) must never be copied into /opt/agentor.
+**/__pycache__/
+**/*.pyc

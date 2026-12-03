@@ -1,0 +1,64 @@
+#!/bin/bash
+# rex-as <username> <rex arguments…> — run the rex CLI as a gateway user.
+#
+# The orchestrator drives each user's Rex server with it:
+#   docker exec agentor-rex /opt/agentor/rex-gateway/rex-as alice ls --json
+#   docker exec agentor-rex /opt/agentor/rex-gateway/rex-as alice api call -s <S> session.view
+#   docker exec agentor-rex /opt/agentor/rex-gateway/rex-as alice events --all --json
+# The command runs with the user's uid/gid and the same clean environment as
+# the user's Rex server (HOME, XDG_*, REX_RUNTIME_DIR, REX_AUTOSTART=0), so it
+# talks to that server's socket and never autostarts one. stdin, stdout,
+# stderr and the exit code are rex's own (0 ok, 1 failed, 2 bad usage,
+# 3 target not found/ambiguous, 4 server unreachable).
+#
+# Self-repair: when a command other than `events`/`server …` finds the server
+# down (exit 4), rex-as starts the server with the gateway's flags and runs the
+# command once more. `events` is never retried: its exit tells the caller that
+# the server went away and every session must be resynced. stdin is only
+# delivered to the first attempt.
+#
+# Own exit codes: 64 bad usage, 67 unknown gateway user.
+set -uo pipefail
+
+# shellcheck source=lib.sh
+. /opt/agentor/rex-gateway/lib.sh
+
+if [ $# -lt 2 ]; then
+    echo "usage: rex-as <username> <rex arguments…>" >&2
+    exit 64
+fi
+user=$1; shift
+if ! rexgw_valid_username "$user"; then
+    echo "rex-as: invalid username '$user'" >&2
+    exit 64
+fi
+if [ "$(id -u)" != 0 ]; then
+    echo "rex-as: must run as root" >&2
+    exit 64
+fi
+uid=$(rexgw_registry_uid "$user")
+if [ -z "$uid" ] || ! getent passwd "$user" >/dev/null || [ "$(id -u "$user")" != "$uid" ]; then
+    echo "rex-as: no gateway account '$user' (run ensure-user first)" >&2
+    exit 67
+fi
+
+case "$1" in
+    events | server)
+        rexgw_exec_as_user "$user" "$REXGW_REX" "$@"
+        exit 70
+        ;;
+esac
+
+errfile=$(mktemp)
+trap 'rm -f "$errfile"' EXIT
+rexgw_as_user "$user" "$REXGW_REX" "$@" 2>"$errfile"
+status=$?
+if [ "$status" -eq 4 ] && [ -z "${AGENTOR_REX_AS_NO_REPAIR:-}" ]; then
+    rexgw_log "rex server of $user is unreachable — starting it and retrying"
+    if rexgw_start_server "$user" >/dev/null; then
+        rexgw_as_user "$user" "$REXGW_REX" "$@" </dev/null
+        exit $?
+    fi
+fi
+cat "$errfile" >&2
+exit "$status"

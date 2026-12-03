@@ -1,12 +1,26 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 test.describe('Service Status API', () => {
   let containerId: string;
 
   test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request);
+    const container = await newWorker(request);
     containerId = container.id;
     // Wait a bit for services to start
     await new Promise(r => setTimeout(r, 5000));
@@ -73,7 +87,7 @@ test.describe('Service Status API', () => {
 
   test.describe('Stopped container', () => {
     test('desktop status returns not running for stopped container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
       await api.stopContainer(container.id);
       await new Promise(r => setTimeout(r, 1000));
@@ -86,7 +100,7 @@ test.describe('Service Status API', () => {
     });
 
     test('editor status returns not running for stopped container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
       await api.stopContainer(container.id);
       await new Promise(r => setTimeout(r, 1000));

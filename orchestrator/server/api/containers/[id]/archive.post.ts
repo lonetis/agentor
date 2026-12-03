@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Containers'],
     summary: 'Archive container',
-    description: 'Archives a worker container, keeping its workspace, agents, and DinD volumes for unarchiving.',
+    description: 'Archives a worker container, keeping its workspace, agents, and DinD volumes (and its port/domain mappings) for unarchiving. Works for a worker whose container is already stopped or gone. Refused (409) while the worker is being rebuilt.',
     operationId: 'archiveContainer',
     parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Container ID' }],
     responses: {

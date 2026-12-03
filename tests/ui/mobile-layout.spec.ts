@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { selectSidebarTab } from '../helpers/ui-helpers';
+import { openSidebarTab, newWorkerButton, stubWorkerList, fakeWorker } from '../helpers/ui-helpers';
 
 const STORAGE_KEY = 'agentor-ui-state';
 
@@ -68,7 +68,7 @@ test.describe('Mobile layout', () => {
 
   async function openLogsFromOverlay(page: Page) {
     await openOverlay(page);
-    await selectSidebarTab(page, 'System');
+    await openSidebarTab(page, 'system');
     await page.locator('aside .system-card-link').filter({ hasText: 'Logs' }).click();
     await expect(page.locator('.log-pane')).toBeVisible({ timeout: 10_000 });
   }
@@ -99,8 +99,8 @@ test.describe('Mobile layout', () => {
     await loadDashboard(page);
     await openOverlay(page);
 
-    await page.locator('aside button:has-text("+ New Worker")').tap();
-    const dialog = page.locator('[role="dialog"]');
+    await newWorkerButton(page).tap();
+    const dialog = page.getByRole('dialog', { name: 'New Worker' });
     await expect(dialog).toBeVisible({ timeout: 10_000 });
 
     // Hit-test the dialog's centre: the overlay must not be painted above it.
@@ -122,11 +122,43 @@ test.describe('Mobile layout', () => {
   });
 
   test('the empty-pane placeholder opens the New Worker modal', async ({ page }) => {
+    // Without workers (other tests' workers would turn it into a worker list).
+    await stubWorkerList(page, []);
     await loadDashboard(page);
     await expect(page.locator('main').getByText('Create a worker from the sidebar to get started')).toBeVisible();
 
     await page.locator('main').getByRole('button', { name: 'Create worker' }).tap();
 
-    await expect(page.locator('[role="dialog"] h2')).toHaveText('New Worker', { timeout: 10_000 });
+    await expect(page.getByRole('dialog', { name: 'New Worker' })).toBeVisible({ timeout: 10_000 });
+  });
+
+  test('the four sidebar tabs fit the overlay', async ({ page }) => {
+    await loadDashboard(page);
+    await openOverlay(page);
+    const nav = page.locator('aside nav[aria-label="Sidebar sections"]');
+    await expect(nav.locator('[data-tab-id]')).toHaveCount(4);
+    const { scrollWidth, clientWidth } = await nav.evaluate((el) => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
+    expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
+    for (const name of ['Workers', 'Mappings', 'Usage', 'System']) {
+      await expect(nav.getByRole('button', { name, exact: true })).toBeVisible();
+    }
+  });
+
+  test('worker cards show an always-visible drag handle and roomy actions on touch', async ({ page }) => {
+    const ts = Date.now();
+    await stubWorkerList(page, [
+      fakeWorker({ id: `m-a-${ts}`, displayName: `MobileA-${ts}` }),
+      fakeWorker({ id: `m-b-${ts}`, displayName: `MobileB-${ts}` }),
+    ]);
+    await loadDashboard(page);
+    await openOverlay(page);
+    const card = page.locator('aside').getByRole('article', { name: `MobileA-${ts}`, exact: true });
+    await expect(card).toBeVisible({ timeout: 10_000 });
+    const handle = card.locator('[data-reorder-handle]');
+    await expect(handle).toBeVisible();
+    expect(await handle.evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
+    // Coarse pointers get ≈36px card buttons.
+    const box = (await card.getByRole('button', { name: 'More actions', exact: true }).boundingBox())!;
+    expect(box.height).toBeGreaterThanOrEqual(32);
   });
 });

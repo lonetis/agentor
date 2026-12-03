@@ -1,7 +1,21 @@
-import { test, expect, request as playwrightRequest } from '@playwright/test';
+import { test, expect, request as playwrightRequest, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
 import { runInFreshWindow } from '../helpers/terminal-ws';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
 const UNAUTH_OPTS = {
@@ -52,7 +66,7 @@ test.describe('Per-worker metrics API', () => {
   let workerId: string;
 
   test.beforeAll(async ({ request }) => {
-    const w = await createWorker(request);
+    const w = await newWorker(request);
     workerId = w.id;
   });
 

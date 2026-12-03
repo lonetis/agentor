@@ -55,6 +55,28 @@ test.describe('MCP OAuth authorization', () => {
     }
   });
 
+  test('answers no OAuth discovery for the worker-self MCP endpoint', async () => {
+    // Workers authenticate by source IP; a discovery document for
+    // /api/worker-self/* would make MCP clients (Codex) start an OAuth login.
+    const ctx = await anonymousContext();
+    try {
+      for (const path of [
+        '/.well-known/oauth-protected-resource/api/worker-self/mcp',
+        '/.well-known/oauth-authorization-server/api/worker-self/mcp',
+        '/.well-known/openid-configuration/api/worker-self/mcp',
+        '/.well-known/oauth-protected-resource/api//worker-self/mcp',
+        '/.well-known/oauth-protected-resource/api/%77orker-self/mcp',
+      ]) {
+        const res = await ctx.get(path);
+        expect(res.status(), path).toBe(404);
+      }
+      // The regular discovery documents are untouched.
+      expect((await ctx.get('/.well-known/oauth-protected-resource/mcp')).status()).toBe(200);
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
   test('serves authorization server metadata at the issuer-inserted well-known URL', async () => {
     const ctx = await anonymousContext();
     try {

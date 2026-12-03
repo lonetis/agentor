@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Containers'],
     summary: 'Stop container',
-    description: 'Stops a running worker container.',
+    description: 'Stops a running worker container. Stopping a worker that is already stopped succeeds (no-op).',
     operationId: 'stopContainer',
     parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Container ID' }],
     responses: {

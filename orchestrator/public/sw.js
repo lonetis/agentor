@@ -8,7 +8,7 @@
 // `self.registration.unregister()`; browsers re-check this file on every
 // navigation (it is served with `cache-control: no-cache`).
 
-const CACHE = 'agentor-offline-v1';
+const CACHE = 'agentor-offline-v2';
 const OFFLINE_URL = '/offline.html';
 // Paths that must always reach the server untouched. Add every new server path
 // prefix here that is navigated to directly (proxies, OAuth, downloads).

@@ -1,4 +1,5 @@
 import { test, expect, type Page, type APIRequestContext, type CDPSession } from '@playwright/test';
+import { workerCard } from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 import { ApiClient } from '../helpers/api-client';
 
@@ -35,8 +36,8 @@ test.describe.serial('Terminal on touch devices', () => {
 
   async function typeCommand(request: APIRequestContext, text: string) {
     const api = new ApiClient(request);
-    const { status } = await api.sendTmuxKeys(containerId, mainIndex, { text, enter: true });
-    expect(status).toBe(200);
+    const { status, body } = await api.sendTmuxKeys(containerId, mainIndex, { text, enter: true });
+    expect(status, `send keys: ${JSON.stringify(body)}`).toBe(200);
   }
 
   async function openTerminal(page: Page) {
@@ -44,9 +45,9 @@ test.describe.serial('Terminal on touch devices', () => {
     const expand = page.locator('button[title="Expand sidebar"]');
     await expect(expand).toBeVisible({ timeout: 15_000 });
     await expand.tap();
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
-    await card.locator('button').first().tap();
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
+    await card.getByRole('button', { name: 'Terminal', exact: true }).tap();
     const screen = page.locator('.terminal-surface .xterm-screen').first();
     await expect(screen).toBeVisible({ timeout: 15_000 });
     // Opening a pane closes the phone sidebar overlay.
@@ -81,7 +82,7 @@ test.describe.serial('Terminal on touch devices', () => {
     containerId = container.id;
     const api = new ApiClient(request);
     // The boot loading screen is a bash script too: wait for the respawned
-    // init pane (`bash /home/agent/init.sh`) showing a prompt.
+    // init pane (`/opt/agentor/bin/init-window …`) showing a prompt.
     await expect.poll(async () => {
       const { status, body } = await api.listPanes(containerId);
       if (status !== 200) return false;
@@ -92,7 +93,7 @@ test.describe.serial('Terminal on touch devices', () => {
         command: `tmux display -p -t main:${main.index} '#{pane_start_command}|#{pane_current_command}'`,
       });
       const [start, current] = String(out.stdout ?? '').trim().split('|');
-      if (!start?.includes('init.sh') || current !== 'bash') return false;
+      if (!start?.includes('init-window') || current !== 'bash') return false;
       return /\$\s*$/.test(await capture(request));
     }, { timeout: 120_000, intervals: [1000, 2000] }).toBe(true);
   });

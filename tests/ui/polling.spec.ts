@@ -1,5 +1,5 @@
 import { test, expect, type Page, type Request } from '@playwright/test';
-import { goToDashboard, selectSidebarTab } from '../helpers/ui-helpers';
+import { goToDashboard, openSidebarTab } from '../helpers/ui-helpers';
 
 /**
  * Client-side polling: one shared timer per data set, paused while the page is
@@ -40,6 +40,29 @@ test.describe('Polling', () => {
     const windowPolls = polls.filter((t) => t > settledAt);
     // The next poll is due 10 s after the first load. Several per-component
     // pollers would each add a request, at nearly the same moment.
+    expect(windowPolls.length).toBeGreaterThanOrEqual(1);
+    expect(windowPolls.length).toBeLessThanOrEqual(2);
+    for (let i = 1; i < windowPolls.length; i++) {
+      expect(windowPolls[i]! - windowPolls[i - 1]!).toBeGreaterThan(5_000);
+    }
+  });
+
+  test('the archived list is polled by a single shared timer too', async ({ page }) => {
+    const isArchivedRequest = (req: Request) => req.method() === 'GET' && new URL(req.url()).pathname === '/api/archived';
+    const polls: number[] = [];
+    page.on('request', (req) => {
+      if (isArchivedRequest(req)) polls.push(Date.now());
+    });
+
+    const firstLoad = page.waitForResponse((res) => isArchivedRequest(res.request()));
+    await goToDashboard(page);
+    await firstLoad;
+    const settledAt = Date.now();
+
+    await page.waitForTimeout(12_000);
+
+    // The sidebar, the cards' actions and the mapping panels all read one list.
+    const windowPolls = polls.filter((t) => t > settledAt);
     expect(windowPolls.length).toBeGreaterThanOrEqual(1);
     expect(windowPolls.length).toBeLessThanOrEqual(2);
     for (let i = 1; i < windowPolls.length; i++) {
@@ -113,7 +136,7 @@ test.describe('Polling', () => {
     await firstStatus;
 
     // Opening Logs in the same group hides the Desktop tab (it stays mounted).
-    await selectSidebarTab(page, 'System');
+    await openSidebarTab(page, 'system');
     await page.locator('.system-card-link').filter({ hasText: 'Logs' }).click();
     await expect(page.locator('.log-pane')).toBeVisible({ timeout: 10_000 });
     await expect(desktopStarting).toBeHidden();

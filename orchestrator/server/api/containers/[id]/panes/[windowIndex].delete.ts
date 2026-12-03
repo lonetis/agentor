@@ -2,14 +2,15 @@ defineRouteMeta({
   openAPI: {
     tags: ['Tmux'],
     summary: 'Delete tmux window',
-    description: 'Kills a tmux window in the container session.',
+    description: 'Closes a window of the worker\'s tmux session `main`, ending the processes running in it. The main window (index 0) runs the init script and cannot be closed (403).',
     operationId: 'deleteTmuxWindow',
     parameters: [
-      { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Container ID' },
+      { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Worker ID' },
       { name: 'windowIndex', in: 'path', required: true, schema: { type: 'integer' }, description: 'Tmux window index to delete' },
     ],
     responses: {
       200: { description: 'Window deleted', content: { 'application/json': { schema: { $ref: '#/components/schemas/SuccessResponse' } } } },
+      403: { description: 'The main window (index 0) cannot be closed', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
       404: { description: 'Window not found', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
     },
   },
@@ -24,18 +25,15 @@ export default defineEventHandler(async (event) => {
   const containerManager = useContainerManager();
   requireContainerAccess(event, containerManager.get(id));
 
-  const windowIndex = parseInt(getRouterParam(event, 'windowIndex')!, 10);
-  if (Number.isNaN(windowIndex) || windowIndex < 0) {
+  // Strict parse — `parseInt` would accept "1abc" as window 1.
+  const windowIndex = Number(getRouterParam(event, 'windowIndex'));
+  if (!Number.isInteger(windowIndex) || windowIndex < 0) {
     throw createError({ statusCode: 400, statusMessage: 'windowIndex must be a non-negative integer' });
   }
 
-  try {
-    await containerManager.killTmuxWindow(id, windowIndex);
-  } catch (err: unknown) {
-    if (err instanceof Error && err.message === 'Cannot kill the main tmux window') {
-      throw createError({ statusCode: 403, statusMessage: err.message });
-    }
-    throw err;
+  if (windowIndex === 0) {
+    throw createError({ statusCode: 403, statusMessage: 'Cannot kill the main tmux window' });
   }
+  await containerManager.killTmuxWindow(id, windowIndex);
   return { ok: true };
 });

@@ -59,6 +59,25 @@ async function getCssVar(page: Page, varName: string): Promise<string> {
   return m ? `#${m[1]}${m[1]}${m[2]}${m[2]}${m[3]}${m[3]}` : raw;
 }
 
+/**
+ * The app's CSS aliases (--pane-tab-*, --terminal-*, --scrollbar-*) point at
+ * Nuxt UI's semantic tokens, so each must resolve to the same value as its
+ * token in the current mode.
+ */
+async function expectAlias(page: Page, alias: string, token: string): Promise<void> {
+  const value = await getCssVar(page, alias);
+  expect(value, alias).not.toBe('');
+  expect(value, `${alias} = ${token}`).toBe(await getCssVar(page, token));
+}
+
+/** Dark mode: the surface tokens are tuned to the terminal background. */
+const DARK_SURFACES: Record<string, string> = {
+  '--ui-bg': '#0d1117',
+  '--ui-bg-muted': '#161b22',
+  '--ui-border': '#21262d',
+  '--ui-border-accented': '#30363d',
+};
+
 /** Read the nuxt-color-mode preference from localStorage */
 async function getStoredColorMode(page: Page): Promise<string | null> {
   return page.evaluate(() => localStorage.getItem('nuxt-color-mode'));
@@ -169,15 +188,11 @@ test.describe('Theme Toggle', () => {
       await lightButton(page).click();
       await page.waitForTimeout(300);
 
-      // In light mode, --pane-tab-bg should be the light value (#f6f8fa)
-      const paneTabBg = await getCssVar(page, '--pane-tab-bg');
-      expect(paneTabBg).toBe('#f6f8fa');
-
-      const terminalBg = await getCssVar(page, '--terminal-bg');
-      expect(terminalBg).toBe('#ffffff');
-
-      const scrollbarTrack = await getCssVar(page, '--scrollbar-track');
-      expect(scrollbarTrack).toBe('#f6f8fa');
+      // Light values come from Nuxt UI's light tokens, not the dark palette.
+      expect(await getCssVar(page, '--terminal-bg')).not.toBe('#0d1117');
+      await expectAlias(page, '--pane-tab-bg', '--ui-bg-muted');
+      await expectAlias(page, '--terminal-bg', '--ui-bg');
+      await expectAlias(page, '--scrollbar-track', '--ui-bg-muted');
     });
 
     test('sidebar background changes in light mode', async ({ page }) => {
@@ -186,15 +201,12 @@ test.describe('Theme Toggle', () => {
       await lightButton(page).click();
       await page.waitForTimeout(300);
 
-      // The sidebar uses bg-gray-50 in light mode, bg-gray-900 in dark
+      // Dark mode paints the sidebar #0d1117 (rgb 13, 17, 23).
       const sidebar = page.locator('aside');
       const bgColor = await sidebar.evaluate((el) =>
         getComputedStyle(el).backgroundColor,
       );
-      // bg-gray-50 is a very light color; just verify it's not the dark gray
-      // Dark mode bg-gray-900 is approximately rgb(17, 24, 39) or similar
-      // Light mode bg-gray-50 is approximately rgb(249, 250, 251)
-      expect(bgColor).not.toContain('rgb(17,');
+      expect(bgColor).not.toBe('rgb(13, 17, 23)');
     });
   });
 
@@ -447,20 +459,24 @@ test.describe('Theme Toggle', () => {
     test('dark mode sets all expected CSS custom properties', async ({ page }) => {
       await freshStart(page);
 
-      // Verify a selection of dark mode CSS custom properties
+      // One palette: the surface tokens match the terminal (#0d1117 / #161b22).
+      for (const [token, value] of Object.entries(DARK_SURFACES)) {
+        expect(await getCssVar(page, token), token).toBe(value);
+      }
       expect(await getCssVar(page, '--pane-tab-bg')).toBe('#0d1117');
       expect(await getCssVar(page, '--pane-tab-border')).toBe('#21262d');
       expect(await getCssVar(page, '--pane-tab-active-bg')).toBe('#161b22');
-      expect(await getCssVar(page, '--pane-tab-active-accent')).toBe('#58a6ff');
-      expect(await getCssVar(page, '--pane-tab-inactive-text')).toBe('#7d8590');
       expect(await getCssVar(page, '--terminal-bg')).toBe('#0d1117');
       expect(await getCssVar(page, '--terminal-bar-bg')).toBe('#161b22');
       expect(await getCssVar(page, '--terminal-bar-border')).toBe('#30363d');
-      expect(await getCssVar(page, '--terminal-accent')).toBe('#58a6ff');
-      expect(await getCssVar(page, '--terminal-danger')).toBe('#f85149');
       expect(await getCssVar(page, '--scrollbar-track')).toBe('#0d1117');
       expect(await getCssVar(page, '--scrollbar-thumb')).toBe('#30363d');
-      expect(await getCssVar(page, '--scrollbar-thumb-hover')).toBe('#484f58');
+      // Accents and text follow the theme's semantic tokens.
+      await expectAlias(page, '--pane-tab-active-accent', '--ui-primary');
+      await expectAlias(page, '--pane-tab-inactive-text', '--ui-text-muted');
+      await expectAlias(page, '--terminal-accent', '--ui-primary');
+      await expectAlias(page, '--terminal-danger', '--ui-error');
+      await expectAlias(page, '--scrollbar-thumb-hover', '--ui-text-dimmed');
     });
 
     test('light mode sets all expected CSS custom properties', async ({ page }) => {
@@ -469,19 +485,23 @@ test.describe('Theme Toggle', () => {
       await lightButton(page).click();
       await page.waitForTimeout(300);
 
-      expect(await getCssVar(page, '--pane-tab-bg')).toBe('#f6f8fa');
-      expect(await getCssVar(page, '--pane-tab-border')).toBe('#d0d7de');
-      expect(await getCssVar(page, '--pane-tab-active-bg')).toBe('#ffffff');
-      expect(await getCssVar(page, '--pane-tab-active-accent')).toBe('#0969da');
-      expect(await getCssVar(page, '--pane-tab-inactive-text')).toBe('#656d76');
-      expect(await getCssVar(page, '--terminal-bg')).toBe('#ffffff');
-      expect(await getCssVar(page, '--terminal-bar-bg')).toBe('#f6f8fa');
-      expect(await getCssVar(page, '--terminal-bar-border')).toBe('#d0d7de');
-      expect(await getCssVar(page, '--terminal-accent')).toBe('#0969da');
-      expect(await getCssVar(page, '--terminal-danger')).toBe('#cf222e');
-      expect(await getCssVar(page, '--scrollbar-track')).toBe('#f6f8fa');
-      expect(await getCssVar(page, '--scrollbar-thumb')).toBe('#d0d7de');
-      expect(await getCssVar(page, '--scrollbar-thumb-hover')).toBe('#afb8c1');
+      // None of the dark surfaces leak into light mode.
+      for (const [token, value] of Object.entries(DARK_SURFACES)) {
+        expect(await getCssVar(page, token), token).not.toBe(value);
+      }
+      await expectAlias(page, '--pane-tab-bg', '--ui-bg-muted');
+      await expectAlias(page, '--pane-tab-border', '--ui-border-accented');
+      await expectAlias(page, '--pane-tab-active-bg', '--ui-bg');
+      await expectAlias(page, '--pane-tab-active-accent', '--ui-primary');
+      await expectAlias(page, '--pane-tab-inactive-text', '--ui-text-muted');
+      await expectAlias(page, '--terminal-bg', '--ui-bg');
+      await expectAlias(page, '--terminal-bar-bg', '--ui-bg-muted');
+      await expectAlias(page, '--terminal-bar-border', '--ui-border-accented');
+      await expectAlias(page, '--terminal-accent', '--ui-primary');
+      await expectAlias(page, '--terminal-danger', '--ui-error');
+      await expectAlias(page, '--scrollbar-track', '--ui-bg-muted');
+      await expectAlias(page, '--scrollbar-thumb', '--ui-border-accented');
+      await expectAlias(page, '--scrollbar-thumb-hover', '--ui-text-dimmed');
     });
 
     test('CSS variables update when toggling between dark and light', async ({ page }) => {
@@ -495,7 +515,8 @@ test.describe('Theme Toggle', () => {
       await lightButton(page).click();
       await page.waitForTimeout(300);
       const lightTermBg = await getCssVar(page, '--terminal-bg');
-      expect(lightTermBg).toBe('#ffffff');
+      expect(lightTermBg).not.toBe('#0d1117');
+      expect(lightTermBg).toBe(await getCssVar(page, '--ui-bg'));
 
       // Switch back to dark
       await darkButton(page).click();
@@ -509,34 +530,30 @@ test.describe('Theme Toggle', () => {
   // 9. Theme toggle container styling
   // -------------------------------------------------------------------------
   test.describe('Toggle Container Styling', () => {
-    test('toggle container has dark background in dark mode', async ({ page }) => {
+    test('the toggle sits on the elevated surface and is a named group', async ({ page }) => {
       await freshStart(page);
       const group = themeToggleGroup(page);
-      const classes = await group.getAttribute('class');
-      // The container uses bg-gray-200 dark:bg-gray-800
-      // In dark mode, the dark variant applies
-      expect(classes).toContain('bg-gray-200');
-      expect(classes).toContain('dark:bg-gray-800');
+      expect(await group.getAttribute('class')).toContain('bg-elevated');
+      await expect(group).toHaveAttribute('role', 'group');
+      await expect(group).toHaveAttribute('aria-label', 'Theme');
     });
 
-    test('active button has white/light background in dark mode', async ({ page }) => {
+    test('the active button is raised on the default surface', async ({ page }) => {
       await freshStart(page);
-      const moon = darkButton(page);
-      const classes = await moon.getAttribute('class');
-      // Active in dark mode: dark:bg-gray-600 text class
-      expect(classes).toContain('dark:bg-gray-600');
+      const classes = await darkButton(page).getAttribute('class');
+      expect(classes).toContain('bg-default');
+      expect(classes).toContain('shadow-sm');
     });
 
-    test('active button has white background in light mode', async ({ page }) => {
+    test('the active button keeps the raised style in light mode', async ({ page }) => {
       await freshStart(page);
       await lightButton(page).click();
       await page.waitForTimeout(300);
 
-      const sun = lightButton(page);
-      const classes = await sun.getAttribute('class');
-      // Active in light mode: bg-white
-      expect(classes).toContain('bg-white');
+      const classes = await lightButton(page).getAttribute('class');
+      expect(classes).toContain('bg-default');
       expect(classes).toContain('shadow-sm');
+      expect(await darkButton(page).getAttribute('class')).not.toContain('bg-default');
     });
   });
 

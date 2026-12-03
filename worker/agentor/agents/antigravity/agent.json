@@ -1,0 +1,10 @@
+{
+  "id": "antigravity",
+  "displayName": "Google Antigravity",
+  "command": "agy",
+  "versionCommand": "agy --version",
+  "persist": [".gemini"],
+  "skillsDir": "~/.gemini/config/skills",
+  "legacyInstructionFiles": ["~/.gemini/GEMINI.md"],
+  "setupTimeout": 60
+}

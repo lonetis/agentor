@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Containers'],
     summary: 'List containers',
-    description: 'Returns all managed worker containers with their current status.',
+    description: 'Returns the caller\'s active (non-archived) workers with their current status, in the user-defined order (`sortOrder`, see reorder_containers). Admins see every user\'s workers. Archived workers are listed by list_archived_workers.',
     operationId: 'listContainers',
     responses: {
       200: {
@@ -25,12 +25,17 @@ defineRouteMeta({
               imageId: { type: 'string' },
               repos: { type: 'array', items: { $ref: '#/components/schemas/RepoConfig' } },
               mounts: { type: 'array', items: { $ref: '#/components/schemas/MountConfig' } },
-              initScript: { type: 'string' },
-              status: { type: 'string', enum: ['creating', 'running', 'stopped', 'removing', 'error'] },
+              setupScript: { type: 'string', description: 'Worker setup script — runs at every container start after the environment\'s setup script (fetched live by the worker, so edits apply on the next start).' },
+              initScript: { type: 'string', description: 'Worker init script — started in tmux at every container start (window 0, or window 1 `init` when the environment has its own init script).' },
+              sshKeyIds: { type: 'array', items: { type: 'string' }, description: 'Ids of the owner\'s SSH keys attached to the worker (at /run/agentor/ssh/<name> inside).' },
+              gitSigningKeyId: { type: 'string', nullable: true, description: 'Attached SSH key used to sign git commits and tags (null/absent = no signing).' },
+              sortOrder: { type: 'integer', description: 'Position in the worker list (lower first). One number space across all users, so the order of an admin\'s list and of each user\'s own list agree.' },
+              status: { type: 'string', enum: ['creating', 'running', 'stopped', 'removing', 'error'], description: '`error` with an empty containerId means the last rebuild failed and the worker has no container — rebuild it again (or archive / delete it).' },
               createdAt: { type: 'string', format: 'date-time' },
               updatedAt: { type: 'string', format: 'date-time' },
-              environmentId: { type: 'string', description: 'FK to the assigned environment. The environment config (CPU/memory/network/docker/setup/env vars/exposed APIs/capabilities/instructions) is resolved live by this id and not copied onto the worker. Git identity is resolved live from `userId`.' },
-              pendingRebuild: { type: 'boolean', description: 'True when rebuild-requiring settings were edited but not yet applied via rebuild.' },
+              environmentId: { type: 'string', description: 'FK to the assigned environment (absent = the built-in default). The environment config (CPU/memory/network/docker/scripts/env vars/exposed APIs/platform access) is resolved live by this id and not copied onto the worker. Git identity is resolved live from `userId`.' },
+              pendingRebuild: { type: 'boolean', description: 'True when rebuild-requiring settings (environment, repos, mounts) were edited but not yet applied via rebuild_container.' },
+              importedImage: { type: 'string', description: 'Per-worker image of a worker restored from an export bundle with a captured filesystem.' },
             },
           },
           RepoConfig: {
@@ -44,10 +49,10 @@ defineRouteMeta({
           },
           MountConfig: {
             type: 'object',
-            description: 'A host directory bind-mounted into the worker',
+            description: 'A host directory bind-mounted into the worker. Only admins may set mounts unless the server sets ALLOW_USER_HOST_MOUNTS=true; callers inside a worker never may. Paths are normalized and must be absolute, without ".." segments, ":" or control characters.',
             properties: {
-              source: { type: 'string', description: 'Absolute path on the Docker host' },
-              target: { type: 'string', description: 'Absolute path inside the worker' },
+              source: { type: 'string', description: 'Absolute path on the Docker host. Refused when it is, contains or lies under the Docker / containerd socket or state, /proc, /sys, /dev or the orchestrator data directory.' },
+              target: { type: 'string', description: 'Absolute path inside the worker (not /)' },
               readOnly: { type: 'boolean' },
             },
           },

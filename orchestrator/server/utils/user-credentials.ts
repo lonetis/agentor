@@ -2,27 +2,17 @@ import { chown, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { StorageManager } from './storage';
 import type { CredentialInfo } from '../../shared/types';
+import { AGENT_CREDENTIAL_MAPPINGS } from './agent-config';
 
-/** Files expected to exist in each user's credentials directory. `fileName` is
- * the per-user file on the host; `containerPath` is where the file is bind-mounted
- * inside the worker — the exact path each CLI reads and writes. The paths nest
- * inside the agent-data volume, so the orchestrator pre-creates the mountpoint
- * files on the host (see `StorageManager.ensureWorkerDirs`) to keep Docker
- * Desktop's virtiofs happy with the nested bind. Writes by the CLI land on the
- * host file immediately and every worker the same user owns sees the update. */
-export interface AgentCredentialMapping {
-  agentId: string;
-  fileName: string;
-  containerPath: string;
-}
-
-export const AGENT_CREDENTIAL_MAPPINGS: AgentCredentialMapping[] = [
-  { agentId: 'claude', fileName: 'claude.json', containerPath: '/home/agent/.agent-data/.claude/.credentials.json' },
-  { agentId: 'codex', fileName: 'codex.json', containerPath: '/home/agent/.agent-data/.codex/auth.json' },
-  // Antigravity CLI falls back from the OS keyring to this file when there is
-  // no D-Bus session bus, which is always the case in a worker.
-  { agentId: 'antigravity', fileName: 'antigravity.json', containerPath: '/home/agent/.agent-data/.gemini/antigravity-cli/antigravity-oauth-token' },
-];
+// The per-agent credential files (file name on the host + bind target in the
+// worker) are part of the agent registry in `agent-config.ts`. Not re-exported
+// here: Nitro auto-imports every export of server/utils, and a second export of
+// the same name only produces "Duplicated imports" build warnings. The paths
+// nest inside the agent-data volume, so the orchestrator pre-creates the
+// mountpoint files on the host (see `StorageManager.ensureWorkerDirs`) to keep
+// Docker Desktop's virtiofs happy with the nested bind. Writes by the CLI land
+// on the host file immediately and every worker the same user owns sees the
+// update.
 
 const AGENT_UID = 1000;
 const AGENT_GID = 1000;

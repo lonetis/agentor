@@ -1,0 +1,197 @@
+#!/usr/bin/env node
+// service-gate — token gate in front of a worker service that listens on loopback.
+//
+// Usage: service-gate <listen-port> <target-port>
+//
+// Listens on 0.0.0.0:<listen-port> and forwards HTTP requests and WebSocket
+// upgrades to 127.0.0.1:<target-port> — streamed both ways, nothing buffered —
+// but only when the request carries this worker's token in the
+// X-Agentor-Worker-Token header (stripped before forwarding). Anything else
+// gets 403.
+//
+// Why: every worker of every user sits on the same Docker network. code-server
+// (--auth none) and noVNC have no authentication of their own, so without the
+// gate any other worker could open a terminal or the desktop in this one. The
+// orchestrator's editor / desktop proxies (the dashboard's Editor and Desktop
+// panes) add the token; the boot phases bind the services themselves to
+// loopback (code-server 127.0.0.1:8444, websockify 127.0.0.1:6081, x11vnc
+// localhost:5900) and start one gate per port (8443, 6080).
+//
+// The token is the container's AGENTOR_WORKER_TOKEN, read from PID 1's
+// environment (the container env, which variables exported by the boot cannot
+// shadow) and falling back to this process's variable. Without a token the gate
+// refuses every request — it never opens a service unauthenticated.
+//
+// Dependency-free (node: built-ins only); never logs the token.
+'use strict';
+
+const http = require('node:http');
+const net = require('node:net');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+
+const TOKEN_HEADER = 'x-agentor-worker-token';
+const TOKEN_ENV = 'AGENTOR_WORKER_TOKEN';
+
+function log(msg) {
+  process.stdout.write(`service-gate: ${msg}\n`);
+}
+
+function parsePort(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 && n < 65536 ? n : null;
+}
+
+const listenPort = parsePort(process.argv[2]);
+const targetPort = parsePort(process.argv[3]);
+if (!listenPort || !targetPort || listenPort === targetPort) {
+  process.stderr.write('usage: service-gate <listen-port> <target-port>\n');
+  process.exit(2);
+}
+
+function readToken() {
+  try {
+    for (const entry of fs.readFileSync('/proc/1/environ', 'utf8').split('\0')) {
+      if (entry.startsWith(`${TOKEN_ENV}=`)) {
+        const value = entry.slice(TOKEN_ENV.length + 1);
+        if (value) return value;
+      }
+    }
+  } catch {
+    // not readable (or not Linux): use our own environment
+  }
+  return process.env[TOKEN_ENV] || '';
+}
+
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest();
+const token = readToken();
+const expected = token ? sha256(token) : null;
+if (!expected) log(`warning: ${TOKEN_ENV} is not set - refusing every request on port ${listenPort}`);
+
+function authorized(req) {
+  const presented = req.headers[TOKEN_HEADER];
+  if (!expected || typeof presented !== 'string' || presented === '') return false;
+  return crypto.timingSafeEqual(sha256(presented), expected);
+}
+
+// Connection-level headers: never forwarded in either direction (Node manages
+// its own connections and framing on each side). The token header never
+// reaches the service.
+const HOP_BY_HOP = new Set([
+  'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade',
+]);
+
+/** rawHeaders (flat [name, value, …]) without `drop` and without the headers
+ * the Connection header names. */
+function filterHeaders(rawHeaders, drop) {
+  const named = new Set();
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    if (rawHeaders[i].toLowerCase() === 'connection') {
+      for (const n of rawHeaders[i + 1].split(',')) named.add(n.trim().toLowerCase());
+    }
+  }
+  const out = [];
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const name = rawHeaders[i].toLowerCase();
+    if (drop.has(name) || named.has(name)) continue;
+    out.push(rawHeaders[i], rawHeaders[i + 1]);
+  }
+  return out;
+}
+
+const REQUEST_DROP = new Set([...HOP_BY_HOP, TOKEN_HEADER]);
+const DENIED_BODY = 'Forbidden: this service is only reachable through the Agentor dashboard.\n';
+
+const agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
+
+const server = http.createServer((req, res) => {
+  if (!authorized(req)) {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'content-length': Buffer.byteLength(DENIED_BODY) });
+    res.end(DENIED_BODY);
+    return;
+  }
+  const upstream = http.request({
+    host: '127.0.0.1',
+    port: targetPort,
+    method: req.method,
+    path: req.url,
+    headers: filterHeaders(req.rawHeaders, REQUEST_DROP),
+    setHost: false, // the client's Host header is forwarded as is
+    agent,
+  }, (upRes) => {
+    const headers = filterHeaders(upRes.rawHeaders, HOP_BY_HOP);
+    if (upRes.statusMessage) res.writeHead(upRes.statusCode, upRes.statusMessage, headers);
+    else res.writeHead(upRes.statusCode, headers);
+    upRes.pipe(res);
+    upRes.on('error', () => res.destroy());
+  });
+  upstream.on('error', () => {
+    if (!res.headersSent) {
+      const body = `Service on port ${targetPort} is not reachable (still starting?).\n`;
+      res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8', 'content-length': Buffer.byteLength(body) });
+      res.end(body);
+    } else {
+      res.destroy();
+    }
+  });
+  // Client went away before the response finished: drop the upstream request.
+  res.on('close', () => {
+    if (!res.writableFinished) upstream.destroy();
+  });
+  req.pipe(upstream);
+});
+
+server.on('upgrade', (req, socket, head) => {
+  socket.on('error', () => {});
+  if (!authorized(req)) {
+    socket.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(DENIED_BODY)}\r\nConnection: close\r\n\r\n${DENIED_BODY}`);
+    return;
+  }
+  const upstream = net.connect(targetPort, '127.0.0.1');
+  upstream.on('connect', () => {
+    // The upgrade request goes through unchanged (Connection / Upgrade and the
+    // WebSocket handshake headers included) — only the token is removed.
+    let lines = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i].toLowerCase() === TOKEN_HEADER) continue;
+      lines += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+    }
+    upstream.write(`${lines}\r\n`);
+    if (head && head.length > 0) upstream.write(head);
+    socket.pipe(upstream);
+    upstream.pipe(socket);
+  });
+  upstream.on('error', () => {
+    if (socket.writable && upstream.bytesRead === 0) {
+      socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    } else {
+      socket.destroy();
+    }
+  });
+  upstream.on('close', () => socket.destroy());
+  socket.on('close', () => upstream.destroy());
+});
+
+// No limit on receiving a request body (uploads to code-server can be large
+// and slow); the header timeout stays.
+server.requestTimeout = 0;
+
+server.on('clientError', (err, socket) => {
+  if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  else socket.destroy();
+});
+
+server.listen(listenPort, '0.0.0.0', () => {
+  log(`listening on 0.0.0.0:${listenPort} -> 127.0.0.1:${targetPort}`);
+});
+server.on('error', (err) => {
+  log(`error: cannot listen on port ${listenPort}: ${err.message}`);
+  process.exit(1);
+});
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    server.close();
+    process.exit(0);
+  });
+}

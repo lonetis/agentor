@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { installVirtualAuthenticator } from '../helpers/webauthn';
 import { createTestUser, signInBrowserAsUser, deleteTestUser, type CreatedUser } from '../helpers/test-users';
+import { goToDashboard } from '../helpers/ui-helpers';
 
 // Passkey tests must run against the Traefik-terminated HTTPS origin, not
 // against `http://localhost:3000` — WebAuthn binds credentials to the exact
@@ -19,6 +20,12 @@ test.use({
   // The virtual WebAuthn authenticator is scoped to the page, so passkeys
   // created during the test only persist for the duration of the page.
   storageState: { cookies: [], origins: [] },
+  // No `Origin: <BASE_URL>` override (playwright.config sets one for API
+  // calls): this page lives on another origin, and Chromium fails every
+  // subresource request whose overridden Origin differs from the page's own
+  // with net::ERR_INVALID_ARGUMENT — the SPA would never load. The browser
+  // sends the right Origin itself; signInBrowserAsUser passes its own.
+  extraHTTPHeaders: {},
 });
 
 test.describe('Passkey management', () => {
@@ -37,8 +44,7 @@ test.describe('Passkey management', () => {
 
     const auth = await installVirtualAuthenticator(page);
     try {
-      await page.goto('/');
-      await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+      await goToDashboard(page, TRAEFIK_URL);
 
       // Open the account modal by clicking the user info in the sidebar footer.
       await page.getByRole('button', { name: 'Account settings' }).click();
@@ -67,8 +73,7 @@ test.describe('Passkey management', () => {
     try {
       // Phase 1: sign in with password, register a passkey, sign out.
       await signInBrowserAsUser(context, user.email, user.password, TRAEFIK_URL);
-      await page.goto('/');
-      await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+      await goToDashboard(page, TRAEFIK_URL);
 
       await page.getByRole('button', { name: 'Account settings' }).click();
       await page.getByRole('button', { name: 'Add passkey' }).click();
@@ -94,17 +99,18 @@ test.describe('Passkey management', () => {
     const auth = await installVirtualAuthenticator(page);
     try {
       await signInBrowserAsUser(context, user.email, user.password, TRAEFIK_URL);
-      await page.goto('/');
-      await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+      await goToDashboard(page, TRAEFIK_URL);
       await page.getByRole('button', { name: 'Account settings' }).click();
 
       // Add a passkey first
       await page.getByRole('button', { name: 'Add passkey' }).click();
       await expect(page.getByText('Passkey added', { exact: true })).toBeVisible({ timeout: 15_000 });
 
-      // Two-step confirmation: click "Remove password", then "Confirm remove"
+      // "Remove password" asks in the confirm dialog, whose button has the same name.
       await page.getByRole('button', { name: 'Remove password' }).click();
-      await page.getByRole('button', { name: 'Confirm remove' }).click();
+      const confirm = page.getByTestId('confirm-dialog');
+      await expect(confirm).toContainText('Remove your password?');
+      await confirm.getByRole('button', { name: 'Remove password' }).click();
       await expect(page.getByText('Password removed', { exact: true })).toBeVisible({ timeout: 15_000 });
     } finally {
       await auth.dispose();
@@ -115,8 +121,7 @@ test.describe('Passkey management', () => {
     const auth = await installVirtualAuthenticator(page);
     try {
       await signInBrowserAsUser(context, user.email, user.password, TRAEFIK_URL);
-      await page.goto('/');
-      await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+      await goToDashboard(page, TRAEFIK_URL);
       await page.getByRole('button', { name: 'Account settings' }).click();
 
       // Add a passkey
@@ -125,12 +130,13 @@ test.describe('Passkey management', () => {
 
       // Remove the password (two-step)
       await page.getByRole('button', { name: 'Remove password' }).click();
-      await page.getByRole('button', { name: 'Confirm remove' }).click();
+      await page.getByTestId('confirm-dialog').getByRole('button', { name: 'Remove password' }).click();
       await expect(page.getByText('Password removed', { exact: true })).toBeVisible({ timeout: 15_000 });
 
-      // Now the only passkey's Remove button should be disabled
-      const removePasskeyBtn = page.locator('button:has-text("Remove")').last();
-      await expect(removePasskeyBtn).toBeDisabled();
+      // Now the only passkey's Remove button is disabled (and "Remove password" is gone).
+      const dialog = page.getByRole('dialog', { name: 'Account settings' });
+      await expect(dialog.getByRole('button', { name: 'Remove password' })).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: 'Remove', exact: true })).toBeDisabled();
     } finally {
       await auth.dispose();
     }
@@ -140,15 +146,14 @@ test.describe('Passkey management', () => {
     const auth = await installVirtualAuthenticator(page);
     try {
       await signInBrowserAsUser(context, user.email, user.password, TRAEFIK_URL);
-      await page.goto('/');
-      await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+      await goToDashboard(page, TRAEFIK_URL);
       await page.getByRole('button', { name: 'Account settings' }).click();
 
       // Register a passkey, then remove the password
       await page.getByRole('button', { name: 'Add passkey' }).click();
       await expect(page.getByText('Passkey added', { exact: true })).toBeVisible({ timeout: 15_000 });
       await page.getByRole('button', { name: 'Remove password' }).click();
-      await page.getByRole('button', { name: 'Confirm remove' }).click();
+      await page.getByTestId('confirm-dialog').getByRole('button', { name: 'Remove password' }).click();
       await expect(page.getByText('Password removed', { exact: true })).toBeVisible({ timeout: 15_000 });
 
       // The Password section heading should now read "Set a password" and

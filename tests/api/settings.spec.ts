@@ -89,13 +89,30 @@ test.describe('Settings API', () => {
     expect(section.items.length).toBeGreaterThan(0);
   });
 
-  test('contains init-scripts section with scripts', async ({ request }) => {
+  test('has no init-scripts section any more (init scripts are worker / environment settings)', async ({ request }) => {
     const api = new ApiClient(request);
     const { body } = await api.getSettings();
-    const section = body.find((s: { id: string }) => s.id === 'init-scripts');
+    const ids = body.map((s: { id: string }) => s.id);
+    expect(ids).not.toContain('init-scripts');
+    expect(body.map((s: { label: string }) => s.label)).not.toContain('Init Scripts');
+  });
+
+  test('contains the Rex Gateway section', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { body } = await api.getSettings();
+    const section = body.find((s: { id: string }) => s.id === 'rex-gateway');
     expect(section).toBeTruthy();
-    expect(section.label).toBe('Init Scripts');
-    expect(section.items.length).toBeGreaterThan(0);
+    expect(section.label).toBe('Rex Gateway');
+    const byKey = new Map(section.items.map((i: { key: string }) => [i.key, i]));
+    for (const key of ['REX_GATEWAY', 'REX_GATEWAY_PORT', 'REX_GATEWAY_HOST', 'REX_GATEWAY_EGRESS', 'rex.status', 'rex.enabledUsers']) {
+      expect(byKey.has(key), key).toBe(true);
+    }
+    expect(['auto', 'off']).toContain((byKey.get('REX_GATEWAY') as { value: string }).value);
+    expect((byKey.get('REX_GATEWAY_PORT') as { type: string; value: number })).toMatchObject({ type: 'number' });
+    expect(Number.isInteger((byKey.get('REX_GATEWAY_PORT') as { value: number }).value)).toBe(true);
+    expect(['local', 'any']).toContain((byKey.get('REX_GATEWAY_EGRESS') as { value: string }).value);
+    expect((byKey.get('rex.status') as { value: string }).value).toMatch(/^(off|starting|running|error)/);
+    expect(typeof (byKey.get('rex.enabledUsers') as { value: number }).value).toBe('number');
   });
 
   test('contains logging section with log config', async ({ request }) => {

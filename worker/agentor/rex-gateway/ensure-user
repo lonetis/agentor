@@ -1,0 +1,150 @@
+#!/bin/bash
+# ensure-user <username> — create or update one gateway account (idempotent).
+#
+# Run by the orchestrator as root: `docker exec -i agentor-rex
+# /opt/agentor/rex-gateway/ensure-user <username>` with a JSON object on stdin:
+#   { "authorizedKeys": "<OpenSSH public key lines, may be empty>",
+#     "token": "<the user's Rex gateway token, base64url>",
+#     "orchestratorUrl": "http://agentor-orchestrator:3000",
+#     "owner": "<the Agentor user id>" }
+#
+# The account is bound to `owner` (stored in the registry): when the username
+# is registered for a different Agentor user — an account a deleted user left
+# behind, whose name was then given to someone else — that account, its home
+# and its processes are wiped and a fresh one is created, so nobody ever
+# inherits another user's files or Rex sessions. A registry entry without an
+# owner is adopted. A passwd entry of that name without registry entry is
+# recreated when it is a leftover gateway account (uid in the gateway range,
+# group agentor-rex) and refused (exit 65) when it is an image account.
+#
+# It creates/repairs the Unix account (uid kept stable by the registry,
+# password '*', group agentor-rex, passwd shell agentor-rex-shell), writes
+# ~/.ssh/authorized_keys and ~/.config/agentor/{token,orchestrator-url}, starts
+# the user's persistent Rex server when it is not running, and prints ONE JSON
+# line on stdout:
+#   {"ok":true,"username":…,"uid":…,"created":bool,"home":…,
+#    "rexServer":"running"|"started","socket":…,"hasAuthorizedKeys":bool}
+# On failure: {"ok":false,"error":"…"} and a non-zero exit (64 bad usage/input,
+# 65 username clash, 70 account setup failed, 71 Rex server did not start,
+# 75 lock timeout).
+set -uo pipefail
+
+# shellcheck source=lib.sh
+. /opt/agentor/rex-gateway/lib.sh
+
+[ "$(id -u)" = 0 ] || rexgw_fail 64 "ensure-user must run as root"
+[ $# -eq 1 ] || rexgw_fail 64 "usage: ensure-user <username> (JSON on stdin)"
+user=$1
+rexgw_valid_username "$user" || rexgw_fail 64 "invalid username '$user' (expected [a-z][a-z0-9_-]{0,30})"
+
+input=$(cat) || rexgw_fail 64 "could not read stdin"
+jq -e 'type == "object"' >/dev/null 2>&1 <<<"$input" || rexgw_fail 64 "stdin must be a JSON object"
+keys=$(jq -r '.authorizedKeys // "" | if type == "string" then . else error("authorizedKeys must be a string") end' <<<"$input" 2>/dev/null) ||
+    rexgw_fail 64 "authorizedKeys must be a string"
+token=$(jq -r '.token // "" | strings' <<<"$input")
+url=$(jq -r '.orchestratorUrl // "" | strings' <<<"$input")
+owner=$(jq -r '.owner // "" | strings' <<<"$input")
+[ -z "$owner" ] || [[ $owner =~ ^[A-Za-z0-9_-]{1,128}$ ]] || rexgw_fail 64 "owner must be an Agentor user id"
+
+# The token is written to a file and later sent as a URL query parameter and
+# an HTTP header, so only accept the base64url alphabet.
+[[ $token =~ ^[A-Za-z0-9_-]{16,512}$ ]] || rexgw_fail 64 "token must be 16-512 base64url characters"
+url_re='^https?://[^[:space:]"'"'"'\\]+$'
+[[ $url =~ $url_re ]] || rexgw_fail 64 "orchestratorUrl must be an http(s) URL"
+url=${url%/}
+# Normalize the key list: LF line endings, no blank lines, trailing newline.
+keys=$(printf '%s\n' "$keys" | tr -d '\r' | sed -e '/^[[:space:]]*$/d')
+has_keys=false
+[ -n "$keys" ] && has_keys=true
+
+install -d -m 0755 -o root -g root "$REXGW_DATA"
+install -d -m 0711 -o root -g root "$REXGW_HOME_ROOT"
+touch "$REXGW_LOCK" && chmod 0600 "$REXGW_LOCK"
+
+# Registry + account under the lock; prints "<uid> <created>".
+provision() {
+    rexgw_registry_init
+    rexgw_ensure_group || exit 70
+    rexgw_register_shell
+    local uid created=false now registered_owner cur_uid cur_gid
+    now=$(rexgw_now)
+    uid=$(rexgw_registry_uid "$user")
+    if [ -n "$uid" ] && [ -n "$owner" ]; then
+        registered_owner=$(jq -r --arg u "$user" '.users[$u].owner // empty' "$REXGW_REGISTRY")
+        if [ -n "$registered_owner" ] && [ "$registered_owner" != "$owner" ]; then
+            rexgw_log "account $user belonged to another Agentor user — wiping it before handing the name on"
+            rexgw_delete_account "$user" "$uid" || exit 70
+            rexgw_registry_update 'del(.users[$u])' --arg u "$user" || exit 70
+            uid=
+        fi
+    fi
+    if [ -z "$uid" ]; then
+        if getent passwd "$user" >/dev/null; then
+            cur_uid=$(id -u "$user") cur_gid=$(id -g "$user")
+            if [ "$cur_gid" = "$REXGW_GID" ] && [ "$cur_uid" -ge "$REXGW_UID_MIN" ] && [ "$cur_uid" -le "$REXGW_UID_MAX" ]; then
+                # A gateway account whose registry entry is gone (a removal
+                # interrupted half-way): never reuse it, start fresh.
+                rexgw_log "account $user has no registry entry — removing the leftover and creating it again"
+                rexgw_delete_account "$user" "$cur_uid" || exit 70
+            else
+                # A name that already belongs to an image account (agent,
+                # root, sshd, nobody, …) must never be handed to an Agentor user.
+                exit 65
+            fi
+        fi
+        uid=$(rexgw_allocate_uid) || { rexgw_log "no free uid in $REXGW_UID_MIN-$REXGW_UID_MAX"; exit 70; }
+        rexgw_registry_update '.users[$u] = {uid: ($uid | tonumber), owner: $o, createdAt: $now, updatedAt: $now}' \
+            --arg u "$user" --arg uid "$uid" --arg o "$owner" --arg now "$now" || exit 70
+        created=true
+    else
+        rexgw_registry_update '.users[$u].updatedAt = $now | if $o != "" then .users[$u].owner = $o else . end' \
+            --arg u "$user" --arg o "$owner" --arg now "$now" || exit 70
+    fi
+    rexgw_ensure_account "$user" "$uid" || exit 70
+    printf '%s %s' "$uid" "$created"
+}
+
+result=$(rexgw_with_lock provision)
+status=$?
+case $status in
+    0) ;;
+    65) rexgw_fail 65 "username '$user' belongs to an existing system account" ;;
+    75) rexgw_fail 75 "timed out waiting for the gateway lock" ;;
+    *) rexgw_fail 70 "could not set up the account '$user'" ;;
+esac
+read -r uid created <<<"$result"
+
+# The files live in a directory the user controls, so they are written AS the
+# user: a planted symlink (~/.ssh → /etc) can then only ever reach what the
+# user may write anyway. Contents travel on stdin, never in argv (other gateway
+# accounts can read every process's command line).
+write_user_file() { # <user> <relative dir> <file name> <mode>  (content on stdin)
+    rexgw_as_user "$1" /bin/sh -c '
+        set -e
+        umask 077
+        dir="$HOME/$1"
+        mkdir -p "$dir"
+        chmod 0700 "$dir"
+        tmp="$dir/.$2.tmp.$$"
+        cat >"$tmp"
+        chmod "$3" "$tmp"
+        mv -f "$tmp" "$dir/$2"
+    ' write-user-file "$2" "$3" "$4"
+}
+
+{ [ -z "$keys" ] || printf '%s\n' "$keys"; } | write_user_file "$user" .ssh authorized_keys 0600 ||
+    rexgw_fail 70 "could not write ~/.ssh/authorized_keys for $user"
+printf '%s\n' "$token" | write_user_file "$user" .config/agentor token 0600 ||
+    rexgw_fail 70 "could not write the token for $user"
+printf '%s\n' "$url" | write_user_file "$user" .config/agentor orchestrator-url 0600 ||
+    rexgw_fail 70 "could not write the orchestrator URL for $user"
+
+if ! server=$(rexgw_start_server "$user"); then
+    rexgw_fail 71 "the Rex server of $user did not start (see: rex-as $user server logs)"
+fi
+
+jq -nc --arg u "$user" --arg uid "$uid" --arg home "$(rexgw_home "$user")" \
+    --arg server "$server" --arg socket "$(rexgw_socket "$user")" \
+    --argjson created "$created" --argjson keys "$has_keys" \
+    '{ok:true, username:$u, uid:($uid|tonumber), created:$created, home:$home,
+      rexServer:$server, socket:$socket, hasAuthorizedKeys:$keys}'

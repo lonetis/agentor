@@ -22,7 +22,7 @@ defineRouteMeta({
 
 import { requireAuth } from '../../../utils/auth-helpers';
 import { useUserCredentialManager } from '../../../utils/services';
-import { AGENT_CREDENTIAL_MAPPINGS } from '../../../utils/user-credentials';
+import { AGENT_CREDENTIAL_MAPPINGS } from '../../../utils/agent-config';
 
 export default defineEventHandler(async (event) => {
   const { user } = requireAuth(event);

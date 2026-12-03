@@ -1,17 +1,23 @@
 <script setup lang="ts">
-import type { ContainerInfo, ArchivedWorker, ChallengeType } from '~/types';
+import type { ContainerInfo, ArchivedWorker, ChallengeType, DomainMapping } from '~/types';
+import type { BadgeColor } from '~/utils/worker';
+import { workerLabel } from '~/utils/worker';
 
 const props = defineProps<{
   containers: ContainerInfo[];
   archivedWorkers?: ArchivedWorker[];
 }>();
 
+type Protocol = 'http' | 'https' | 'tcp';
+
+const toast = useToast();
 const { mappings, status, createMappings, removeMapping } = useDomainMappings();
 
 const showForm = ref(false);
+const saving = ref(false);
 const formSubdomain = ref('');
-const formProtocols = ref<Set<'http' | 'https' | 'tcp'>>(new Set(['http']));
-const formWorkerId = ref('');
+const formProtocols = ref<Set<Protocol>>(new Set(['http']));
+const formWorkerId = ref<string | undefined>();
 const formInternalPort = ref<number | undefined>();
 const formBaseDomains = ref<Set<string>>(new Set());
 const formPath = ref('');
@@ -29,25 +35,23 @@ watch(() => status.value.baseDomains, (domains) => {
   }
 }, { immediate: true });
 
-const runningContainers = computed(() =>
-  props.containers.filter((c) => c.status === 'running')
+const workerItems = computed(() =>
+  props.containers
+    .filter((c) => c.status === 'running')
+    .map((c) => ({ label: workerLabel(c), value: c.id })),
 );
 
-// Mappings store the worker id in `workerId`; resolve the friendly display
-// name from it. Keyed by the worker UUID `id` so it covers active
-// (running/stopped) AND archived workers — mappings persist across archive,
-// and an archived worker would otherwise render its raw id.
+// Mappings persist across archive, so labels also come from archived workers.
 const workerLabelById = computed(() => {
   const map = new Map<string, string>();
-  for (const c of props.containers) map.set(c.id, c.displayName || shortName(c.id));
-  for (const w of props.archivedWorkers ?? []) map.set(w.id, w.displayName || shortName(w.id));
+  for (const c of props.containers) map.set(c.id, workerLabel(c));
+  for (const w of props.archivedWorkers ?? []) map.set(w.id, workerLabel(w));
   return map;
 });
 
-// Mappings are grouped by their owning worker so the list stays readable as the
-// number of mappings grows. Each group is independently collapsible.
+// Grouped by owning worker; each group collapses on its own.
 const groupedMappings = computed(() => {
-  const groups = new Map<string, typeof mappings.value>();
+  const groups = new Map<string, DomainMapping[]>();
   for (const m of mappings.value) {
     const arr = groups.get(m.workerId);
     if (arr) arr.push(m);
@@ -64,20 +68,16 @@ const groupedMappings = computed(() => {
 
 const collapsedGroups = ref<Set<string>>(new Set());
 function toggleGroup(workerId: string) {
-  const s = collapsedGroups.value;
-  if (s.has(workerId)) s.delete(workerId);
-  else s.add(workerId);
-  collapsedGroups.value = new Set(s);
+  const next = new Set(collapsedGroups.value);
+  if (next.has(workerId)) next.delete(workerId);
+  else next.add(workerId);
+  collapsedGroups.value = next;
 }
 
-// O(1) lookup of a base domain's TLS challenge config, rebuilt only when the
-// status changes (avoids a linear scan per call, and each mapping row calls
-// these several times per render).
-const baseDomainConfigByDomain = computed(() => {
-  const map = new Map<string, (typeof status.value.baseDomainConfigs)[number]>();
-  for (const dc of status.value.baseDomainConfigs) map.set(dc.domain, dc);
-  return map;
-});
+// O(1) lookup of a base domain's TLS challenge config (each row asks several times).
+const baseDomainConfigByDomain = computed(() =>
+  new Map(status.value.baseDomainConfigs.map((dc) => [dc.domain, dc])),
+);
 
 function getChallengeType(baseDomain: string): ChallengeType {
   return baseDomainConfigByDomain.value.get(baseDomain)?.challengeType ?? 'none';
@@ -87,71 +87,78 @@ function getDnsProvider(baseDomain: string): string | undefined {
   return baseDomainConfigByDomain.value.get(baseDomain)?.dnsProvider;
 }
 
-const selectedDomainsAllHaveTls = computed(() => {
-  if (formBaseDomains.value.size === 0) return false;
-  return [...formBaseDomains.value].every((d) => getChallengeType(d) !== 'none');
-});
+function challengeLabel(baseDomain: string): string {
+  const type = getChallengeType(baseDomain);
+  if (type === 'dns') return getDnsProvider(baseDomain) || 'dns';
+  if (type === 'selfsigned') return 'self';
+  return type;
+}
+
+function challengeTitle(baseDomain: string): string {
+  const provider = getDnsProvider(baseDomain);
+  return provider ? `TLS: dns:${provider}` : `TLS: ${getChallengeType(baseDomain)}`;
+}
+
+const selectedDomainsAllHaveTls = computed(() =>
+  formBaseDomains.value.size > 0 && [...formBaseDomains.value].every((d) => getChallengeType(d) !== 'none'),
+);
 
 const availableProtocols = computed(() => {
   const hasTls = selectedDomainsAllHaveTls.value;
   return [
-    { value: 'http' as const, label: 'http', disabled: false },
-    { value: 'https' as const, label: 'https', disabled: !hasTls },
-    { value: 'tcp' as const, label: 'tcp', disabled: !hasTls },
+    { value: 'http' as const, disabled: false },
+    { value: 'https' as const, disabled: !hasTls },
+    { value: 'tcp' as const, disabled: !hasTls },
   ];
 });
 
 /**
- * Wildcard routing is allowed on base domains whose challenge type is `none`
- * (plain HTTP), `dns` (wildcard cert via DNS-01), or `selfsigned` (locally
- * generated wildcard cert). HTTP-01 ACME (`http`) cannot issue wildcard certs,
- * so the checkbox is disabled when any selected base domain uses it.
+ * Wildcard routing works on base domains with challenge `none` (plain HTTP),
+ * `dns` (wildcard cert via DNS-01) or `selfsigned`; HTTP-01 ACME (`http`)
+ * cannot issue wildcard certificates.
  */
-const wildcardAllowed = computed(() => {
-  if (formBaseDomains.value.size === 0) return false;
-  return [...formBaseDomains.value].every((d) => getChallengeType(d) !== 'http');
-});
+const wildcardAllowed = computed(() =>
+  formBaseDomains.value.size > 0 && [...formBaseDomains.value].every((d) => getChallengeType(d) !== 'http'),
+);
 
 function toggleBaseDomain(domain: string) {
-  const s = formBaseDomains.value;
-  if (s.has(domain)) {
-    if (s.size > 1) s.delete(domain);
+  const next = new Set(formBaseDomains.value);
+  if (next.has(domain)) {
+    if (next.size > 1) next.delete(domain);
   } else {
-    s.add(domain);
+    next.add(domain);
   }
-  formBaseDomains.value = new Set(s);
+  formBaseDomains.value = next;
 }
 
-function toggleProtocol(value: 'http' | 'https' | 'tcp') {
-  const s = formProtocols.value;
+function toggleProtocol(value: Protocol) {
+  const next = new Set(formProtocols.value);
   if (value === 'tcp') {
-    // TCP is exclusive — selecting it deselects http/https and vice versa
-    s.clear();
-    s.add('tcp');
+    // TCP is exclusive — selecting it deselects http/https and vice versa.
+    next.clear();
+    next.add('tcp');
   } else {
-    s.delete('tcp');
-    if (s.has(value)) {
-      // Don't allow deselecting the last protocol
-      if (s.size > 1) s.delete(value);
+    next.delete('tcp');
+    if (next.has(value)) {
+      if (next.size > 1) next.delete(value); // keep at least one protocol
     } else {
-      s.add(value);
+      next.add(value);
     }
   }
-  formProtocols.value = new Set(s);
+  formProtocols.value = next;
 }
 
-// Reset protocol if it becomes invalid when base domain changes
+// Drop TLS-only protocols when the selected base domains have no TLS.
 watch(selectedDomainsAllHaveTls, (hasTls) => {
-  if (!hasTls) {
-    formProtocols.value.delete('https');
-    formProtocols.value.delete('tcp');
-    if (formProtocols.value.size === 0) formProtocols.value.add('http');
-    formProtocols.value = new Set(formProtocols.value);
-  }
+  if (hasTls) return;
+  const next = new Set(formProtocols.value);
+  next.delete('https');
+  next.delete('tcp');
+  if (next.size === 0) next.add('http');
+  formProtocols.value = next;
 });
 
-// Clear wildcard flag if the selected base domain stops supporting it (e.g.
-// user switches from :dns:provider to :http ACME by adjusting the selection).
+// A base domain that cannot issue wildcard certs clears the wildcard flag.
 watch(wildcardAllowed, (allowed) => {
   if (!allowed) formWildcard.value = false;
 });
@@ -161,7 +168,7 @@ function resetForm() {
   formPath.value = '';
   formBaseDomains.value = new Set(status.value.baseDomains.length > 0 ? [status.value.baseDomains[0]!] : []);
   formProtocols.value = new Set(['http']);
-  formWorkerId.value = '';
+  formWorkerId.value = undefined;
   formInternalPort.value = undefined;
   formAuthEnabled.value = false;
   formAuthUsername.value = '';
@@ -180,6 +187,9 @@ async function handleCreate() {
   const protocols = [...formProtocols.value];
   const domains = [...formBaseDomains.value];
   const useWildcard = formWildcard.value && wildcardAllowed.value;
+  const workerId = formWorkerId.value;
+  const internalPort = formInternalPort.value;
+  // Every selected protocol × base domain becomes one mapping (single batch request).
   const items = domains.flatMap((baseDomain) =>
     protocols.map((protocol) => ({
       subdomain: formSubdomain.value,
@@ -187,34 +197,43 @@ async function handleCreate() {
       ...(protocol !== 'tcp' && formPath.value ? { path: formPath.value } : {}),
       protocol,
       ...(useWildcard ? { wildcard: true } : {}),
-      workerId: formWorkerId.value,
-      internalPort: formInternalPort.value!,
+      workerId,
+      internalPort,
       ...(protocol !== 'tcp' && formAuthEnabled.value && formAuthUsername.value && formAuthPassword.value
         ? { basicAuth: { username: formAuthUsername.value, password: formAuthPassword.value } }
         : {}),
     })),
   );
+  saving.value = true;
   try {
     await createMappings(items);
     resetForm();
   } catch (err) {
-    const e = err as { data?: { statusMessage?: string; message?: string }; statusMessage?: string };
-    formError.value = e?.data?.statusMessage || e?.data?.message || e?.statusMessage || 'Failed to create domain mapping';
+    formError.value = fetchErrorMessage(err, 'Failed to create domain mapping');
+  } finally {
+    saving.value = false;
   }
 }
 
-const protocolColors: Record<string, string> = {
-  http: 'bg-blue-100 dark:bg-blue-900 text-blue-700 dark:text-blue-300',
-  https: 'bg-green-100 dark:bg-green-900 text-green-700 dark:text-green-300',
-  tcp: 'bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300',
-};
+async function handleRemove(m: DomainMapping) {
+  try {
+    await removeMapping(m.id);
+  } catch (err) {
+    toast.add({
+      title: 'Could not remove the mapping',
+      description: fetchErrorMessage(err, 'The domain mapping is still active.'),
+      color: 'error',
+      icon: 'i-lucide-circle-alert',
+    });
+  }
+}
 
-const challengeColors: Record<string, string> = {
-  none: 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400',
-  http: 'bg-emerald-100 dark:bg-emerald-900 text-emerald-700 dark:text-emerald-300',
-  dns: 'bg-cyan-100 dark:bg-cyan-900 text-cyan-700 dark:text-cyan-300',
-  selfsigned: 'bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300',
-};
+const PROTOCOL_COLORS: Record<Protocol, BadgeColor> = { http: 'info', https: 'success', tcp: 'secondary' };
+const CHALLENGE_COLORS: Record<ChallengeType, BadgeColor> = { none: 'neutral', http: 'success', dns: 'info', selfsigned: 'warning' };
+
+function mappingHost(m: DomainMapping): string {
+  return `${m.wildcard ? '*.' : ''}${m.subdomain ? `${m.subdomain}.${m.baseDomain}` : m.baseDomain}${m.path || ''}`;
+}
 
 // An in-place download: window.open would spawn an in-app browser in an
 // installed (standalone) PWA.
@@ -226,291 +245,326 @@ function downloadCaCert() {
   a.click();
   a.remove();
 }
-
-function openForm() {
-  showForm.value = true;
-}
-
-function closeForm() {
-  showForm.value = false;
-}
 </script>
 
 <template>
-  <div class="flex flex-col gap-2">
+  <section class="space-y-2" aria-labelledby="domain-mappings-heading">
+    <div class="flex items-center gap-2">
+      <h2 id="domain-mappings-heading" class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted">
+        <UIcon name="i-lucide-globe" class="size-3.5" />
+        Domain mappings
+      </h2>
+      <UBadge v-if="mappings.length" color="neutral" variant="subtle" size="sm" class="tabular-nums">{{ mappings.length }}</UBadge>
+      <div class="ms-auto flex items-center gap-1">
+        <UButton
+          v-if="status.hasSelfSignedCa"
+          size="xs"
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-file-down"
+          title="Download the CA certificate (trust it in your browser / OS for the self-signed domains)"
+          @click="downloadCaCert"
+        >
+          CA cert
+        </UButton>
+        <UButton
+          v-if="!showForm"
+          size="xs"
+          color="primary"
+          variant="soft"
+          icon="i-lucide-plus"
+          aria-label="Add domain mapping"
+          @click="showForm = true"
+        >
+          Add
+        </UButton>
+      </div>
+    </div>
+
     <!-- Add mapping form -->
-    <div v-if="showForm" class="flex flex-col gap-1.5 bg-gray-100 dark:bg-gray-800 rounded p-2 text-xs">
-      <div class="flex gap-1.5">
-        <div class="flex shrink-0">
+    <form
+      v-if="showForm"
+      class="space-y-2 rounded-lg border border-default bg-(--app-card-bg) p-2.5 text-xs"
+      aria-label="New domain mapping"
+      @submit.prevent="handleCreate"
+    >
+      <div class="flex gap-2">
+        <div class="inline-flex shrink-0 overflow-hidden rounded-md border border-accented" role="group" aria-label="Protocol">
           <button
             v-for="p in availableProtocols"
             :key="p.value"
             type="button"
             :disabled="p.disabled"
-            class="px-2 py-1 text-xs font-medium border transition-colors first:rounded-l last:rounded-r"
-            :class="[
-              formProtocols.has(p.value)
-                ? 'bg-primary-600 dark:bg-primary-500 text-white border-primary-600 dark:border-primary-500'
-                : 'bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-400 border-gray-300 dark:border-gray-600',
-              p.disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:opacity-80',
-            ]"
-            :title="p.disabled ? 'No TLS configured' : ''"
+            class="segmented-option"
+            :title="p.disabled ? 'Needs a base domain with TLS' : `Route ${p.value}`"
             :aria-pressed="formProtocols.has(p.value)"
             @click="!p.disabled && toggleProtocol(p.value)"
           >
-            {{ p.label }}
+            {{ p.value }}
           </button>
         </div>
-        <select
+        <USelect
           v-model="formWorkerId"
+          :items="workerItems"
+          size="sm"
+          :placeholder="workerItems.length ? 'Worker' : 'No running worker'"
+          :disabled="workerItems.length === 0"
           aria-label="Worker"
-          class="bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-primary-500/40 flex-1 min-w-0"
-        >
-          <option value="" disabled>Worker</option>
-          <option v-for="c in runningContainers" :key="c.id" :value="c.id">
-            {{ c.displayName || shortName(c.id) }}
-          </option>
-        </select>
+          class="min-w-0 flex-1"
+        />
       </div>
-      <div class="flex gap-1.5 items-center">
-        <input
+      <div class="flex items-center gap-2">
+        <UInput
           v-model="formSubdomain"
-          type="text"
+          size="sm"
           placeholder="subdomain (optional)"
           aria-label="Subdomain (optional)"
           autocapitalize="off"
           autocorrect="off"
           spellcheck="false"
-          class="bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-primary-500/40 flex-1 min-w-0"
+          class="min-w-0 flex-1"
         />
-        <div v-if="multiDomain" class="flex shrink-0">
-          <button
-            v-for="d in status.baseDomains"
-            :key="d"
-            type="button"
-            class="px-1.5 py-1 text-[10px] font-medium border transition-colors first:rounded-l last:rounded-r"
-            :class="[
-              formBaseDomains.has(d)
-                ? 'bg-primary-600 dark:bg-primary-500 text-white border-primary-600 dark:border-primary-500'
-                : 'bg-gray-200 dark:bg-gray-700 text-gray-400 dark:text-gray-500 border-gray-300 dark:border-gray-600',
-            ]"
-            :title="`${getChallengeType(d)}${getDnsProvider(d) ? ':' + getDnsProvider(d) : ''}`"
-            :aria-pressed="formBaseDomains.has(d)"
-            @click="toggleBaseDomain(d)"
-          >
-            .{{ d }}
-          </button>
-        </div>
-        <span v-else class="text-gray-400 dark:text-gray-500 text-[10px] shrink-0">.{{ status.baseDomains[0] }}</span>
+        <span v-if="!multiDomain" class="shrink-0 font-mono text-muted">.{{ status.baseDomains[0] }}</span>
       </div>
-      <div class="flex gap-1.5 items-center">
-        <input
+      <!-- Several base domains: pick one or more (one mapping per domain). -->
+      <div
+        v-if="multiDomain"
+        class="flex flex-wrap gap-1"
+        role="group"
+        aria-label="Base domains"
+      >
+        <button
+          v-for="d in status.baseDomains"
+          :key="d"
+          type="button"
+          class="segmented-option rounded-md border border-accented"
+          :title="challengeTitle(d)"
+          :aria-pressed="formBaseDomains.has(d)"
+          @click="toggleBaseDomain(d)"
+        >
+          .{{ d }}
+        </button>
+      </div>
+      <div class="flex items-center gap-2">
+        <UInput
           v-if="!formProtocols.has('tcp')"
           v-model="formPath"
-          type="text"
+          size="sm"
           placeholder="path (optional, e.g. /api)"
           aria-label="Path (optional)"
           autocapitalize="off"
           autocorrect="off"
           spellcheck="false"
-          class="bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-primary-500/40 flex-1 min-w-0"
+          class="min-w-0 flex-1"
         />
-        <input
+        <UInput
           v-model.number="formInternalPort"
           type="number"
+          min="1"
+          max="65535"
           inputmode="numeric"
-          pattern="[0-9]*"
           enterkeyhint="done"
+          size="sm"
           placeholder="Internal port"
           aria-label="Internal port"
-          class="bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-primary-500/40 flex-1 min-w-0"
+          class="min-w-0 flex-1"
         />
       </div>
+
       <label
-        class="flex items-start gap-2 text-gray-700 dark:text-gray-300 text-xs rounded border border-gray-300 dark:border-gray-600 bg-gray-200/50 dark:bg-gray-700/40 px-2 py-1.5"
-        :class="wildcardAllowed ? 'cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-700/70' : 'opacity-60 cursor-not-allowed'"
+        class="option-row"
+        :class="wildcardAllowed ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'"
         :title="wildcardAllowed
-          ? 'Routes every single-label prefix of this host (e.g. foo.sub.domain.com) to the same worker. Works for http, https, and tcp. TLS variants use a wildcard certificate issued once per host.'
-          : 'Wildcard routing is unavailable when the selected base domain uses HTTP-01 ACME. Configure the base domain as :none (plain http), :dns:provider, or :selfsigned to enable wildcard routing.'"
+          ? 'Routes every single-label prefix of this host (e.g. foo.sub.domain.com) to the same worker. Works for http, https and tcp. TLS variants use a wildcard certificate issued once per host.'
+          : 'Wildcard routing is unavailable when the selected base domain uses HTTP-01 ACME. Configure the base domain as :none (plain http), :dns:provider or :selfsigned to enable it.'"
       >
         <input
           v-model="formWildcard"
           type="checkbox"
           :disabled="!wildcardAllowed"
-          class="rounded mt-0.5 shrink-0"
+          class="mt-0.5 shrink-0 accent-(--ui-primary)"
           data-testid="wildcard-checkbox"
-        />
-        <span class="flex-1 min-w-0">
-          <span class="font-medium">Wildcard subdomain</span>
-          <span v-if="formWildcard && wildcardAllowed" class="font-mono text-primary-600 dark:text-primary-400 block text-[10px] mt-0.5 truncate">
+        >
+        <span class="min-w-0 flex-1">
+          <span class="font-medium text-highlighted">Wildcard subdomain</span>
+          <span v-if="formWildcard && wildcardAllowed" class="mt-0.5 block truncate font-mono text-primary">
             matches *.{{ formSubdomain ? formSubdomain + '.' : '' }}{{ [...formBaseDomains][0] || status.baseDomains[0] }}
           </span>
-          <span v-else class="text-gray-500 dark:text-gray-500 block text-[10px] mt-0.5">
-            Also route any single-label prefix (e.g. *.sub.domain)
-          </span>
+          <span v-else class="mt-0.5 block text-muted">Also route any single-label prefix (e.g. *.sub.domain)</span>
         </span>
       </label>
-      <div
-        v-if="!formProtocols.has('tcp')"
-        class="rounded border border-gray-300 dark:border-gray-600 bg-gray-200/50 dark:bg-gray-700/40"
-      >
+
+      <div v-if="!formProtocols.has('tcp')" class="rounded-md border border-default">
         <label
-          class="flex items-start gap-2 text-gray-700 dark:text-gray-300 text-xs cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-700/70 rounded px-2 py-1.5"
+          class="option-row option-row-flush"
           title="Protect this route with HTTP Basic authentication. Traefik returns 401 until the user provides a matching username and password."
         >
           <input
             v-model="formAuthEnabled"
             type="checkbox"
-            class="rounded mt-0.5 shrink-0"
+            class="mt-0.5 shrink-0 accent-(--ui-primary)"
             data-testid="basic-auth-checkbox"
-          />
-          <span class="flex-1 min-w-0">
-            <span class="font-medium">Basic auth</span>
-            <span v-if="!formAuthEnabled" class="text-gray-500 dark:text-gray-500 block text-[10px] mt-0.5">
+          >
+          <span class="min-w-0 flex-1">
+            <span class="font-medium text-highlighted">Basic auth</span>
+            <span v-if="!formAuthEnabled" class="mt-0.5 block text-muted">
               Prompt for a username and password before routing (HTTP 401 challenge)
             </span>
           </span>
         </label>
-        <div v-if="formAuthEnabled" class="flex gap-1.5 px-2 pb-2">
-          <input
+        <div v-if="formAuthEnabled" class="flex gap-2 px-2 pb-2">
+          <UInput
             v-model="formAuthUsername"
-            type="text"
+            size="sm"
             placeholder="Username"
             aria-label="Username"
             autocomplete="off"
             autocapitalize="off"
             autocorrect="off"
             spellcheck="false"
-            class="bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-primary-500/40 flex-1 min-w-0"
+            class="min-w-0 flex-1"
           />
-          <input
+          <UInput
             v-model="formAuthPassword"
             type="password"
+            size="sm"
             placeholder="Password"
             aria-label="Password"
             autocomplete="new-password"
-            class="bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 border border-gray-300 dark:border-gray-600 rounded px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-primary-500/40 flex-1 min-w-0"
+            class="min-w-0 flex-1"
           />
         </div>
       </div>
-      <div
-        v-else
-        class="flex items-start gap-2 text-xs rounded border border-gray-300 dark:border-gray-600 bg-gray-200/50 dark:bg-gray-700/40 px-2 py-1.5 text-gray-700 dark:text-gray-300 opacity-80"
-        data-testid="tcp-no-auth-hint"
-      >
-        <UIcon name="i-lucide-info" class="size-3.5 mt-0.5 shrink-0 text-gray-500 dark:text-gray-400" />
-        <span class="flex-1 min-w-0">
-          <span class="font-medium">Basic auth</span>
-          <span class="text-gray-500 dark:text-gray-500 block text-[10px] mt-0.5 leading-tight">
+      <div v-else class="option-row" data-testid="tcp-no-auth-hint">
+        <UIcon name="i-lucide-info" class="mt-0.5 size-3.5 shrink-0 text-muted" />
+        <span class="min-w-0 flex-1">
+          <span class="font-medium text-highlighted">Basic auth</span>
+          <span class="mt-0.5 block leading-snug text-muted">
             HTTP-level authentication does not apply to TCP routes — Traefik
             forwards raw bytes and cannot read HTTP headers. Use IP-level
             restrictions or a protocol-aware reverse proxy inside the worker.
           </span>
         </span>
       </div>
-      <p
-        v-if="formError"
-        role="alert"
-        class="text-red-600 dark:text-red-400 text-[10px] flex items-start gap-1"
-        data-testid="domain-mapping-error"
-      >
-        <UIcon name="i-lucide-alert-circle" class="size-3 mt-px shrink-0" />
-        <span class="flex-1 min-w-0">{{ formError }}</span>
+
+      <p v-if="formError" role="alert" class="flex items-start gap-1.5 text-error" data-testid="domain-mapping-error">
+        <UIcon name="i-lucide-circle-alert" class="mt-px size-3.5 shrink-0" />
+        <span class="min-w-0 flex-1">{{ formError }}</span>
       </p>
-      <div class="flex gap-1.5 justify-end">
-        <UButton size="xs" color="neutral" variant="ghost" @click="closeForm">
-          Cancel
-        </UButton>
-        <UButton size="xs" color="primary" variant="solid" @click="handleCreate">
-          Add
-        </UButton>
+      <div class="flex justify-end gap-1.5">
+        <UButton size="xs" color="neutral" variant="ghost" @click="resetForm">Cancel</UButton>
+        <UButton size="xs" type="submit" :loading="saving">Add mapping</UButton>
       </div>
-    </div>
+    </form>
 
-    <div v-if="!showForm" class="flex gap-1.5 items-center">
-      <UButton size="xs" color="primary" variant="solid" @click="openForm">
-        + Map
-      </UButton>
-      <UButton
-        v-if="status.hasSelfSignedCa"
-        size="xs"
-        color="neutral"
-        variant="ghost"
-        title="Download CA certificate (trust in browser for self-signed domains)"
-        @click="downloadCaCert"
-      >
-        <UIcon name="i-lucide-file-down" class="size-3 mr-0.5" />
-        CA cert
-      </UButton>
-    </div>
+    <p v-if="mappings.length === 0 && !showForm" class="rounded-lg border border-dashed border-default px-3 py-3 text-center text-xs text-muted">
+      No domain mappings. Route a (sub)domain to a worker port with <span class="font-medium text-toned">Add</span>.
+    </p>
 
-    <!-- Mappings list, grouped by worker -->
-    <div v-if="mappings.length === 0 && !showForm" class="text-gray-500 dark:text-gray-400 text-xs text-center py-1">
-      No active domain mappings
-    </div>
-    <div v-for="g in groupedMappings" :key="g.workerId" class="flex flex-col gap-1">
+    <!-- Mappings, grouped by worker -->
+    <div v-for="g in groupedMappings" :key="g.workerId" class="space-y-1">
       <button
         type="button"
-        class="flex items-center gap-1.5 w-full text-left text-xs font-medium text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-800/60 rounded px-1 py-1 transition-colors min-w-0"
+        class="flex w-full min-w-0 items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs font-medium text-toned hover:bg-elevated hover:text-highlighted transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         :aria-expanded="!collapsedGroups.has(g.workerId)"
         @click="toggleGroup(g.workerId)"
       >
         <UIcon
           :name="collapsedGroups.has(g.workerId) ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'"
-          class="size-3.5 shrink-0 text-gray-400 dark:text-gray-500"
+          class="size-3.5 shrink-0 text-dimmed"
         />
-        <span class="truncate min-w-0 flex-1" :title="g.label">{{ g.label }}</span>
-        <span class="shrink-0 text-[10px] text-gray-500 dark:text-gray-400 bg-gray-200 dark:bg-gray-700 rounded-full px-1.5 leading-4 tabular-nums">
-          {{ g.mappings.length }}
-        </span>
+        <span class="min-w-0 flex-1 truncate" :title="g.label">{{ g.label }}</span>
+        <UBadge color="neutral" variant="subtle" size="sm" class="tabular-nums">{{ g.mappings.length }}</UBadge>
       </button>
-      <div v-if="!collapsedGroups.has(g.workerId)" class="flex flex-col gap-1 pl-2">
-        <div
+      <ul v-if="!collapsedGroups.has(g.workerId)" class="space-y-1 ps-2">
+        <li
           v-for="m in g.mappings"
           :key="m.id"
-          class="flex items-center gap-1.5 text-xs bg-gray-100 dark:bg-gray-800 rounded px-2 py-1 min-w-0"
+          class="flex min-w-0 flex-wrap items-center gap-1.5 rounded-md border border-default bg-(--app-card-bg) px-2 py-1 text-xs"
         >
-          <span
-            class="px-1 rounded text-[10px] font-medium shrink-0"
-            :class="protocolColors[m.protocol]"
-          >
-            {{ m.protocol }}
-          </span>
-          <span
-            class="px-1 rounded text-[10px] shrink-0"
-            :class="challengeColors[getChallengeType(m.baseDomain)]"
-            :title="getDnsProvider(m.baseDomain) ? `dns:${getDnsProvider(m.baseDomain)}` : getChallengeType(m.baseDomain)"
-          >
-            {{ getChallengeType(m.baseDomain) === 'dns' ? getDnsProvider(m.baseDomain) : getChallengeType(m.baseDomain) === 'selfsigned' ? 'self' : getChallengeType(m.baseDomain) }}
-          </span>
-          <span
-            v-if="m.wildcard"
-            class="px-1 rounded text-[10px] font-medium shrink-0 bg-indigo-100 dark:bg-indigo-900 text-indigo-700 dark:text-indigo-300"
-            title="Also matches any single-label subdomain of this host"
-          >
+          <UBadge :color="PROTOCOL_COLORS[m.protocol]" variant="subtle" size="sm" class="shrink-0">{{ m.protocol }}</UBadge>
+          <UBadge :color="CHALLENGE_COLORS[getChallengeType(m.baseDomain)]" variant="outline" size="sm" class="shrink-0" :title="challengeTitle(m.baseDomain)">
+            {{ challengeLabel(m.baseDomain) }}
+          </UBadge>
+          <UBadge v-if="m.wildcard" color="primary" variant="subtle" size="sm" class="shrink-0" title="Also matches any single-label subdomain of this host">
             wildcard
+          </UBadge>
+          <span class="flex min-w-0 flex-1 basis-32 items-center gap-1.5">
+            <span class="min-w-0 truncate font-mono text-highlighted" :title="mappingHost(m)">{{ mappingHost(m) }}</span>
+            <UIcon v-if="m.basicAuth" name="i-lucide-lock" class="size-3.5 shrink-0 text-warning" role="img" aria-label="Basic auth enabled" />
+            <UIcon name="i-lucide-arrow-right" class="size-3 shrink-0 text-dimmed" aria-hidden="true" />
+            <span class="shrink-0 font-mono text-muted">:{{ m.internalPort }}</span>
           </span>
-          <span class="text-gray-700 dark:text-gray-300 font-mono truncate min-w-0">{{ m.wildcard ? '*.' : '' }}{{ m.subdomain ? `${m.subdomain}.${m.baseDomain}` : m.baseDomain }}{{ m.path || '' }}</span>
-          <UIcon
-            v-if="m.basicAuth"
-            name="i-lucide-lock"
-            class="size-3 text-amber-500 shrink-0"
-            role="img"
-            aria-label="Basic auth enabled"
-          />
-          <span class="text-gray-400 dark:text-gray-600 shrink-0">&rarr;</span>
-          <span class="text-gray-500 dark:text-gray-400 font-mono shrink-0">:{{ m.internalPort }}</span>
-          <button
-            type="button"
-            class="text-gray-400 dark:text-gray-500 hover:text-red-500 dark:hover:text-red-400 transition-colors shrink-0 p-0.5 ml-auto pointer-coarse:p-2 pointer-coarse:-my-1.5"
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            icon="i-lucide-x"
             title="Remove mapping"
             aria-label="Remove mapping"
-            @click="removeMapping(m.id)"
-          >
-            <UIcon name="i-lucide-x" class="size-3" />
-          </button>
-        </div>
-      </div>
+            class="-my-1 ms-auto shrink-0 text-dimmed hover:text-error pointer-coarse:p-2"
+            @click="handleRemove(m)"
+          />
+        </li>
+      </ul>
     </div>
-  </div>
+  </section>
 </template>
+
+<style scoped>
+.segmented-option {
+  padding: 0.25rem 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  color: var(--ui-text-muted);
+  background: var(--ui-bg);
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.segmented-option + .segmented-option:not(.rounded-md) {
+  border-inline-start: 1px solid var(--ui-border-accented);
+}
+
+.segmented-option:hover:not(:disabled) {
+  color: var(--ui-text-highlighted);
+}
+
+.segmented-option[aria-pressed="true"] {
+  background: var(--ui-primary);
+  color: var(--ui-text-inverted);
+}
+
+.segmented-option:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.segmented-option:focus-visible {
+  outline: 2px solid var(--ui-primary);
+  outline-offset: -2px;
+}
+
+.option-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.375rem 0.5rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--ui-border);
+}
+
+.option-row-flush {
+  border: 0;
+}
+
+label.option-row:not(.cursor-not-allowed):hover {
+  background: var(--ui-bg-elevated);
+}
+
+@media (pointer: coarse) {
+  .segmented-option {
+    padding-block: 0.5rem;
+  }
+}
+</style>

@@ -103,7 +103,7 @@ async function copyCommand() {
       v-if="instance.status === 'running' && hasKey === false"
       class="mt-1.5 text-xs text-amber-700 dark:text-amber-400"
     >
-      Public key not configured — add one in <strong>Account → SSH Access</strong> so sshd will accept logins.
+      Public key not configured — add one in <strong>Account → SSH</strong> (Your public key) so sshd will accept logins.
     </p>
   </div>
 </template>

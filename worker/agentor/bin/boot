@@ -1,0 +1,220 @@
+#!/bin/bash
+# Agentor worker entrypoint — runs the boot phases in /opt/agentor/boot.d.
+#
+# Each phase file defines metadata and a `phase_run` function:
+#   PHASE_ID=docker              stable id (loading screen, boot-status.json)
+#   PHASE_LABEL="Docker daemon"  label shown while it runs
+#   PHASE_TIMEOUT=60             seconds; the phase is killed after that (0 = no
+#                                limit — only for a limit the user set to 0)
+#   PHASE_CRITICAL=no            yes → a failure aborts the boot (container exits)
+#   PHASE_KIND=step              step   (shown on the loading screen, counted in TOTAL)
+#                                hidden (runs silently)
+#                                final  (runs after READY, e.g. the launch)
+# Every phase runs in its own bash process under `timeout`, with stdin from
+# /dev/null and the environment the earlier phases exported (/run/agentor/env.sh).
+# A non-zero exit or a timeout marks the phase `warn` and the boot goes on —
+# only critical phases (tmux, agent data) abort it. A phase reports a custom
+# result label with phase_done / phase_warn / phase_skip (lib/common.sh).
+#
+# Outputs:
+#   /run/agentor/boot.events       loading-screen protocol, append-only:
+#                                  BOOT|<ms>  TOTAL|<n>  <id>|active|<label>
+#                                  <id>|done|<label>|<elapsed ms>  <id>|warn|…|<ms>
+#                                  <id>|skip|<label>  READY|
+#   /run/agentor/boot-status.json  machine-readable state (`agentor status`)
+#   /var/log/agentor/boot.log      this boot's output (previous boot: boot.prev.log)
+set -o pipefail
+. /opt/agentor/lib/common.sh
+
+# --- Runtime directories ----------------------------------------------------
+# /run/agentor is a root-owned tmpfs the orchestrator mounts; older
+# orchestrators don't, so create it if needed. Stale files from a previous run
+# (no tmpfs) are removed so nothing from the last boot leaks into this one.
+sudo mkdir -p "$AGENTOR_RUN" "$AGENTOR_LOG_DIR" \
+    && sudo chown "$AGENT_USER:$AGENT_USER" "$AGENTOR_RUN" "$AGENTOR_LOG_DIR" \
+    && chmod 0755 "$AGENTOR_RUN" \
+    || { echo "[boot] error: cannot prepare $AGENTOR_RUN" >&2; sleep 5; exit 1; }
+rm -rf "${AGENTOR_RUN:?}"/{env.sh,settings.json,boot.events,boot-status.json,platform-guide.md,phase-*.result,ssh}
+
+[ -f "$AGENTOR_LOG_DIR/boot.log" ] && mv -f "$AGENTOR_LOG_DIR/boot.log" "$AGENTOR_LOG_DIR/boot.prev.log"
+exec > >(tee -a "$AGENTOR_LOG_DIR/boot.log") 2>&1
+
+# Phase metadata and the tmux socket must come from the phase files and the
+# boot, never from the container environment (e.g. an account env var named
+# PHASE_CRITICAL would make every phase critical).
+unset PHASE_ID PHASE_LABEL PHASE_TIMEOUT PHASE_CRITICAL PHASE_KIND PHASE_RESULT_FILE TMUX TMUX_PANE
+
+export AGENTOR_BOOT_MS
+AGENTOR_BOOT_MS=$(now_ms)
+# The runner re-sources env.sh itself before every phase; the guard stops
+# BASH_ENV from doing it a second time in the phases' shells.
+export AGENTOR_ENV_LOADED=1
+BOOT_STARTED_AT=$(date -u +%FT%TZ)
+: > "$AGENTOR_ENV_FILE" && chmod 0600 "$AGENTOR_ENV_FILE"
+
+# --- Phase discovery ----------------------------------------------------------
+# Metadata is read by sourcing each file in a subshell (phase files only define
+# variables and functions at the top level). A file that cannot be sourced (a
+# syntax or arithmetic error aborts the subshell before it prints anything)
+# still gets an id — its file name — so it can never leave an empty array
+# subscript, which would abort the whole phase loop and report the boot ready
+# with the remaining phases skipped. It then runs as a plain step, fails while
+# being sourced and shows as `warn`. Returns 1 in that case.
+phase_meta() {
+    local out base
+    base=$(basename "$1" .sh)
+    out=$( ( unset PHASE_ID PHASE_LABEL PHASE_TIMEOUT PHASE_CRITICAL PHASE_KIND
+             . "$1" > /dev/null 2>&1
+             printf '%s\t%s\t%s\t%s\t%s\n' "${PHASE_ID:-$base}" "${PHASE_LABEL:-$base}" \
+                 "${PHASE_TIMEOUT:-60}" "${PHASE_CRITICAL:-no}" "${PHASE_KIND:-step}" ) 2>/dev/null )
+    if [ -z "$out" ] || [[ $out == $'\t'* ]]; then
+        printf '%s\t%s\t60\tno\tstep\n' "$base" "$base"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+PHASE_FILES=()
+declare -A P_LABEL=() P_KIND=() P_CRIT=() P_STATUS=() P_EXIT=() P_MS=()
+P_ORDER=()
+TOTAL=0
+for f in "$AGENTOR_HOME"/boot.d/*.sh; do
+    [ -f "$f" ] || continue
+    meta=$(phase_meta "$f") || warn "boot: cannot read the metadata of $(basename "$f") — running it as a plain step"
+    IFS=$'\t' read -r id label _ crit kind <<< "$meta"
+    PHASE_FILES+=("$f")
+    P_ORDER+=("$id")
+    P_LABEL[$id]=$label
+    P_KIND[$id]=$kind
+    P_CRIT[$id]=$crit
+    P_STATUS[$id]=pending
+    [ "$kind" = step ] && TOTAL=$((TOTAL + 1))
+done
+
+event() { printf '%s\n' "$*" >> "$AGENTOR_EVENTS_FILE"; }
+echo "BOOT|$AGENTOR_BOOT_MS" > "$AGENTOR_EVENTS_FILE"
+event "TOTAL|$TOTAL"
+
+BOOT_STATE=booting
+READY_AT=
+write_status() {
+    local id tmp="$AGENTOR_STATUS_FILE.tmp"
+    # One jq per write: the phases go in as TSV (labels never contain tabs).
+    for id in "${P_ORDER[@]}"; do
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "${P_LABEL[$id]}" "${P_STATUS[$id]}" "${P_KIND[$id]}" \
+            "${P_CRIT[$id]}" "${P_EXIT[$id]:-}" "${P_MS[$id]:-}"
+    done | jq -R -s --arg state "$BOOT_STATE" --arg started "$BOOT_STARTED_AT" \
+        --arg ready "$READY_AT" --arg log "$AGENTOR_LOG_DIR/boot.log" \
+        --arg settings "$(settings_get .source)" '
+        def num: if . == "" then null else tonumber end;
+        { state: $state, startedAt: $started, readyAt: (if $ready == "" then null else $ready end),
+          settingsSource: (if $settings == "" then null else $settings end), log: $log,
+          phases: (split("\n") | map(select(length > 0) | split("\t")
+            | { id: .[0], label: .[1], status: .[2], kind: .[3], critical: (.[4] == "yes"),
+                exitCode: (.[5] | num), durationMs: (.[6] | num) })) }' \
+        > "$tmp" 2>/dev/null && mv -f "$tmp" "$AGENTOR_STATUS_FILE"
+}
+write_status
+
+log "boot: ${#PHASE_FILES[@]} phases ($TOTAL shown)"
+
+# --- Phase execution ----------------------------------------------------------
+run_phase() {
+    local f=$1 id label timeout crit kind rc start elapsed result status rlabel meta meta_ok=true
+    # Re-read the metadata with the environment exported so far (a timeout may
+    # depend on a variable the environment sets, e.g. AGENTOR_SETUP_TIMEOUT).
+    meta=$(phase_meta "$f") || meta_ok=false
+    IFS=$'\t' read -r id label timeout crit kind <<< "$meta"
+    # Phase files sanitize user-set limits (tunable_int); anything else that is
+    # not a number is a bug in the phase file — fall back to a minute.
+    [[ $timeout =~ ^[0-9]{1,9}$ ]] || { warn "phase $id: invalid timeout '$timeout' — using 60s"; timeout=60; }
+
+    export PHASE_ID=$id PHASE_LABEL=$label PHASE_RESULT_FILE="$AGENTOR_RUN/phase-$id.result"
+    : > "$PHASE_RESULT_FILE"
+    [ "$kind" = step ] && event "$id|active|$label"
+    P_STATUS[$id]=active
+    write_status
+
+    start=$(now_ms)
+    # `timeout 0` disables the limit (a user-set AGENTOR_*_TIMEOUT=0).
+    timeout -k 10 "$timeout" bash -c '
+        set -o pipefail
+        . /opt/agentor/lib/common.sh
+        [ -r "$AGENTOR_ENV_FILE" ] && . "$AGENTOR_ENV_FILE"
+        . "$1" || exit 1
+        phase_run
+    ' "phase:$id" "$f" < /dev/null
+    rc=$?
+    elapsed=$(( $(now_ms) - start ))
+
+    result=$(tail -n 1 "$PHASE_RESULT_FILE" 2>/dev/null)
+    status=${result%%|*}
+    rlabel=${result#*|}
+    [ -n "$result" ] || { status=; rlabel=; }
+    [ -n "$rlabel" ] || rlabel=$label
+    if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$timeout" -gt 0 ]; then
+        status=warn
+        rlabel="$label (timed out after ${timeout}s)"
+    elif [ "$rc" -ne 0 ]; then
+        [ "$status" = warn ] || rlabel="$label (failed)"
+        status=warn
+    elif [ -z "$status" ]; then
+        status=done
+    fi
+    # A phase file that could not be sourced cleanly never counts as done.
+    if ! $meta_ok && [ "$status" != warn ]; then
+        status=warn
+        rlabel="$label (phase file has errors)"
+    fi
+    rm -f "$PHASE_RESULT_FILE"
+
+    if [ "$kind" = step ]; then
+        case $status in
+            skip) event "$id|skip|$rlabel" ;;
+            *) event "$id|$status|$rlabel|$elapsed" ;;
+        esac
+    fi
+    P_STATUS[$id]=$status
+    P_LABEL[$id]=$rlabel
+    P_EXIT[$id]=$rc
+    P_MS[$id]=$elapsed
+    [ "$status" = warn ] && warn "phase $id: $rlabel (exit $rc, ${elapsed}ms)"
+
+    # Pick up what the phase exported.
+    [ -r "$AGENTOR_ENV_FILE" ] && . "$AGENTOR_ENV_FILE"
+    unset PHASE_ID PHASE_LABEL PHASE_RESULT_FILE
+
+    if [ "$rc" -ne 0 ] && [ "$crit" = yes ]; then
+        P_STATUS[$id]=failed
+        BOOT_STATE=failed
+        write_status
+        err "critical phase $id failed (exit $rc) — aborting the boot"
+        return 1
+    fi
+    write_status
+}
+
+READY_SENT=false
+for f in "${PHASE_FILES[@]}"; do
+    IFS=$'\t' read -r _ _ _ _ kind < <(phase_meta "$f")
+    if [ "$kind" = final ] && ! $READY_SENT; then
+        # Show the finished loading screen for a moment before the launch
+        # phase replaces it with the init window.
+        event "READY|"
+        READY_SENT=true
+        sleep 0.6
+    fi
+    if ! run_phase "$f"; then
+        sleep 5   # the restart policy restarts the container; don't spin
+        exit 1
+    fi
+done
+$READY_SENT || event "READY|"
+
+BOOT_STATE=ready
+READY_AT=$(date -u +%FT%TZ)
+write_status
+log "boot: ready after $(( $(now_ms) - AGENTOR_BOOT_MS ))ms"
+
+# Keep the container alive; docker-init (PID 1) forwards SIGTERM on stop.
+exec sleep infinity

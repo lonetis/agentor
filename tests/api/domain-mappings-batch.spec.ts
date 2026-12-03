@@ -1,6 +1,20 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 test.describe('Domain Mappings Batch API', () => {
   test.describe('POST /api/domain-mappings/batch (endpoint existence)', () => {
@@ -225,7 +239,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const sub1 = `batch1-${Date.now()}`;
           const sub2 = `batch2-${Date.now()}`;
@@ -283,7 +297,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const sub1 = `list1-${Date.now()}`;
           const sub2 = `list2-${Date.now()}`;
@@ -331,7 +345,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `single-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -364,7 +378,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `byname-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -396,7 +410,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `batchauth-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -430,7 +444,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `dup-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -479,7 +493,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `batchpath-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -512,7 +526,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const { status, body } = await api.createDomainMappingsBatch({
             items: [
@@ -539,7 +553,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const uniqueSub = `batchnopath-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];
@@ -570,7 +584,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const baseDomain = mapperStatus.baseDomains[0];
 
@@ -601,7 +615,7 @@ test.describe('Domain Mappings Batch API', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
 
       if (mapperStatus.enabled && mapperStatus.baseDomains.length > 0) {
-        const container = await createWorker(request);
+        const container = await newWorker(request);
         try {
           const validSub = `valid-${Date.now()}`;
           const baseDomain = mapperStatus.baseDomains[0];

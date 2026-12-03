@@ -1,17 +1,163 @@
+<script lang="ts">
+/** The Account modal's sections (`initialSection` prop, e.g. to deep-link to SSH keys). */
+export type AccountSection = 'profile' | 'env' | 'ssh' | 'agents' | 'rex' | 'mcp';
+</script>
+
 <script setup lang="ts">
-import { PREDEFINED_ENV_VAR_KEYS } from '../../shared/types';
-import type { UserSshKey } from '../../shared/types';
+import { PREDEFINED_ENV_VAR_KEYS } from '~~/shared/types';
+import type { UserSshKey } from '~~/shared/types';
+import type { TabsItem } from '@nuxt/ui';
 import { useDialogLabel } from '~/composables/useDialogLabel';
 
+/**
+ * Account settings: one dialog with a section navigation (vertical on wide
+ * screens, a scrollable tab row on phones). Every form keeps its own save row,
+ * so saving one section never submits another; Close stays visible in the
+ * header.
+ */
+const props = defineProps<{ initialSection?: AccountSection }>();
 const open = defineModel<boolean>('open', { default: false });
 
 const { titleId, content: dialogContent } = useDialogLabel();
+const { client, user: currentUser } = useAuth();
+const { confirm } = useConfirm();
 
 function close() {
   open.value = false;
 }
 
-const { client, user: currentUser } = useAuth();
+// --- Section navigation -------------------------------------------------------
+
+const section = ref<AccountSection>(props.initialSection ?? 'profile');
+const mcpUrl = ref<string | null>(null);
+
+const sections = computed<(TabsItem & { value: AccountSection })[]>(() => [
+  { label: 'Profile & security', value: 'profile', icon: 'i-lucide-user-round' },
+  { label: 'Environment variables', value: 'env', icon: 'i-lucide-variable' },
+  { label: 'SSH', value: 'ssh', icon: 'i-lucide-key-round' },
+  { label: 'Agent logins', value: 'agents', icon: 'i-lucide-bot' },
+  { label: 'Rex', value: 'rex', icon: 'i-lucide-square-terminal' },
+  // MCP can be disabled server-side (plain-http public URL or MCP_ENABLED=false).
+  ...(mcpUrl.value ? [{ label: 'MCP access', value: 'mcp' as const, icon: 'i-lucide-plug' }] : []),
+]);
+
+const sectionModel = computed({
+  get: () => section.value,
+  set: (value: string | number) => {
+    section.value = String(value) as AccountSection;
+  },
+});
+
+// Vertical navigation once the dialog is wide enough for a sidebar; a
+// scrollable tab row above the content on phones and narrow tablets.
+const wide = ref(false);
+let wideQuery: MediaQueryList | undefined;
+function onWideChange(e: MediaQueryListEvent) {
+  wide.value = e.matches;
+}
+onMounted(() => {
+  wideQuery = window.matchMedia('(min-width: 768px)');
+  wide.value = wideQuery.matches;
+  wideQuery.addEventListener('change', onWideChange);
+});
+onBeforeUnmount(() => wideQuery?.removeEventListener('change', onWideChange));
+
+const PANEL_CLASS = 'account-panel modal-sheet-body flex-1 min-h-0 min-w-0 overflow-y-auto rounded-none px-4 pt-4 sm:px-6 sm:pt-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40';
+const tabsUi = computed(() =>
+  wide.value
+    ? {
+        root: 'flex-1 min-h-0 items-stretch gap-0',
+        list: 'w-56 shrink-0 gap-0.5 overflow-y-auto border-s-0 ms-0 border-e border-default p-3',
+        indicator: 'hidden',
+        trigger: 'w-full justify-start px-2.5 py-2 hover:bg-elevated/60 data-[state=active]:bg-elevated data-[state=active]:text-highlighted',
+        content: PANEL_CLASS,
+      }
+    : {
+        root: 'flex-1 min-h-0 gap-0',
+        list: 'shrink-0 overflow-x-auto px-2 sm:px-4 scroll-px-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+        trigger: 'shrink-0 px-2.5 py-2.5',
+        content: PANEL_CLASS,
+      },
+);
+
+/** Names the tab list (UTabs has no prop for it) and keeps the active tab
+ * visible in the scrolling phone tab row. Runs after the dialog rendered. */
+function revealActiveTab() {
+  nextTick(() => requestAnimationFrame(() => {
+    const dialog = document.querySelector<HTMLElement>(`[aria-labelledby="${titleId}"]`);
+    dialog?.querySelector('[role="tablist"]')?.setAttribute('aria-label', 'Account sections');
+    dialog
+      ?.querySelector<HTMLElement>('[role="tab"][data-state="active"]')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }));
+}
+
+watch(section, revealActiveTab);
+watch(() => props.initialSection, (value) => {
+  if (open.value && value) section.value = value;
+});
+
+// --- Shared helpers ---------------------------------------------------------
+
+function errorText(err: unknown, fallback: string): string {
+  return fetchErrorMessage(err, fallback);
+}
+
+/** better-auth client calls resolve with `{ error }` instead of throwing. */
+function authError(res: unknown): string | null {
+  const e = (res as { error?: { message?: string } | null } | null)?.error;
+  return e ? e.message || 'Request failed' : null;
+}
+
+// --- Profile ----------------------------------------------------------------
+
+const profile = reactive({ name: '', email: '' });
+const profileLoading = ref(false);
+const profileError = ref('');
+const profileSuccess = ref('');
+
+async function handleProfileSave() {
+  profileError.value = '';
+  profileSuccess.value = '';
+  const u = currentUser.value;
+  if (!u) return;
+
+  const newName = profile.name.trim();
+  const newEmail = profile.email.trim().toLowerCase();
+  if (!newName) {
+    profileError.value = 'Name is required';
+    return;
+  }
+  if (!newEmail || !newEmail.includes('@')) {
+    profileError.value = 'Valid email is required';
+    return;
+  }
+
+  profileLoading.value = true;
+  try {
+    if (newName !== u.name) {
+      const failed = authError(await client.updateUser({ name: newName }));
+      if (failed) {
+        profileError.value = failed;
+        return;
+      }
+    }
+    if (newEmail !== u.email) {
+      const failed = authError(await client.changeEmail({ newEmail }));
+      if (failed) {
+        profileError.value = failed;
+        return;
+      }
+    }
+    profileSuccess.value = 'Profile updated';
+  } catch (err) {
+    profileError.value = errorText(err, 'Failed to update profile');
+  } finally {
+    profileLoading.value = false;
+  }
+}
+
+// --- Password & passkeys ----------------------------------------------------
 
 interface CredentialSummary {
   hasPassword: boolean;
@@ -25,79 +171,33 @@ interface PasskeyRow {
   deviceType?: string | null;
 }
 
-// Profile form (name + email)
-const profile = reactive({ name: '', email: '' });
-const profileLoading = ref(false);
-const profileError = ref('');
-const profileSuccess = ref('');
+const credentials = ref<CredentialSummary>({ hasPassword: true, passkeyCount: 0 });
+// Passkeys need the dashboard on a stable HTTPS origin (Traefik dashboard or an
+// https BETTER_AUTH_URL); the server reports whether that is the case.
+const passkeysEnabled = ref(false);
 
-// Password form
 const password = reactive({ current: '', next: '', confirm: '' });
 const passwordLoading = ref(false);
 const passwordError = ref('');
 const passwordSuccess = ref('');
 
-// Passkey state
 const passkeys = ref<PasskeyRow[]>([]);
 const passkeyError = ref('');
 const passkeySuccess = ref('');
 const passkeyAddName = ref('');
 const passkeyAddLoading = ref(false);
-
-// Per-user env vars (predefined slots + custom), injected into every worker the
-// user creates. All are stored uniformly, keyed by env var name — the predefined
-// list is just a UI affordance: PREDEFINED_ENV_VAR_KEYS plus every git
-// provider's token variable (e.g. GITLAB_<NAME>_TOKEN of a self-managed GitLab).
-// The SSH public key is NOT an env var (separate file).
-const { gitProviders, ready: gitProvidersReady } = useGitProviders();
-const predefinedKeys = computed(() => [
-  ...new Set<string>([...PREDEFINED_ENV_VAR_KEYS, ...gitProviders.value.map((p) => p.tokenEnvVar)]),
-]);
-const predefinedHints = computed<Record<string, string>>(() =>
-  Object.fromEntries(gitProviders.value.map((p) => [p.tokenEnvVar, `${p.displayName} token`])),
-);
-const predefinedEnv = reactive<Record<string, string>>({});
-const customEnv = ref<{ key: string; value: string }[]>([]);
-const sshKey = ref('');
-const envLoading = ref(false);
-const sshLoading = ref(false);
-const envError = ref('');
-const envSuccess = ref('');
-const sshError = ref('');
-const sshSuccess = ref('');
-const envVisible = reactive<Record<string, boolean>>({});
-const { envVars: envVarsRef, credentials: agentCreds, fetchAll: fetchEnvAndCreds, save: saveEnvVars, resetCredential } = useUserEnvVars();
-const credResetConfirmId = ref<string | null>(null);
-const credResetError = ref('');
-const credResetSuccess = ref('');
-
-// Credential summary (drives the UI: do we have a password? do we have passkeys?)
-const credentials = ref<CredentialSummary>({ hasPassword: true, passkeyCount: 0 });
-
-// Whether the server has passkey authentication enabled (depends on Traefik
-// routing — the dashboard must be served over HTTPS on a stable hostname).
-const passkeysEnabled = ref(false);
+const passkeyRemovingId = ref<string | null>(null);
 
 const canRemovePassword = computed(
-  () =>
-    passkeysEnabled.value &&
-    credentials.value.hasPassword &&
-    credentials.value.passkeyCount > 0,
+  () => passkeysEnabled.value && credentials.value.hasPassword && credentials.value.passkeyCount > 0,
 );
+const isLastCredential = computed(() => !credentials.value.hasPassword && credentials.value.passkeyCount <= 1);
 
-function resetMessages() {
-  profileError.value = '';
-  profileSuccess.value = '';
+function clearSecurityMessages() {
   passwordError.value = '';
   passwordSuccess.value = '';
   passkeyError.value = '';
   passkeySuccess.value = '';
-  envError.value = '';
-  envSuccess.value = '';
-  sshError.value = '';
-  sshSuccess.value = '';
-  credResetError.value = '';
-  credResetSuccess.value = '';
 }
 
 async function refreshCredentialSummary() {
@@ -110,214 +210,32 @@ async function refreshCredentialSummary() {
 
 async function refreshPasskeys() {
   try {
-    const result: any = await client.passkey.listUserPasskeys();
+    const result = (await client.passkey.listUserPasskeys()) as { data?: PasskeyRow[] | null; error?: { message?: string } | null };
     if (result?.error) {
       passkeyError.value = result.error.message || 'Failed to load passkeys';
       passkeys.value = [];
       return;
     }
-    passkeys.value = (result?.data ?? []) as PasskeyRow[];
-  } catch (err: any) {
-    passkeyError.value = err?.message || 'Failed to load passkeys';
+    passkeys.value = result?.data ?? [];
+  } catch (err) {
+    passkeyError.value = errorText(err, 'Failed to load passkeys');
     passkeys.value = [];
   }
 }
 
-async function refreshPasskeysEnabled() {
+async function loadServerStatus() {
   try {
-    const status = await $fetch<{ passkeysEnabled: boolean }>('/api/setup/status');
+    const status = await $fetch<{ passkeysEnabled: boolean; mcpUrl: string | null }>('/api/setup/status');
     passkeysEnabled.value = !!status.passkeysEnabled;
+    mcpUrl.value = status.mcpUrl ?? null;
   } catch {
     passkeysEnabled.value = false;
-  }
-}
-
-async function loadEnvVars() {
-  envLoading.value = true;
-  // allSettled so an env-vars fetch failure doesn't also blank the SSH key field
-  // (and vice versa) — each section owns its own error/empty state independently.
-  try {
-    // Providers first: their token variables decide which stored env vars are
-    // shown as predefined slots rather than custom rows.
-    const [envResult] = await Promise.allSettled([fetchEnvAndCreds(), loadSshKey(), gitProvidersReady()]);
-    if (envResult.status === 'rejected') {
-      const err = envResult.reason as { data?: { statusMessage?: string }; message?: string };
-      envError.value = err?.data?.statusMessage || err?.message || 'Failed to load env vars';
-      return;
-    }
-    const v = envVarsRef.value;
-    if (v) {
-      const known = predefinedKeys.value;
-      for (const k of known) predefinedEnv[k] = '';
-      const custom: { key: string; value: string }[] = [];
-      for (const { key, value } of v.envVars) {
-        if (known.includes(key)) predefinedEnv[key] = value;
-        else custom.push({ key, value });
-      }
-      customEnv.value = custom;
-    }
-  } finally {
-    envLoading.value = false;
-  }
-}
-
-async function loadSshKey() {
-  try {
-    const { sshPublicKey } = await $fetch<UserSshKey>('/api/account/ssh-key');
-    sshKey.value = sshPublicKey || '';
-  } catch {
-    sshKey.value = '';
-  }
-}
-
-watch(open, async (v) => {
-  if (v) {
-    const u = currentUser.value;
-    profile.name = u?.name || '';
-    profile.email = u?.email || '';
-    password.current = '';
-    password.next = '';
-    password.confirm = '';
-    passkeyAddName.value = '';
-    resetMessages();
-    // Env vars + agent-credentials aren't needed for the password / passkey
-    // flow at the top of the modal, so fire them in the background rather
-    // than blocking the critical render path.
-    loadEnvVars().catch(() => {});
-    await Promise.all([
-      refreshCredentialSummary(),
-      refreshPasskeysEnabled(),
-    ]);
-    if (passkeysEnabled.value) {
-      await refreshPasskeys();
-    } else {
-      passkeys.value = [];
-    }
-  }
-});
-
-function addCustomEnvVar() {
-  customEnv.value.push({ key: '', value: '' });
-}
-
-function removeCustomEnvVar(index: number) {
-  customEnv.value.splice(index, 1);
-}
-
-function toggleVisible(field: string) {
-  envVisible[field] = !envVisible[field];
-}
-
-// Save all env vars (predefined slots with a value + custom rows with a key) as
-// one uniform list. Empty predefined values are omitted so they don't clutter
-// the stored list.
-async function handleEnvSave() {
-  resetMessages();
-  envLoading.value = true;
-  try {
-    const envVars = [
-      ...predefinedKeys.value
-        .map((key) => ({ key, value: predefinedEnv[key] ?? '' }))
-        .filter((e) => e.value.length > 0),
-      ...customEnv.value
-        .map((e) => ({ key: e.key.trim(), value: e.value }))
-        .filter((e) => e.key.length > 0),
-    ];
-    await saveEnvVars({ envVars });
-    envSuccess.value = 'Env vars saved';
-    // Refresh git-provider token status so the repo autocomplete picks up a
-    // newly-saved (or removed) token without requiring a page reload.
-    useGitRepos().invalidate();
-    await useGitProviders().refresh();
-  } catch (err: any) {
-    envError.value = err?.data?.statusMessage || err?.message || 'Failed to save';
-  } finally {
-    envLoading.value = false;
-  }
-}
-
-// SSH key lives only in the authorized_keys file — its own endpoint, 1:1 field.
-async function handleSshSave() {
-  resetMessages();
-  sshLoading.value = true;
-  try {
-    const { sshPublicKey } = await $fetch<UserSshKey>('/api/account/ssh-key', {
-      method: 'PUT',
-      body: { sshPublicKey: sshKey.value },
-    });
-    sshKey.value = sshPublicKey || '';
-    sshSuccess.value = 'SSH public key saved';
-  } catch (err: any) {
-    sshError.value = err?.data?.statusMessage || err?.message || 'Failed to save';
-  } finally {
-    sshLoading.value = false;
-  }
-}
-
-async function handleResetCredential(agentId: string) {
-  credResetError.value = '';
-  credResetSuccess.value = '';
-  if (credResetConfirmId.value !== agentId) {
-    credResetConfirmId.value = agentId;
-    return;
-  }
-  try {
-    await resetCredential(agentId);
-    credResetSuccess.value = `${agentId} credential reset — log in again inside a worker`;
-    credResetConfirmId.value = null;
-  } catch (err: any) {
-    credResetError.value = err?.data?.statusMessage || err?.message || 'Failed to reset credential';
-  }
-}
-
-function cancelResetCredential() {
-  credResetConfirmId.value = null;
-}
-
-async function handleProfileSave() {
-  resetMessages();
-  const u = currentUser.value;
-  if (!u) return;
-
-  const newName = profile.name.trim();
-  const newEmail = profile.email.trim().toLowerCase();
-
-  if (!newName) {
-    profileError.value = 'Name is required';
-    return;
-  }
-  if (!newEmail || !newEmail.includes('@')) {
-    profileError.value = 'Valid email is required';
-    return;
-  }
-
-  profileLoading.value = true;
-  try {
-    if (newName !== u.name) {
-      const res = await client.updateUser({ name: newName });
-      if ((res as any)?.error) {
-        profileError.value = (res as any).error.message || 'Failed to update name';
-        return;
-      }
-    }
-    if (newEmail !== u.email) {
-      const res = await client.changeEmail({ newEmail });
-      if ((res as any)?.error) {
-        profileError.value = (res as any).error.message || 'Failed to update email';
-        return;
-      }
-    }
-    profileSuccess.value = 'Profile updated';
-  } catch (err: any) {
-    profileError.value = err?.message || 'Failed to update profile';
-  } finally {
-    profileLoading.value = false;
+    mcpUrl.value = null;
   }
 }
 
 async function handlePasswordSave() {
-  resetMessages();
-
+  clearSecurityMessages();
   if (!password.next || !password.confirm) {
     passwordError.value = 'New password and confirmation are required';
     return;
@@ -330,466 +248,762 @@ async function handlePasswordSave() {
     passwordError.value = 'New passwords do not match';
     return;
   }
+  if (credentials.value.hasPassword && !password.current) {
+    passwordError.value = 'Current password is required';
+    return;
+  }
 
   passwordLoading.value = true;
   try {
     if (credentials.value.hasPassword) {
-      // Existing password — must supply current password
-      if (!password.current) {
-        passwordError.value = 'Current password is required';
-        return;
-      }
-      const res = await client.changePassword({
+      const failed = authError(await client.changePassword({
         currentPassword: password.current,
         newPassword: password.next,
         revokeOtherSessions: false,
-      });
-      if ((res as any)?.error) {
-        passwordError.value = (res as any).error.message || 'Failed to change password';
+      }));
+      if (failed) {
+        passwordError.value = failed;
         return;
       }
       passwordSuccess.value = 'Password changed';
     } else {
-      // No password yet — set one via the Agentor wrapper endpoint (better-auth's
-      // setPassword is server-only and not exposed to the client by default).
-      try {
-        await $fetch('/api/account/set-password', {
-          method: 'POST',
-          body: { newPassword: password.next },
-          retry: 2,
-          retryDelay: 500,
-        });
-        passwordSuccess.value = 'Password set';
-      } catch (err: any) {
-        passwordError.value = err?.data?.statusMessage || err?.message || 'Failed to set password';
-        return;
-      }
+      // No password yet — better-auth's setPassword is server-only, so it goes
+      // through Agentor's wrapper endpoint.
+      await $fetch('/api/account/set-password', {
+        method: 'POST',
+        body: { newPassword: password.next },
+        retry: 2,
+        retryDelay: 500,
+      });
+      passwordSuccess.value = 'Password set';
     }
     password.current = '';
     password.next = '';
     password.confirm = '';
     await refreshCredentialSummary();
-  } catch (err: any) {
-    passwordError.value = err?.message || 'Failed to update password';
+  } catch (err) {
+    passwordError.value = errorText(err, credentials.value.hasPassword ? 'Failed to change password' : 'Failed to set password');
   } finally {
     passwordLoading.value = false;
   }
 }
 
-const removePasswordConfirm = ref(false);
-
 async function handleRemovePassword() {
-  resetMessages();
-  // Two-step confirmation — first click flips the flag, second click commits.
-  // Avoids using window.confirm() which races with Playwright's dialog handler.
-  if (!removePasswordConfirm.value) {
-    removePasswordConfirm.value = true;
-    return;
-  }
+  clearSecurityMessages();
+  const ok = await confirm({
+    title: 'Remove your password?',
+    description: 'You will sign in with a passkey only. You can set a new password at any time.',
+    confirmLabel: 'Remove password',
+  });
+  if (!ok) return;
   passwordLoading.value = true;
   try {
     await $fetch('/api/account/remove-password', { method: 'POST', retry: 2, retryDelay: 500 });
     passwordSuccess.value = 'Password removed';
-    removePasswordConfirm.value = false;
     await refreshCredentialSummary();
-  } catch (err: any) {
-    passwordError.value = err?.data?.statusMessage || err?.message || 'Failed to remove password';
+  } catch (err) {
+    passwordError.value = errorText(err, 'Failed to remove password');
   } finally {
     passwordLoading.value = false;
   }
 }
 
-function cancelRemovePassword() {
-  removePasswordConfirm.value = false;
-}
-
-const passkeyDeleteConfirmId = ref<string | null>(null);
-
-function cancelDeletePasskey() {
-  passkeyDeleteConfirmId.value = null;
-}
-
 async function handleAddPasskey() {
-  resetMessages();
+  clearSecurityMessages();
   passkeyAddLoading.value = true;
   try {
-    const result: any = await client.passkey.addPasskey({
-      name: passkeyAddName.value.trim() || undefined,
-    });
-    if (result?.error) {
-      passkeyError.value = result.error.message || 'Failed to register passkey';
+    const failed = authError(await client.passkey.addPasskey({ name: passkeyAddName.value.trim() || undefined }));
+    if (failed) {
+      passkeyError.value = failed;
       return;
     }
     passkeySuccess.value = 'Passkey added';
     passkeyAddName.value = '';
     await Promise.all([refreshCredentialSummary(), refreshPasskeys()]);
-  } catch (err: any) {
-    passkeyError.value = err?.message || 'Failed to register passkey';
+  } catch (err) {
+    passkeyError.value = errorText(err, 'Failed to register passkey');
   } finally {
     passkeyAddLoading.value = false;
   }
 }
 
 async function handleDeletePasskey(p: PasskeyRow) {
-  resetMessages();
-  // Defensive client-side guard — server still enforces.
-  if (!credentials.value.hasPassword && credentials.value.passkeyCount <= 1) {
+  clearSecurityMessages();
+  // Defensive client-side guard — the server enforces it too (passkey-guard).
+  if (isLastCredential.value) {
     passkeyError.value = 'Set a password first — you cannot remove your last passkey';
     return;
   }
-  if (passkeyDeleteConfirmId.value !== p.id) {
-    passkeyDeleteConfirmId.value = p.id;
-    return;
-  }
+  const ok = await confirm({
+    title: `Remove passkey "${p.name || 'Unnamed passkey'}"?`,
+    description: 'You can no longer sign in with it. The credential stays on your device until you delete it there.',
+    confirmLabel: 'Remove passkey',
+  });
+  if (!ok) return;
+  passkeyRemovingId.value = p.id;
   try {
-    const result: any = await client.passkey.deletePasskey({ id: p.id });
-    if (result?.error) {
-      passkeyError.value = result.error.message || 'Failed to remove passkey';
+    const failed = authError(await client.passkey.deletePasskey({ id: p.id }));
+    if (failed) {
+      passkeyError.value = failed;
       return;
     }
     passkeySuccess.value = 'Passkey removed';
-    passkeyDeleteConfirmId.value = null;
     await Promise.all([refreshCredentialSummary(), refreshPasskeys()]);
-  } catch (err: any) {
-    passkeyError.value = err?.message || 'Failed to remove passkey';
+  } catch (err) {
+    passkeyError.value = errorText(err, 'Failed to remove passkey');
+  } finally {
+    passkeyRemovingId.value = null;
   }
 }
+
+// --- Environment variables --------------------------------------------------
+
+// Stored uniformly, keyed by env var name. The predefined list is only a UI
+// affordance: PREDEFINED_ENV_VAR_KEYS plus every git provider's token variable
+// (e.g. GITLAB_<NAME>_TOKEN of a self-managed GitLab).
+const { gitProviders, ready: gitProvidersReady } = useGitProviders();
+const predefinedKeys = computed(() => [
+  ...new Set<string>([...PREDEFINED_ENV_VAR_KEYS, ...gitProviders.value.map((p) => p.tokenEnvVar)]),
+]);
+const predefinedHints = computed<Record<string, string>>(() =>
+  Object.fromEntries(gitProviders.value.map((p) => [p.tokenEnvVar, `${p.displayName} token`])),
+);
+const predefinedEnv = reactive<Record<string, string>>({});
+const customEnv = ref<{ key: string; value: string }[]>([]);
+const envVisible = reactive<Record<string, boolean>>({});
+const envLoadState = ref<'idle' | 'loading' | 'loaded' | 'error'>('idle');
+const envLoadError = ref('');
+const envSaving = ref(false);
+const envError = ref('');
+const envSuccess = ref('');
+const envSnapshot = ref('');
+
+const {
+  envVars: envVarsRef,
+  credentials: agentCreds,
+  fetchEnvVars,
+  fetchCredentials,
+  save: saveEnvVars,
+  resetCredential,
+} = useUserEnvVars();
+
+/** The list a save would send: predefined slots with a value + custom rows with a key. */
+function collectEnvVars() {
+  return [
+    ...predefinedKeys.value
+      .map((key) => ({ key, value: predefinedEnv[key] ?? '' }))
+      .filter((e) => e.value.length > 0),
+    ...customEnv.value
+      .map((e) => ({ key: e.key.trim(), value: e.value }))
+      .filter((e) => e.key.length > 0),
+  ];
+}
+
+const envDirty = computed(() => envLoadState.value === 'loaded' && JSON.stringify(collectEnvVars()) !== envSnapshot.value);
+
+function applyEnvVars() {
+  const v = envVarsRef.value;
+  const known = predefinedKeys.value;
+  for (const k of Object.keys(predefinedEnv)) delete predefinedEnv[k];
+  for (const k of known) predefinedEnv[k] = '';
+  const custom: { key: string; value: string }[] = [];
+  for (const { key, value } of v?.envVars ?? []) {
+    if (known.includes(key)) predefinedEnv[key] = value;
+    else custom.push({ key, value });
+  }
+  customEnv.value = custom;
+  envSnapshot.value = JSON.stringify(collectEnvVars());
+}
+
+async function loadEnvVars() {
+  envLoadState.value = 'loading';
+  envLoadError.value = '';
+  // Providers first: their token variables decide which stored env vars show
+  // as predefined slots rather than custom rows.
+  const [envResult] = await Promise.allSettled([fetchEnvVars(), gitProvidersReady()]);
+  if (envResult.status === 'rejected') {
+    envLoadError.value = errorText(envResult.reason, 'Failed to load env vars');
+    envLoadState.value = 'error';
+    return;
+  }
+  applyEnvVars();
+  envLoadState.value = 'loaded';
+}
+
+function addCustomEnvVar() {
+  customEnv.value.push({ key: '', value: '' });
+  // Focus the new row's KEY field (UInput forwards data-testid to its <input>).
+  nextTick(() => {
+    const inputs = document.querySelectorAll<HTMLInputElement>('[data-testid="account-custom-env-vars"] input[data-testid="custom-env-key"]');
+    inputs[inputs.length - 1]?.focus();
+  });
+}
+
+function removeCustomEnvVar(index: number) {
+  customEnv.value.splice(index, 1);
+}
+
+function toggleVisible(field: string) {
+  envVisible[field] = !envVisible[field];
+}
+
+async function handleEnvSave() {
+  envError.value = '';
+  envSuccess.value = '';
+  envSaving.value = true;
+  try {
+    await saveEnvVars({ envVars: collectEnvVars() });
+    applyEnvVars();
+    envSuccess.value = 'Env vars saved';
+    // Git-provider token status drives the repo autocomplete — refresh it so a
+    // newly saved (or removed) token works without a page reload.
+    useGitRepos().invalidate();
+    await useGitProviders().refresh();
+  } catch (err) {
+    envError.value = errorText(err, 'Failed to save');
+  } finally {
+    envSaving.value = false;
+  }
+}
+
+// --- Inbound SSH public key -------------------------------------------------
+
+// authorized_keys for the SSH app and the Rex gateway — its own endpoint, not an env var.
+const sshKey = ref('');
+const sshSavedKey = ref('');
+const sshLoading = ref(false);
+const sshError = ref('');
+const sshSuccess = ref('');
+
+async function loadSshKey() {
+  try {
+    const { sshPublicKey } = await $fetch<UserSshKey>('/api/account/ssh-key');
+    sshKey.value = sshPublicKey || '';
+    sshSavedKey.value = sshKey.value;
+  } catch (err) {
+    sshError.value = errorText(err, 'Failed to load your SSH public key');
+  }
+}
+
+async function handleSshSave() {
+  sshError.value = '';
+  sshSuccess.value = '';
+  sshLoading.value = true;
+  try {
+    const { sshPublicKey } = await $fetch<UserSshKey>('/api/account/ssh-key', {
+      method: 'PUT',
+      body: { sshPublicKey: sshKey.value },
+    });
+    sshKey.value = sshPublicKey || '';
+    sshSavedKey.value = sshKey.value;
+    sshSuccess.value = 'SSH public key saved';
+  } catch (err) {
+    sshError.value = errorText(err, 'Failed to save');
+  } finally {
+    sshLoading.value = false;
+  }
+}
+
+// --- Agent logins -----------------------------------------------------------
+
+const AGENT_LABELS: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+function agentLabel(id: string): string {
+  return AGENT_LABELS[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
+}
+
+const credsLoadState = ref<'idle' | 'loading' | 'loaded' | 'error'>('idle');
+const credsLoadError = ref('');
+const credResetId = ref<string | null>(null);
+const credResetError = ref('');
+const credResetSuccess = ref('');
+
+async function loadCredentials() {
+  credsLoadState.value = 'loading';
+  credsLoadError.value = '';
+  try {
+    await fetchCredentials();
+    credsLoadState.value = 'loaded';
+  } catch (err) {
+    credsLoadError.value = errorText(err, 'Failed to load agent logins');
+    credsLoadState.value = 'error';
+  }
+}
+
+async function handleResetCredential(agentId: string) {
+  credResetError.value = '';
+  credResetSuccess.value = '';
+  const label = agentLabel(agentId);
+  const ok = await confirm({
+    title: `Reset the ${label} login?`,
+    description: `Signs ${label} out in all of your workers. To log in again, run the ${label} CLI in any worker.`,
+    confirmLabel: 'Reset',
+    icon: 'i-lucide-rotate-ccw',
+  });
+  if (!ok) return;
+  credResetId.value = agentId;
+  try {
+    await resetCredential(agentId);
+    credResetSuccess.value = `${label} login reset — log in again inside a worker`;
+  } catch (err) {
+    credResetError.value = errorText(err, 'Failed to reset credential');
+  } finally {
+    credResetId.value = null;
+  }
+}
+
+// --- Open / close -----------------------------------------------------------
+
+watch(open, async (isOpen) => {
+  if (!isOpen) return;
+  section.value = props.initialSection ?? 'profile';
+  revealActiveTab();
+
+  const u = currentUser.value;
+  profile.name = u?.name || '';
+  profile.email = u?.email || '';
+  profileError.value = '';
+  profileSuccess.value = '';
+  password.current = '';
+  password.next = '';
+  password.confirm = '';
+  passkeyAddName.value = '';
+  clearSecurityMessages();
+  envError.value = '';
+  envSuccess.value = '';
+  sshError.value = '';
+  sshSuccess.value = '';
+  credResetError.value = '';
+  credResetSuccess.value = '';
+
+  // Everything below the profile tab loads in the background, each section
+  // reporting its own failure.
+  loadEnvVars();
+  loadSshKey();
+  loadCredentials();
+  await Promise.all([refreshCredentialSummary(), loadServerStatus()]);
+  // A deep link to MCP on a server without MCP falls back to the first section.
+  if (section.value === 'mcp' && !mcpUrl.value) section.value = 'profile';
+  if (passkeysEnabled.value) await refreshPasskeys();
+  else passkeys.value = [];
+}, { immediate: true });
+
+// Child sections fetch their data when their tab becomes visible.
+const sshActive = computed(() => open.value && section.value === 'ssh');
+const rexActive = computed(() => open.value && section.value === 'rex');
+const mcpActive = computed(() => open.value && section.value === 'mcp');
+
+const CARD = 'rounded-lg border border-default bg-default';
+const CARD_BODY = 'space-y-4 p-4 sm:p-5';
+const CARD_FOOTER = 'flex flex-wrap items-center justify-end gap-x-3 gap-y-2 rounded-b-lg border-t border-default bg-elevated/40 px-4 py-3 sm:px-5';
+const INPUT_TEXT_ATTRS = { autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' } as const;
 </script>
 
 <template>
-  <UModal v-model:open="open" :ui="{ content: 'sm:max-w-lg modal-sheet' }" :content="dialogContent">
+  <UModal v-model:open="open" :ui="{ content: 'sm:max-w-4xl modal-sheet' }" :content="dialogContent">
     <template #content>
-      <div class="p-6 space-y-6 max-h-[90vh] overflow-y-auto modal-sheet-body">
-        <div class="flex items-center justify-between">
-          <h2 :id="titleId" class="text-lg font-semibold text-gray-900 dark:text-white">Account settings</h2>
-          <UButton size="sm" color="neutral" variant="ghost" @click="close">Close</UButton>
-        </div>
+      <div class="flex min-h-0 flex-1 flex-col sm:h-[min(46rem,calc(100dvh-4rem))] sm:flex-none">
+        <header class="flex shrink-0 items-center justify-between gap-3 border-b border-default px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-6">
+          <h2 :id="titleId" class="text-base font-semibold text-highlighted">Account settings</h2>
+          <UButton size="sm" color="neutral" variant="outline" @click="close">Close</UButton>
+        </header>
 
-        <!-- Profile section -->
-        <section class="space-y-3">
-          <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">Profile</h3>
-          <UFormField label="Name" required>
-            <UInput v-model="profile.name" autocomplete="name" class="w-full" />
-          </UFormField>
-          <UFormField label="Email" required>
-            <UInput v-model="profile.email" type="email" autocomplete="email" class="w-full" />
-          </UFormField>
+        <UTabs
+          v-model="sectionModel"
+          :items="sections"
+          :orientation="wide ? 'vertical' : 'horizontal'"
+          variant="link"
+          color="primary"
+          size="md"
+          :unmount-on-hide="false"
+          :ui="tabsUi"
+        >
+          <template #content="{ item }">
+            <div class="flex min-h-full flex-col">
+              <!-- ============ Profile & security ============ -->
+              <div v-if="item.value === 'profile'" class="flex-1 space-y-5 pb-6">
+                <section :class="CARD" aria-labelledby="account-profile-heading">
+                  <form @submit.prevent="handleProfileSave">
+                    <div :class="CARD_BODY">
+                      <div class="space-y-1">
+                        <h3 id="account-profile-heading" class="text-sm font-semibold text-highlighted">Profile</h3>
+                        <p class="text-xs text-muted">Your name and email also sign the git commits of your workers.</p>
+                      </div>
+                      <div class="grid gap-4 sm:grid-cols-2">
+                        <UFormField label="Name" required>
+                          <UInput v-model="profile.name" autocomplete="name" class="w-full" />
+                        </UFormField>
+                        <UFormField label="Email" required>
+                          <UInput
+                            v-model="profile.email"
+                            type="email"
+                            autocomplete="email"
+                            autocapitalize="off"
+                            autocorrect="off"
+                            spellcheck="false"
+                            class="w-full"
+                          />
+                        </UFormField>
+                      </div>
+                    </div>
+                    <div :class="CARD_FOOTER">
+                      <p v-if="profileError" role="alert" class="me-auto text-sm text-error">{{ profileError }}</p>
+                      <p v-else-if="profileSuccess" role="status" class="me-auto text-sm text-success">{{ profileSuccess }}</p>
+                      <UButton type="submit" size="sm" :loading="profileLoading">Save profile</UButton>
+                    </div>
+                  </form>
+                </section>
 
-          <p v-if="profileError" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ profileError }}</p>
-          <p v-if="profileSuccess" role="status" class="text-sm text-emerald-600 dark:text-emerald-400">{{ profileSuccess }}</p>
+                <section :class="CARD" aria-labelledby="account-password-heading">
+                  <form @submit.prevent="handlePasswordSave">
+                    <div :class="CARD_BODY">
+                      <div class="flex flex-wrap items-start justify-between gap-2">
+                        <div class="min-w-0 space-y-1">
+                          <h3 id="account-password-heading" class="text-sm font-semibold text-highlighted">
+                            {{ credentials.hasPassword ? 'Change password' : 'Set a password' }}
+                          </h3>
+                          <p class="text-xs text-muted">
+                            {{ credentials.hasPassword ? 'Use at least 8 characters.' : 'You sign in with a passkey only. Add a password as a fallback.' }}
+                          </p>
+                        </div>
+                        <UButton
+                          v-if="canRemovePassword"
+                          size="xs"
+                          color="error"
+                          variant="ghost"
+                          icon="i-lucide-trash-2"
+                          :disabled="passwordLoading"
+                          @click="handleRemovePassword"
+                        >
+                          Remove password
+                        </UButton>
+                      </div>
+                      <UFormField v-if="credentials.hasPassword" label="Current password" required class="sm:max-w-[calc(50%-0.5rem)]">
+                        <UInput v-model="password.current" type="password" autocomplete="current-password" class="w-full" />
+                      </UFormField>
+                      <div class="grid gap-4 sm:grid-cols-2">
+                        <UFormField label="New password" required :hint="credentials.hasPassword ? undefined : 'Minimum 8 characters'">
+                          <UInput v-model="password.next" type="password" autocomplete="new-password" class="w-full" />
+                        </UFormField>
+                        <UFormField label="Confirm new password" required>
+                          <UInput v-model="password.confirm" type="password" autocomplete="new-password" class="w-full" />
+                        </UFormField>
+                      </div>
+                    </div>
+                    <div :class="CARD_FOOTER">
+                      <p v-if="passwordError" role="alert" class="me-auto text-sm text-error">{{ passwordError }}</p>
+                      <p v-else-if="passwordSuccess" role="status" class="me-auto text-sm text-success">{{ passwordSuccess }}</p>
+                      <UButton type="submit" size="sm" :loading="passwordLoading">
+                        {{ credentials.hasPassword ? 'Change password' : 'Set password' }}
+                      </UButton>
+                    </div>
+                  </form>
+                </section>
 
-          <div class="flex justify-end">
-            <UButton size="sm" :loading="profileLoading" @click="handleProfileSave">Save profile</UButton>
-          </div>
-        </section>
+                <!-- Only when the server has passkeys enabled (stable HTTPS origin). -->
+                <section v-if="passkeysEnabled" :class="CARD" aria-labelledby="account-passkeys-heading">
+                  <div :class="CARD_BODY">
+                    <div class="space-y-1">
+                      <h3 id="account-passkeys-heading" class="text-sm font-semibold text-highlighted">Passkeys</h3>
+                      <p class="text-xs text-muted">
+                        Use Face ID, Touch ID, Windows Hello, or a hardware key to sign in without a password.
+                      </p>
+                    </div>
+                    <p v-if="passkeys.length === 0" class="text-sm text-muted">No passkeys registered.</p>
+                    <ul v-else class="divide-y divide-default overflow-hidden rounded-lg border border-default">
+                      <li v-for="p in passkeys" :key="p.id" class="flex items-center gap-3 px-3 py-2.5">
+                        <UIcon name="i-lucide-fingerprint" class="size-4 shrink-0 text-muted" />
+                        <div class="min-w-0 flex-1">
+                          <div class="truncate text-sm font-medium text-highlighted">{{ p.name || 'Unnamed passkey' }}</div>
+                          <div v-if="p.createdAt" class="text-xs text-muted">Added {{ new Date(p.createdAt).toLocaleDateString() }}</div>
+                        </div>
+                        <UButton
+                          size="xs"
+                          color="error"
+                          variant="ghost"
+                          :loading="passkeyRemovingId === p.id"
+                          :disabled="isLastCredential"
+                          :title="isLastCredential ? 'Set a password before removing your last passkey' : undefined"
+                          @click="handleDeletePasskey(p)"
+                        >
+                          Remove
+                        </UButton>
+                      </li>
+                    </ul>
+                  </div>
+                  <form :class="CARD_FOOTER" @submit.prevent="handleAddPasskey">
+                    <p v-if="passkeyError" role="alert" class="basis-full text-sm text-error">{{ passkeyError }}</p>
+                    <p v-else-if="passkeySuccess" role="status" class="basis-full text-sm text-success">{{ passkeySuccess }}</p>
+                    <UFormField label="Name (optional)" class="min-w-0 flex-1 basis-56">
+                      <UInput v-model="passkeyAddName" placeholder="e.g. MacBook Touch ID" class="w-full" />
+                    </UFormField>
+                    <UButton type="submit" size="sm" :loading="passkeyAddLoading" icon="i-lucide-plus" class="self-end">
+                      Add passkey
+                    </UButton>
+                  </form>
+                </section>
+              </div>
 
-        <div class="border-t border-gray-200 dark:border-gray-800"></div>
+              <!-- ============ Environment variables ============ -->
+              <template v-else-if="item.value === 'env'">
+                <div class="flex-1 space-y-5 pb-6">
+                  <p class="text-xs text-muted">
+                    Injected into every worker you create. Values are only visible to you. New and rebuilt workers get
+                    the saved values.
+                  </p>
 
-        <!-- Password section -->
-        <section class="space-y-3">
-          <div class="flex items-center justify-between">
-            <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">
-              {{ credentials.hasPassword ? 'Change password' : 'Set a password' }}
-            </h3>
-            <div v-if="canRemovePassword" class="flex gap-1">
-              <UButton
-                v-if="!removePasswordConfirm"
-                size="xs"
-                color="error"
-                variant="ghost"
-                :loading="passwordLoading"
-                @click="handleRemovePassword"
-              >
-                Remove password
-              </UButton>
-              <template v-else>
-                <UButton size="xs" color="neutral" variant="ghost" @click="cancelRemovePassword">
-                  Cancel
-                </UButton>
-                <UButton size="xs" color="error" :loading="passwordLoading" @click="handleRemovePassword">
-                  Confirm remove
-                </UButton>
+                  <div v-if="envLoadState === 'loading' || envLoadState === 'idle'" class="flex items-center gap-2 text-sm text-muted">
+                    <UIcon name="i-lucide-loader-circle" class="size-4 animate-spin motion-reduce:animate-none" />
+                    Loading environment variables…
+                  </div>
+                  <div
+                    v-else-if="envLoadState === 'error'"
+                    role="alert"
+                    class="flex flex-wrap items-center gap-3 rounded-lg border border-error/40 bg-error/5 p-3 text-sm text-error"
+                    data-testid="env-load-error"
+                  >
+                    <UIcon name="i-lucide-circle-alert" class="size-4 shrink-0" />
+                    <span class="min-w-0 flex-1">{{ envLoadError }}</span>
+                    <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-refresh-cw" @click="loadEnvVars">Retry</UButton>
+                  </div>
+
+                  <template v-else>
+                    <!-- Well-known slots (agent API/OAuth keys, git provider tokens),
+                         labelled by the env var NAME. Extend via PREDEFINED_ENV_VAR_KEYS
+                         in shared/types (provider tokens come from /api/git-providers). -->
+                    <section :class="CARD" data-testid="account-api-keys" aria-labelledby="account-predefined-heading">
+                      <div :class="CARD_BODY">
+                        <div class="space-y-1">
+                          <h3 id="account-predefined-heading" class="text-sm font-semibold text-highlighted">Predefined environment variables</h3>
+                          <p class="text-xs text-muted">Agent API keys and git provider tokens. Leave a field empty to unset it.</p>
+                        </div>
+                        <div class="grid gap-4 sm:grid-cols-2">
+                          <UFormField
+                            v-for="key in predefinedKeys"
+                            :key="key"
+                            :label="key"
+                            :hint="predefinedHints[key]"
+                            :ui="{ label: 'font-mono text-xs' }"
+                          >
+                            <div class="flex gap-1.5">
+                              <UInput
+                                v-model="predefinedEnv[key]"
+                                :type="envVisible[key] ? 'text' : 'password'"
+                                v-bind="INPUT_TEXT_ATTRS"
+                                class="min-w-0 flex-1"
+                                :ui="{ base: 'font-mono' }"
+                                :data-testid="`env-${key}`"
+                              />
+                              <UButton
+                                size="sm"
+                                color="neutral"
+                                variant="ghost"
+                                :icon="envVisible[key] ? 'i-lucide-eye-off' : 'i-lucide-eye'"
+                                :aria-label="`Show ${key}`"
+                                :aria-pressed="!!envVisible[key]"
+                                @click="toggleVisible(key)"
+                              />
+                            </div>
+                          </UFormField>
+                        </div>
+                      </div>
+                    </section>
+
+                    <section :class="CARD" data-testid="account-custom-env-vars" aria-labelledby="account-custom-env-heading">
+                      <div :class="CARD_BODY">
+                        <div class="flex flex-wrap items-start justify-between gap-2">
+                          <div class="min-w-0 space-y-1">
+                            <h3 id="account-custom-env-heading" class="text-sm font-semibold text-highlighted">Custom environment variables</h3>
+                            <p class="text-xs text-muted">
+                              Any other <code class="font-mono">KEY=value</code> pairs. Keys must match
+                              <code class="font-mono">[A-Z_][A-Z0-9_]*</code>.
+                            </p>
+                          </div>
+                          <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-plus" @click="addCustomEnvVar">
+                            Add variable
+                          </UButton>
+                        </div>
+
+                        <p v-if="customEnv.length === 0" class="text-sm text-muted">None configured.</p>
+                        <div v-else class="space-y-2">
+                          <!-- Phones: KEY full width, value + toggles below it. -->
+                          <div
+                            v-for="(row, idx) in customEnv"
+                            :key="idx"
+                            class="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-1.5 sm:flex"
+                            data-testid="custom-env-row"
+                          >
+                            <UInput
+                              v-model="row.key"
+                              placeholder="KEY"
+                              autocapitalize="characters"
+                              autocorrect="off"
+                              spellcheck="false"
+                              aria-label="Variable name"
+                              class="col-span-3 sm:col-span-1 sm:w-48"
+                              :ui="{ base: 'font-mono' }"
+                              data-testid="custom-env-key"
+                            />
+                            <UInput
+                              v-model="row.value"
+                              :type="envVisible[`custom-${idx}`] ? 'text' : 'password'"
+                              placeholder="value"
+                              v-bind="INPUT_TEXT_ATTRS"
+                              aria-label="Variable value"
+                              class="min-w-0 flex-1"
+                              :ui="{ base: 'font-mono' }"
+                              data-testid="custom-env-value"
+                            />
+                            <UButton
+                              size="sm"
+                              color="neutral"
+                              variant="ghost"
+                              :icon="envVisible[`custom-${idx}`] ? 'i-lucide-eye-off' : 'i-lucide-eye'"
+                              aria-label="Show value"
+                              :aria-pressed="!!envVisible[`custom-${idx}`]"
+                              @click="toggleVisible(`custom-${idx}`)"
+                            />
+                            <UButton
+                              size="sm"
+                              color="error"
+                              variant="ghost"
+                              icon="i-lucide-x"
+                              aria-label="Remove variable"
+                              @click="removeCustomEnvVar(idx)"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+                  </template>
+                </div>
+
+                <!-- One save for both lists; sticky so it stays reachable in long lists. -->
+                <div
+                  v-if="envLoadState === 'loaded'"
+                  class="modal-sheet-footer sticky bottom-0 z-10 -mx-4 flex flex-wrap items-center justify-end gap-x-3 gap-y-2 border-t border-default bg-default px-4 py-3 sm:-mx-6 sm:px-6"
+                >
+                  <p v-if="envError" role="alert" class="me-auto text-sm text-error" data-testid="env-error">{{ envError }}</p>
+                  <p v-else-if="envSuccess && !envDirty" role="status" class="me-auto text-sm text-success" data-testid="env-success">{{ envSuccess }}</p>
+                  <p v-else-if="envDirty" class="me-auto text-sm text-muted">Unsaved changes</p>
+                  <UButton size="sm" :loading="envSaving" data-testid="env-save" @click="handleEnvSave">Save env vars</UButton>
+                </div>
               </template>
-            </div>
-          </div>
 
-          <UFormField v-if="credentials.hasPassword" label="Current password" required>
-            <UInput v-model="password.current" type="password" autocomplete="current-password" class="w-full" />
-          </UFormField>
-          <UFormField label="New password" required hint="Minimum 8 characters">
-            <UInput v-model="password.next" type="password" autocomplete="new-password" class="w-full" />
-          </UFormField>
-          <UFormField label="Confirm new password" required>
-            <UInput v-model="password.confirm" type="password" autocomplete="new-password" class="w-full" />
-          </UFormField>
+              <!-- ============ SSH ============ -->
+              <div v-else-if="item.value === 'ssh'" class="flex-1 space-y-6 pb-6">
+                <!-- Inbound: authorized_keys of the SSH app and the Rex gateway. -->
+                <section :class="CARD" data-testid="account-ssh" aria-labelledby="account-ssh-inbound-heading">
+                  <form @submit.prevent="handleSshSave">
+                    <div :class="CARD_BODY">
+                      <div class="space-y-1">
+                        <h3 id="account-ssh-inbound-heading" class="text-sm font-semibold text-highlighted">Your public key (inbound)</h3>
+                        <p class="text-xs text-muted">
+                          Lets you connect to your workers: it is the <code class="font-mono">authorized_keys</code> of the
+                          SSH app (Apps pane) and of the Rex gateway. Updates reach running workers immediately.
+                        </p>
+                      </div>
+                      <UFormField label="Public key" hint="ssh-ed25519 / ssh-rsa / ecdsa-sha2-*">
+                        <UTextarea
+                          v-model="sshKey"
+                          :rows="3"
+                          placeholder="ssh-ed25519 AAAA… you@laptop"
+                          v-bind="INPUT_TEXT_ATTRS"
+                          class="w-full"
+                          :ui="{ base: 'w-full font-mono text-xs' }"
+                          data-testid="env-sshPublicKey"
+                        />
+                      </UFormField>
+                    </div>
+                    <div :class="CARD_FOOTER">
+                      <p v-if="sshError" role="alert" class="me-auto text-sm text-error" data-testid="ssh-error">{{ sshError }}</p>
+                      <p v-else-if="sshSuccess" role="status" class="me-auto text-sm text-success" data-testid="ssh-success">{{ sshSuccess }}</p>
+                      <p v-else-if="sshKey !== sshSavedKey" class="me-auto text-sm text-muted">Unsaved changes</p>
+                      <UButton type="submit" size="sm" :loading="sshLoading" data-testid="env-save-ssh">Save SSH key</UButton>
+                    </div>
+                  </form>
+                </section>
 
-          <p v-if="passwordError" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ passwordError }}</p>
-          <p v-if="passwordSuccess" role="status" class="text-sm text-emerald-600 dark:text-emerald-400">{{ passwordSuccess }}</p>
-
-          <div class="flex justify-end">
-            <UButton size="sm" :loading="passwordLoading" @click="handlePasswordSave">
-              {{ credentials.hasPassword ? 'Change password' : 'Set password' }}
-            </UButton>
-          </div>
-        </section>
-
-        <div v-if="passkeysEnabled" class="border-t border-gray-200 dark:border-gray-800"></div>
-
-        <!-- Passkey section — only rendered when the server has passkey
-             authentication enabled (dashboard served over Traefik). -->
-        <section v-if="passkeysEnabled" class="space-y-3">
-          <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">Passkeys</h3>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            Use Face ID, Touch ID, Windows Hello, or a hardware key to sign in without a password.
-          </p>
-
-          <div v-if="passkeys.length === 0" class="text-sm text-gray-500 dark:text-gray-400 italic">
-            No passkeys registered.
-          </div>
-          <div v-else class="space-y-2">
-            <div
-              v-for="p in passkeys"
-              :key="p.id"
-              class="flex items-center gap-3 p-2 rounded-md border border-gray-200 dark:border-gray-800"
-            >
-              <UIcon name="i-lucide-key-round" class="size-4 text-gray-500 flex-shrink-0" />
-              <div class="flex-1 min-w-0">
-                <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">
-                  {{ p.name || 'Unnamed passkey' }}
-                </div>
-                <div v-if="p.createdAt" class="text-xs text-gray-500 dark:text-gray-400">
-                  Added {{ new Date(p.createdAt).toLocaleDateString() }}
-                </div>
+                <SshKeysSection :active="sshActive" />
               </div>
-              <div class="flex gap-1">
-                <UButton
-                  v-if="passkeyDeleteConfirmId !== p.id"
-                  size="xs"
-                  color="error"
-                  variant="ghost"
-                  :disabled="!credentials.hasPassword && credentials.passkeyCount <= 1"
-                  @click="handleDeletePasskey(p)"
+
+              <!-- ============ Agent logins ============ -->
+              <div v-else-if="item.value === 'agents'" class="flex-1 space-y-4 pb-6" data-testid="account-agent-credentials">
+                <div class="space-y-1">
+                  <h3 class="text-sm font-semibold text-highlighted">Agent logins</h3>
+                  <p class="text-xs text-muted">
+                    Log in once by running an agent CLI inside any of your workers. The login is stored for your account
+                    and shared by all of your workers.
+                  </p>
+                </div>
+                <div v-if="credsLoadState === 'loading' && agentCreds.length === 0" class="flex items-center gap-2 text-sm text-muted">
+                  <UIcon name="i-lucide-loader-circle" class="size-4 animate-spin motion-reduce:animate-none" />
+                  Loading agent logins…
+                </div>
+                <div
+                  v-else-if="credsLoadState === 'error'"
+                  role="alert"
+                  class="flex flex-wrap items-center gap-3 rounded-lg border border-error/40 bg-error/5 p-3 text-sm text-error"
                 >
-                  Remove
-                </UButton>
-                <template v-else>
-                  <UButton size="xs" color="neutral" variant="ghost" @click="cancelDeletePasskey">
-                    Cancel
-                  </UButton>
-                  <UButton size="xs" color="error" @click="handleDeletePasskey(p)">
-                    Confirm
-                  </UButton>
-                </template>
-              </div>
-            </div>
-          </div>
-
-          <div class="pt-2 space-y-2">
-            <UFormField label="Name (optional)">
-              <UInput v-model="passkeyAddName" placeholder="e.g. MacBook Touch ID" class="w-full" />
-            </UFormField>
-            <p v-if="passkeyError" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ passkeyError }}</p>
-            <p v-if="passkeySuccess" role="status" class="text-sm text-emerald-600 dark:text-emerald-400">{{ passkeySuccess }}</p>
-            <div class="flex justify-end">
-              <UButton size="sm" :loading="passkeyAddLoading" icon="i-lucide-plus" @click="handleAddPasskey">
-                Add passkey
-              </UButton>
-            </div>
-          </div>
-        </section>
-
-        <div class="border-t border-gray-200 dark:border-gray-800"></div>
-
-        <!-- Predefined env vars — well-known slots (agent API/OAuth keys, git
-             provider tokens), labeled by their env var NAME. Stored uniformly
-             with the custom env vars below; extend by adding a key to
-             PREDEFINED_ENV_VAR_KEYS in shared/types (provider tokens come from
-             /api/git-providers). -->
-        <section class="space-y-3" data-testid="account-api-keys">
-          <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">Predefined environment variables</h3>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            Injected as environment variables into every worker you create. Values are only visible to you.
-          </p>
-
-          <UFormField v-for="key in predefinedKeys" :key="key" :label="key" :hint="predefinedHints[key]">
-            <div class="flex gap-2">
-              <UInput
-                v-model="predefinedEnv[key]"
-                :type="envVisible[key] ? 'text' : 'password'"
-                autocomplete="off"
-                autocapitalize="off"
-                autocorrect="off"
-                spellcheck="false"
-                class="flex-1 min-w-0 font-mono"
-                :data-testid="`env-${key}`"
-              />
-              <UButton
-                size="sm"
-                color="neutral"
-                variant="ghost"
-                :icon="envVisible[key] ? 'i-lucide-eye-off' : 'i-lucide-eye'"
-                :aria-label="`Show ${key}`"
-                :aria-pressed="!!envVisible[key]"
-                @click="toggleVisible(key)"
-              />
-            </div>
-          </UFormField>
-        </section>
-
-        <!-- Custom env vars section — same save button as API keys -->
-        <section class="space-y-3" data-testid="account-custom-env-vars">
-          <div class="flex items-center justify-between">
-            <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">Custom environment variables</h3>
-            <UButton size="xs" variant="ghost" icon="i-lucide-plus" @click="addCustomEnvVar">Add</UButton>
-          </div>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            Additional <code class="font-mono">KEY=value</code> pairs exposed to every worker you create.
-            Keys must match <code class="font-mono">[A-Z_][A-Z0-9_]*</code>.
-          </p>
-
-          <div v-if="customEnv.length === 0" class="text-sm text-gray-500 dark:text-gray-400 italic">
-            None configured.
-          </div>
-          <!-- Phones: KEY full width, value + toggles below it. -->
-          <div
-            v-for="(row, idx) in customEnv"
-            :key="idx"
-            class="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 sm:flex"
-            data-testid="custom-env-row"
-          >
-            <UInput
-              v-model="row.key"
-              placeholder="KEY"
-              autocapitalize="characters"
-              autocorrect="off"
-              spellcheck="false"
-              class="col-span-3 sm:col-span-1 sm:w-40"
-              data-testid="custom-env-key"
-            />
-            <UInput
-              v-model="row.value"
-              :type="envVisible[`custom-${idx}`] ? 'text' : 'password'"
-              placeholder="value"
-              autocomplete="off"
-              autocapitalize="off"
-              autocorrect="off"
-              spellcheck="false"
-              class="flex-1 min-w-0"
-              data-testid="custom-env-value"
-            />
-            <UButton
-              size="sm"
-              color="neutral"
-              variant="ghost"
-              :icon="envVisible[`custom-${idx}`] ? 'i-lucide-eye-off' : 'i-lucide-eye'"
-              aria-label="Show value"
-              :aria-pressed="!!envVisible[`custom-${idx}`]"
-              @click="toggleVisible(`custom-${idx}`)"
-            />
-            <UButton
-              size="sm"
-              color="error"
-              variant="ghost"
-              icon="i-lucide-x"
-              aria-label="Remove variable"
-              @click="removeCustomEnvVar(idx)"
-            />
-          </div>
-
-          <p v-if="envError" role="alert" class="text-sm text-red-600 dark:text-red-400" data-testid="env-error">{{ envError }}</p>
-          <p v-if="envSuccess" role="status" class="text-sm text-emerald-600 dark:text-emerald-400" data-testid="env-success">{{ envSuccess }}</p>
-          <div class="flex justify-end">
-            <UButton size="sm" :loading="envLoading" @click="handleEnvSave" data-testid="env-save">Save env vars</UButton>
-          </div>
-        </section>
-
-        <div class="border-t border-gray-200 dark:border-gray-800"></div>
-
-        <!-- SSH Access — per-user public key, bind-mounted into every worker
-             the user owns. Used by the `ssh` app (Apps pane → Start). -->
-        <section class="space-y-3" data-testid="account-ssh">
-          <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">SSH Access</h3>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            Paste your OpenSSH public key (e.g. <code class="font-mono">ssh-ed25519 AAAA…</code>).
-            It is bind-mounted into every worker you own and used as
-            <code class="font-mono">authorized_keys</code> when you start the SSH app.
-          </p>
-          <UFormField label="Public key" hint="ssh-ed25519 / ssh-rsa / ecdsa-sha2-*" class="w-full">
-            <UTextarea
-              v-model="sshKey"
-              :rows="4"
-              autocomplete="off"
-              autocapitalize="off"
-              autocorrect="off"
-              spellcheck="false"
-              class="w-full font-mono text-xs"
-              :ui="{ base: 'w-full' }"
-              data-testid="env-sshPublicKey"
-            />
-          </UFormField>
-          <p v-if="sshError" role="alert" class="text-sm text-red-600 dark:text-red-400" data-testid="ssh-error">{{ sshError }}</p>
-          <p v-if="sshSuccess" role="status" class="text-sm text-emerald-600 dark:text-emerald-400" data-testid="ssh-success">{{ sshSuccess }}</p>
-          <div class="flex justify-end">
-            <UButton size="sm" :loading="sshLoading" @click="handleSshSave" data-testid="env-save-ssh">Save SSH key</UButton>
-          </div>
-        </section>
-
-        <div class="border-t border-gray-200 dark:border-gray-800"></div>
-
-        <!-- Agent OAuth credentials — read-only status + reset per agent.
-             Login happens inside a worker by running the agent CLI. -->
-        <section class="space-y-3" data-testid="account-agent-credentials">
-          <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">Agent OAuth credentials</h3>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            Log in once inside any of your workers. Tokens are stored per user and shared across all of your workers.
-          </p>
-          <div v-if="agentCreds.length === 0" class="text-sm text-gray-500 dark:text-gray-400 italic">
-            No agents configured.
-          </div>
-          <div v-else class="space-y-2">
-            <div
-              v-for="c in agentCreds"
-              :key="c.agentId"
-              class="flex items-center gap-3 p-2 rounded-md border border-gray-200 dark:border-gray-800"
-              :data-testid="`agent-cred-${c.agentId}`"
-            >
-              <span class="size-2 rounded-full"
-                :class="c.configured ? 'bg-emerald-500' : 'bg-gray-400 dark:bg-gray-600'"
-              />
-              <div class="flex-1 min-w-0">
-                <div class="text-sm font-medium text-gray-900 dark:text-gray-100 capitalize">{{ c.agentId }}</div>
-                <div class="text-xs text-gray-500 dark:text-gray-400">
-                  {{ c.configured ? 'Logged in' : 'Not logged in' }}
+                  <UIcon name="i-lucide-circle-alert" class="size-4 shrink-0" />
+                  <span class="min-w-0 flex-1">{{ credsLoadError }}</span>
+                  <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-refresh-cw" @click="loadCredentials">Retry</UButton>
                 </div>
+                <p v-else-if="agentCreds.length === 0" class="text-sm text-muted">No agents configured.</p>
+                <ul v-else class="divide-y divide-default overflow-hidden rounded-lg border border-default">
+                  <li
+                    v-for="c in agentCreds"
+                    :key="c.agentId"
+                    class="flex items-center gap-3 px-3 py-2.5"
+                    :data-testid="`agent-cred-${c.agentId}`"
+                  >
+                    <UIcon name="i-lucide-bot" class="size-4 shrink-0 text-muted" />
+                    <div class="min-w-0 flex-1">
+                      <div class="text-sm font-medium text-highlighted">{{ agentLabel(c.agentId) }}</div>
+                      <div class="truncate font-mono text-xs text-muted">{{ c.fileName }}</div>
+                    </div>
+                    <UBadge :color="c.configured ? 'success' : 'neutral'" variant="subtle" class="shrink-0">
+                      {{ c.configured ? 'Logged in' : 'Not logged in' }}
+                    </UBadge>
+                    <UButton
+                      size="xs"
+                      color="error"
+                      variant="ghost"
+                      :disabled="!c.configured"
+                      :loading="credResetId === c.agentId"
+                      :aria-label="`Reset ${agentLabel(c.agentId)} login`"
+                      @click="handleResetCredential(c.agentId)"
+                    >
+                      Reset
+                    </UButton>
+                  </li>
+                </ul>
+                <p v-if="credResetError" role="alert" class="text-sm text-error">{{ credResetError }}</p>
+                <p v-if="credResetSuccess" role="status" class="text-sm text-success">{{ credResetSuccess }}</p>
               </div>
-              <div class="flex gap-1">
-                <UButton
-                  v-if="credResetConfirmId !== c.agentId"
-                  size="xs"
-                  color="error"
-                  variant="ghost"
-                  :disabled="!c.configured"
-                  @click="handleResetCredential(c.agentId)"
-                >
-                  Reset
-                </UButton>
-                <template v-else>
-                  <UButton size="xs" color="neutral" variant="ghost" @click="cancelResetCredential">
-                    Cancel
-                  </UButton>
-                  <UButton size="xs" color="error" @click="handleResetCredential(c.agentId)">
-                    Confirm reset
-                  </UButton>
-                </template>
+
+              <!-- ============ Rex ============ -->
+              <div v-else-if="item.value === 'rex'" class="flex-1 pb-6">
+                <RexAccessSection :active="rexActive" @navigate="section = $event" />
+              </div>
+
+              <!-- ============ MCP access ============ -->
+              <div v-else-if="item.value === 'mcp' && mcpUrl" class="flex-1 pb-6">
+                <McpAccessSection :active="mcpActive" :mcp-url="mcpUrl" />
               </div>
             </div>
-          </div>
-          <p v-if="credResetError" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ credResetError }}</p>
-          <p v-if="credResetSuccess" role="status" class="text-sm text-emerald-600 dark:text-emerald-400">{{ credResetSuccess }}</p>
-        </section>
-
-        <McpAccessSection :active="open" />
+          </template>
+        </UTabs>
       </div>
     </template>
   </UModal>
 </template>
+
+<style scoped>
+/* The header above already clears the notch: the scrolling panel only needs
+   its normal top padding (overrides the phone sheet's safe-area top inset). */
+@media (max-width: 639px) {
+  :deep(.account-panel.modal-sheet-body) {
+    padding-top: 1rem;
+  }
+}
+</style>

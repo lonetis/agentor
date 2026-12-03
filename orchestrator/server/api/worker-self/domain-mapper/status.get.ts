@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Worker Self'],
     summary: 'Domain mapper status (worker-self view)',
-    description: 'Returns whether domain mapping is enabled and which base domains are configured. Caller is identified by source IP.',
+    description: 'Returns whether domain mapping is enabled, which base domains are configured with which TLS challenge type (which decides HTTPS / TCP / wildcard support), and how many domain mappings target the calling worker (`totalMappings`). Caller is identified by source IP.',
     operationId: 'workerSelfDomainMapperStatus',
     responses: {
       200: { description: 'Domain mapper status' },
@@ -15,10 +15,11 @@ import { useDomainMappingStore, useConfig } from '../../../utils/services';
 import { requireWorkerSelf } from '../../../utils/worker-auth';
 
 export default defineEventHandler(async (event) => {
-  await requireWorkerSelf(event);
+  const ctx = await requireWorkerSelf(event);
 
   const config = useConfig();
-  const mappings = useDomainMappingStore().list();
+  // Only the caller's own mappings — a global count would leak other users' activity.
+  const mappings = useDomainMappingStore().list().filter((m) => m.containerName === ctx.containerName);
 
   const dashboardDomainConfig = config.baseDomainConfigs.find((c) => c.domain === config.dashboardBaseDomain);
   const dashboardHasTls = dashboardDomainConfig ? dashboardDomainConfig.challengeType !== 'none' : false;

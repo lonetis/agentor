@@ -1,6 +1,8 @@
 # Agentor — Comprehensive Feature List
 
-Every user-facing feature of the Agentor web dashboard, organized by category. This document drives the Playwright test suite — every item below must have test coverage.
+Every user-facing feature of Agentor — the web dashboard, the REST / MCP API, the worker runtime and the Rex terminal gateway — organized by category. This document drives the Playwright test suite — every item below must have test coverage.
+
+Section numbers are stable: §8–§10 (Capabilities, Instructions, Init Script presets) were removed and are kept as placeholders so references to other sections stay valid. New areas are §30–§34.
 
 ---
 
@@ -24,81 +26,97 @@ Every user-facing feature of the Agentor web dashboard, organized by category. T
 - Authenticated users navigating to `/login` are redirected to `/`
 
 ### 0.3 Sign Out
-- Sign out button appears in the sidebar Account card (System tab)
+- A Sign out icon button (`aria-label` / title "Sign out") sits in the sidebar footer, visible on every sidebar tab
 - Clicking it calls `POST /api/auth/sign-out` and redirects to `/login`
 - Sessions are invalidated server-side; subsequent `get-session` returns no user
 
 ### 0.4 Roles
 - Two roles: `admin` and `user`
-- Admin role sees every user's resources; user role sees only their own + built-in/global resources
+- Admin role sees every user's resources; user role sees only their own + the built-in default environment
 - `/api/auth/admin/*` endpoints (create, list, setRole, remove, ban/unban) are restricted to admins
+- Callers acting from inside a worker (platform proxy, worker MCP — §31) always act with the role `user`, even when the worker's owner is an admin
 
 ### 0.5 Resource Ownership
 - Every resource shares a consistent, extensible base shape — `id` (UUID v4), `createdAt`, `updatedAt` — and user-owned resources additionally carry `userId` (a shared `BaseResource` / `UserOwnedResource` in `orchestrator/shared/types.ts`). New optional fields can be added later without breaking the base.
-- Workers, port mappings, domain mappings, environments, capabilities, instructions, init scripts all carry a `userId`
-- Built-in capabilities/instructions/init-scripts/environments have `userId: null` (a `builtIn` flag) and are visible to all users. Their `id` is a stable UUID **deterministically derived from the slug (filename)** — the filename is the `name`, the id is a derived UUID (RFC 4122 v5), so it stays constant across the every-startup re-seed (a random id per boot would orphan references like a worker's `environmentId`). User-created entries get random UUIDs.
+- Workers, port mappings, domain mappings, environments and SSH keys carry a `userId`
+- The single built-in default environment has `userId: null` (`builtIn: true`) and is visible to all users. Its `id` is a stable UUID **deterministically derived from the slug `default`** (RFC 4122 v5), so references such as a worker's `environmentId` survive restarts. User-created environments get random UUIDs.
 - better-auth is configured with `advanced.database.generateId: 'uuid'`, so user/session/account ids minted for NEW records are UUIDs (existing rows keep their original ids)
 - Regular users cannot see or modify another user's resources (403 on mutations, filtered out of list responses)
-- Admins can see and modify everything
+- Admins can see and modify everything, but SSH keys and account data (env vars, SSH public key, agent logins, Rex access, OAuth apps) are strictly per user — admins see only their own
 - Port/domain mappings inherit the `userId` of the target worker
+- A worker may only use the default environment or one of its **owner's** environments — also when an admin creates or edits another user's worker, and on import (create / PATCH / worker-self PATCH → 403 for any other environment, 400 for an unknown one) — and only its owner's SSH keys (400 for an unknown key)
+- Docker-in-Docker (privileged = root on the host) and host bind mounts are admin decisions: regular users may enable `dockerEnabled` only with `ALLOW_USER_DOCKER=true` and set host mounts only with `ALLOW_USER_HOST_MOUNTS=true` (both default `false`, §7.2, §24.2, §24.7); a worker acting as its owner always counts as a regular user
+- Deleting a user removes their workers (active and archived: containers, volumes, imported images, port / domain mappings — Traefik reconciled), their Rex account and all their data before `DELETE /api/users/:id` answers; the periodic orphan sweep does the same for users removed otherwise, never overlaps, and sweeps nothing while the auth database has no users
+- The seeded legacy files `defaults/{capabilities,instructions,init-scripts}.json` are deleted at startup; users' own legacy copies under `users/<id>/` are left on disk and only reported in the log
 
 ### 0.6 Admin-only Endpoints
 - `GET /api/settings` — 403 for non-admin
 - `GET /api/logs`, `DELETE /api/logs`, `GET /api/log-sources`, `WS /ws/logs` — admin-only (log sources expose worker container names)
 - `POST /api/updates/apply`, `/check`, `/prune` — admin-only
+- `PUT /api/environments/:id` on the built-in default environment and `POST /api/environments/:id/reset` — admin-only (403 "Only admins can modify the default environment")
+- `/api/users/**` — admin-only
 
 ### 0.7 System Tab (Admin Only)
-- The sidebar System tab (Images card, Logs button, System Settings button, Users button, API Docs link) is only shown to admin users — every action inside it hits an admin-only endpoint. Regular users do not see the System tab at all.
+- The sidebar System tab (Images card, Tools card with Logs, System Settings, Users and API Docs) is only shown to admin users — every action inside it hits an admin-only endpoint. Regular users do not see the System tab at all (a persisted `system` tab falls back to Workers).
 
 ### 0.8 Users Modal (Admin Only)
-- "Users" button appears in the sidebar System tab Quick Links for admins only
-- Modal lists all users with role badge and current-user indicator
-- Create user form (name, email, password, role)
-- Change role action (promote to admin / demote to user)
-- Delete user action (with confirmation)
+- "Users" in the System tab's Tools card opens the modal (dialog named "Users"); Close in the header
+- Lists all users: avatar, name, role badge (`admin` / `user`), `banned` badge, `you` badge for the current user, email; each row carries `data-user-row="<email>"`
+- **New user** button opens an inline form ("New user": Name, Email, Password with hint "Minimum 8 characters", Role) with **Create** / Cancel; errors inline (`role="alert"`)
+- Row actions (not on your own row): **Make admin** / **Demote**, **Reset password** (toggles an inline form with a "New password" field and **Set password**, `aria-expanded`), **Delete** (confirm dialog "Delete <email>?" → **Delete**; the account, its sessions and all of its workers, environments, keys and settings are removed)
+- Success notices (`role="status"`): "Created <email>", "Deleted <email>", "Password updated for <email>"; per-row busy states
 - Backed by the `/api/users` REST API (§24.19) — the same routes the MCP user tools use; errors (e.g. duplicate email, demoting yourself) are shown in the modal (`role="alert"`)
-- On phones each row's actions (Make admin / Demote, Reset password, Delete) wrap onto their own right-aligned line
+- On phones each row's actions wrap onto their own right-aligned line
 
 ### 0.9 Account Card
-- Sidebar footer (pinned to bottom, always visible across tabs) shows the current user's avatar, name, email, admin badge, and a Sign out icon button (between them the PWA install button when the app can be installed, §1.7)
-- Clicking the user info (avatar/name/email area) opens the Account modal
+- Sidebar footer (pinned to bottom, always visible across tabs) shows the current user's avatar, name, a blue `admin` badge for admins, email, the PWA install button (when installable, §1.7) and the Sign out icon button
+- The user info area is a button named "Account settings" that opens the Account modal
 
 ### 0.9b Account Modal (self-service)
-- Accessible from the sidebar footer by clicking the user info area; the dialog is named "Account settings" and is a full-screen sheet on phones (its Close button stays reachable)
-- **Profile section**: edit name and email, Save button. Email changes apply immediately (no verification email sent — Agentor does not send email).
-- **Change password section**: current password + new password (min 8 chars) + confirm new password. Server rejects the wrong current password.
-- **Environment variables**: stored per user as a single uniform list of `{key, value}` pairs keyed by the env var NAME (no hardcoded fields). The modal splits this into two sections that share one **"Save env vars"** button (`PUT /api/account/env-vars`, which replaces the whole list):
-  - **Predefined environment variables section**: one masked password input (show/hide eye toggle) per key in `PREDEFINED_ENV_VAR_KEYS` (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) **plus every git provider's token variable** from `/api/git-providers` (so each self-managed GitLab in `GITLAB_INSTANCES` adds a `GITLAB_<NAME>_TOKEN` input), each labeled by the env var NAME (e.g. "GITHUB_TOKEN", not "GitHub token"); provider token inputs carry a hint naming the provider (e.g. "GitLab (acme) token"). Providers load before the stored env vars are split, so a saved provider token always shows in its predefined slot, never as a custom row. This list is purely a UI affordance — adding a key to `PREDEFINED_ENV_VAR_KEYS` in `orchestrator/shared/types.ts` adds an input, nothing else.
-  - **Custom environment variables section**: list of `{key, value}` rows with Add/Remove for any other env var. Keys validated `[A-Z_][A-Z0-9_]*`; reserved names (`ENVIRONMENT`, `WORKER`, `ORCHESTRATOR_URL`, etc.) and duplicates are rejected with an inline error. On phones a row stacks (KEY full width, value + buttons below).
-  - Eye toggles are named "Show <KEY>" (predefined) / "Show value" (custom) and expose `aria-pressed`; the custom remove button is "Remove variable"; KEY / value / SSH inputs have autocapitalize / autocorrect / spellcheck off
-  - All inputs (predefined + custom) are serialized into one `envVars` list and injected into every worker the user creates.
-- **SSH Access section**: `sshPublicKey` textarea (4 rows, monospace) with its OWN **"Save SSH key"** button hitting `PUT /api/account/ssh-key`. The SSH key is NOT an env var — on save the key is written only to `<DATA_DIR>/users/<userId>/ssh/authorized_keys` (empty string → empty file), which is bind-mounted read-only at `/home/agent/.ssh/authorized_keys` in every one of the user's workers. Used by the **SSH** app (Apps pane → Start).
-- **Agent OAuth credentials section**: per-agent (claude/codex/antigravity) status indicator (`Logged in` green / `Not logged in` gray) plus a per-agent **Reset** button (two-step confirm) that overwrites the OAuth file with `{}` so the next CLI login writes fresh tokens. Login itself happens by running the agent CLI inside one of the user's workers — credentials live at `<DATA_DIR>/users/<userId>/credentials/` and are bind-mounted into all of the user's workers.
-- Success (`role="status"`) and error (`role="alert"`) messages displayed per section
-- **MCP access section** (last section; hidden when MCP is disabled): the MCP server URL (`<public URL>/mcp`, selected entirely on tap, copy button — works on plain-http LAN origins too, shows a check mark for 1.5s, or the toast "Copy failed — select the URL and copy it manually") with a `claude mcp add --transport http agentor <url>` example, and the list of **authorized applications** (OAuth clients the user approved: name, authorization date, scopes) each with a two-step **Revoke** (`Revoke` → `Confirm revoke`) that removes the app's consent and tokens; "No applications authorized." when empty
-- Backed by `/api/auth/update-user`, `/api/auth/change-email`, `/api/auth/change-password` (built-in better-auth) and Agentor's per-user `/api/account/env-vars`, `/api/account/ssh-key`, `/api/account/agent-credentials`, and `/api/account/oauth-apps` endpoints
+- Dialog named "Account settings" with Close in the header; full-screen sheet on phones
+- Sections are tabs (`role="tab"`) in a tab list named "Account sections": **Profile & security** (default), **Environment variables**, **SSH**, **Agent logins**, **Rex**, **MCP access** (only when MCP is enabled). Vertical side nav from 768px, a horizontally scrollable tab row on phones. Hidden panels stay in the DOM with `hidden` — click the tab first. Other dialogs can open the modal on a given section (e.g. "Manage SSH keys" → SSH)
+- **Profile & security**
+  - **Profile**: Name, Email ("Your name and email also sign the git commits of your workers."), **Save profile**. Email changes apply immediately (no verification email).
+  - **Password**: heading "Change password" (Current password + New password + Confirm new password) or "Set a password" when the user has none (no current password; hint "Minimum 8 characters" shown only then). Server rejects a wrong current password. **Remove password** (only when a passkey exists) → confirm "Remove your password?" → **Remove password**
+  - **Passkeys** (when enabled, §0.12)
+- **Environment variables** — stored per user as one uniform list of `{key, value}` pairs keyed by the env var NAME (no hardcoded fields); a failed load shows `env-load-error` with Retry
+  - **Predefined environment variables** (`data-testid="account-api-keys"`): one masked input (eye toggle "Show <KEY>", `aria-pressed`) per key in `PREDEFINED_ENV_VAR_KEYS` (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) **plus every git provider's token variable** from `/api/git-providers` (each self-managed GitLab in `GITLAB_INSTANCES` adds `GITLAB_<NAME>_TOKEN`, hinted "GitLab (<name>) token"); inputs are labelled by the env var NAME (`data-testid="env-<KEY>"`). Providers load before the stored list is split, so a saved provider token always lands in its predefined slot.
+  - **Custom environment variables** (`data-testid="account-custom-env-vars"`): **Add variable**, rows (`custom-env-row`) with KEY (`custom-env-key`, "Variable name") and value (`custom-env-value`, "Variable value") inputs, "Show value" (`aria-pressed`) and "Remove variable" buttons; a new row's KEY gets focus. Keys validated `[A-Z_][A-Z0-9_]*`; reserved names (every worker system env var — `ENVIRONMENT`, `WORKER`, `WORKER_ID`, `ORCHESTRATOR_URL`, `AGENTOR_PLATFORM_ACCESS`, … — plus `HOME`, `PATH`, `USER`) and duplicates are rejected with an inline error. On phones a row stacks.
+  - One sticky save row: **Save env vars** (`env-save`, `PUT /api/account/env-vars` replaces the whole list), "Unsaved changes" hint, `env-error` / `env-success`
+  - KEY / value inputs have autocapitalize / autocorrect / spellcheck off
+- **SSH**
+  - **Your public key (inbound)** (`data-testid="account-ssh"`): textarea (`env-sshPublicKey`, hint "ssh-ed25519 / ssh-rsa / ecdsa-sha2-*") + **Save SSH key** (`env-save-ssh`, `PUT /api/account/ssh-key`), "Unsaved changes", `ssh-error` / `ssh-success`. The key is written only to `<DATA_DIR>/users/<userId>/ssh/authorized_keys` (bind-mounted read-only into every worker for the SSH app) and is the key the Rex gateway accepts (§33). Max 64 KiB.
+  - **SSH keys** library (outbound key pairs, §32.1)
+- **Agent logins** (`data-testid="account-agent-credentials"`): rows (`agent-cred-<agentId>`) for Claude, Codex and Antigravity with a "Logged in" / "Not logged in" badge and a **Reset <Agent> login** button → confirm "Reset the <Agent> login?" → **Reset** (overwrites the per-user OAuth file with `{}`); load errors with Retry. Login itself happens by running the agent CLI inside one of the user's workers — credentials live at `<DATA_DIR>/users/<userId>/credentials/` and are bind-mounted into all of the user's workers.
+- **Rex** — Rex terminal gateway access (§33.5)
+- **MCP access** (`data-testid="account-mcp"`): "MCP server" with the Server URL (`mcp-url`, selected on tap, "Copy MCP URL") and the Claude Code command `claude mcp add --transport http agentor <url>` (`mcp-setup-command`, "Copy Claude Code command"); copy shows a check mark for 1.5s or the toast "Copy failed — select the URL and copy it manually" (works on plain-http LAN origins). "Authorized applications": rows (`mcp-app`: name, authorization date, scopes) with **Revoke** (`mcp-app-revoke`) → confirm "Revoke access for <app>?" → **Revoke** (consent + tokens removed); empty state `mcp-apps-empty` "No applications authorized."
+- Success (`role="status"`) and error (`role="alert"`) messages per form; no text below 12px
+- Backed by `/api/auth/update-user`, `/api/auth/change-email`, `/api/auth/change-password` (better-auth) and Agentor's `/api/account/env-vars`, `/api/account/ssh-key`, `/api/account/ssh-keys`, `/api/account/agent-credentials`, `/api/account/rex` and `/api/account/oauth-apps`
 
 ### 0.9c Admin Password Reset
-- In the Users modal each row except your own has a "Reset password" button that prompts for a new password and calls `PUT /api/users/:id/password`
+- In the Users modal each row except your own has **Reset password**, which opens an inline "New password" form and calls `PUT /api/users/:id/password` with **Set password** (no browser prompt)
 - No current password required — only admins can invoke this endpoint
 
 ### 0.10 WebSocket Authentication
-- All `/ws/terminal/:id[/:windowIndex]` connections require a valid session cookie and container ownership
-- `/ws/desktop/:id`, editor proxy, and log stream WebSocket endpoints reject unauthenticated peers
+- All `/ws/terminal/:id[/:window]` connections require a valid session cookie and container ownership
+- `/ws/desktop/:id`, the editor proxy, and the log stream WebSocket reject unauthenticated peers
+- **Origin check** (cross-site WebSocket hijacking guard) on the terminal, editor, desktop and logs WebSockets: an upgrade carrying an `Origin` must come from a trusted origin (the CSRF list, §0.11a) or the requested host itself; an upgrade without `Origin` (non-browser client) is allowed
+- The terminal WebSocket closes with explicit codes: 4400 bad URL, 4401 not signed in, 4403 forbidden (another user's worker or an untrusted page origin), 4404 worker not found, 1011 attach failed
+- `/ws/rex/attach/...` authenticates differently (Rex gateway token + gateway source address, §33.4)
 
 ### 0.11 Layered Auth
 - Traefik dashboard basic auth (`DASHBOARD_AUTH_USER`/`PASSWORD`) still works as an additional layer in front of the orchestrator; user auth is independent
 
 ### 0.11a CSRF / Origin enforcement
 - better-auth's `/api/auth/*` endpoints reject mutating requests without a trusted `Origin`
-- Every other `/api/*` request that changes state (anything but GET / HEAD / OPTIONS) and is authenticated by the session cookie must carry an `Origin` from the trusted-origins list; otherwise 403 `Forbidden: untrusted request origin`. This stops same-site pages (e.g. a worker's domain mapping on the dashboard's base domain) from submitting forms to the API with the SameSite=Lax cookie. Worker-self routes (no cookie) and MCP tool calls (internal capability) are unaffected
+- Every other `/api/*` request that changes state (anything but GET / HEAD / OPTIONS) and is authenticated by the session cookie must carry an `Origin` from the trusted-origins list; otherwise 403 `Forbidden: untrusted request origin`. This stops same-site pages (e.g. a worker's domain mapping on the dashboard's base domain) from submitting forms to the API with the SameSite=Lax cookie. Worker-self routes (no cookie), MCP tool calls and platform-proxy calls (internal capability) are unaffected
 
 ### 0.12 Passkey (WebAuthn) Authentication
 - **Conditional enablement**: Passkeys are only available when the dashboard is served over Traefik with both `DASHBOARD_SUBDOMAIN` and `DASHBOARD_BASE_DOMAIN` set. When disabled, the passkey plugin is not registered at all and every passkey UI element is hidden via the `passkeysEnabled` flag on `GET /api/setup/status`. WebAuthn config (when enabled): `rpID = <subdomain>.<base>` (override with `BETTER_AUTH_RP_ID`), `origin = https://<subdomain>.<base>`, `rpName = 'Agentor'`. Users must access the dashboard via the Traefik URL for passkey flows to work. Without a Traefik dashboard, passkeys are also enabled when `BETTER_AUTH_URL` is an `https://` URL (the dashboard sits behind an existing reverse proxy at a stable HTTPS origin): `rpID = <its host>` (or `BETTER_AUTH_RP_ID`), `origin = <its origin>`.
-- **Setup page** has a Password / Passkey toggle (only shown when passkeys are enabled; the buttons expose `aria-pressed`). The Passkey path creates the initial admin via `POST /api/setup/create-admin-passkey-token` and `client.passkey.addPasskey({ context: token })` — no password required.
+- **Setup page** has a Password / Passkey toggle (a `role="group"` named "Sign-in method", only shown when passkeys are enabled; the buttons expose `aria-pressed`). The Passkey path creates the initial admin via `POST /api/setup/create-admin-passkey-token` and `client.passkey.addPasskey({ context: token })` — no password required.
 - **Login page** shows a "Sign in with passkey" button under the password form (only when passkeys are enabled). Conditional UI auto-fill is enabled but disabled when `navigator.webdriver` is set (avoids races in automation).
-- **Account modal — Passkeys section**: lists registered passkeys (name, "Added <date>", Remove button), Add passkey form (with optional name), two-step confirmation for removal.
-- **Account modal — Password section**: heading switches between "Change password" and "Set a password" depending on whether the user has one. "Remove password" button (two-step confirm) shown only when the user also has a passkey. "Set password" path uses `POST /api/account/set-password` and does not require a current password.
+- **Account modal — Passkeys** (Profile & security tab): lists registered passkeys (name, "Added <date>", Remove button; "No passkeys registered." when empty), an Add passkey form with an optional "Name (optional)" field; removal asks "Remove passkey "<name>"?" → **Remove passkey**.
+- **Account modal — Password**: heading switches between "Change password" and "Set a password". "Remove password" (confirm dialog) only when the user also has a passkey. "Set password" uses `POST /api/account/set-password` (no current password).
 - **Credential balance invariant**: a user must always have at least one credential. Server enforces:
   - `POST /api/account/remove-password` returns 409 when no passkey is registered.
   - `server/middleware/passkey-guard.ts` intercepts `POST /api/auth/passkey/delete-passkey` and returns 409 when deleting the last passkey would leave the user with no credentials.
@@ -111,7 +129,7 @@ Every user-facing feature of the Agentor web dashboard, organized by category. T
 
 ### 0.13 OAuth 2.1 for MCP clients (consent + login continuation)
 - better-auth acts as an OAuth 2.1 authorization server for MCP clients (details in §29): authorization code + PKCE (S256), refresh tokens, Dynamic Client Registration and Client ID Metadata Documents
-- **Consent page** `/oauth/consent`: reached from `/api/auth/oauth2/authorize` with a signed query; shows the Agentor mark above the "Agentor" heading, "Authorize <client name>", the signed-in email, the origin approval redirects to (so look-alike client names can be spotted), and each requested scope with a description (`agentor` = full control of the account). **Approve** redirects back to the client's redirect URI with `code` + `state`; **Deny** redirects with `error=access_denied`. Visiting the page without a signed query shows an error and disabled buttons
+- **Consent page** `/oauth/consent`: reached from `/api/auth/oauth2/authorize` with a signed query; shows the Agentor mark above the "Agentor" heading, "Authorize <client name>", the signed-in email, the origin approval redirects to (so look-alike client names can be spotted), and each requested scope with a description (`agentor` = "Full control of your Agentor account: create, run and delete workers, execute commands and read their screens, and manage environments, SSH keys, port and domain mappings, account settings and usage. Admins additionally grant user management and system administration."). **Approve** redirects back to the client's redirect URI with `code` + `state`; **Deny** redirects with `error=access_denied`. Visiting the page without a signed query shows an error and disabled buttons
 - **Login continuation**: a signed-out user starting an authorization is sent to `/login?<signed query>`, which shows "Sign in to authorize an application to access your Agentor account."; after email/password or passkey sign-in the authorization continues to the consent page (not the dashboard). With a signed query the login page does not auto-redirect a signed-in user to `/`; a signed-out visit to the consent page is redirected to `/login` with the signed query preserved, so signing in resumes the authorization
 - Apps a user authorized are listed / revocable in the Account modal (§0.9b)
 
@@ -120,91 +138,119 @@ Every user-facing feature of the Agentor web dashboard, organized by category. T
 ## 1. Dashboard Layout
 
 ### 1.1 Page Structure
-- Page loads with the Agentor mark, "Agentor" title and "Orchestrator" subtitle
-- Browser title contains "Agentor"
+- Page loads with the Agentor mark, "Agentor" title and "Orchestrator" subtitle; browser title contains "Agentor"
 - Left sidebar + main content area layout
-- Main content area shows placeholder when no panes are open ("Create a worker from the sidebar to get started") on the terminal background, with a **Create worker** button (icon plus) that opens the New Worker modal (shared state with the sidebar's "+ New Worker")
-- Floating hamburger button appears when sidebar is collapsed (see §2.2)
+- **Empty pane area** (`TerminalPlaceholder`, on the terminal background):
+  - With workers: heading "Open a worker", "Pick a worker to open its terminal, or create a new one.", a list named "Workers" of the first 6 workers in sidebar order — running ones with **Open terminal** (`aria-label` "Open terminal of <name>"), stopped ones with **Start** ("Start <name>"), others with their status badge — "and N more in the sidebar" when there are more, a **New worker** button, and (fine pointers only) the hint "⌘ K opens the quick switcher"
+  - Without workers: "Create a worker from the sidebar to get started" plus a **Create worker** button (both open the New Worker modal, shared state with the sidebar's "New Worker")
+- Floating expand button appears when the sidebar is collapsed (see §2.2)
 - A "Skip to panes" link (visible on keyboard focus) jumps to the pane area (`<main id="main-content">`)
 - Landmarks: `<aside aria-label="Sidebar">`, `<nav aria-label="Sidebar sections">`, `<main>`; login, setup and OAuth consent pages also use one `<main>` landmark (with `min-h-dvh` and safe-area padding)
-- Primary colour is blue and neutrals are gray (Nuxt UI app config); in light mode solid primary elements use the 600 shade for contrast
-- Worker lifecycle actions (stop, restart, rebuild, remove, archive, save settings, unarchive, delete archived, create) ignore repeated clicks while one is running for that worker (the card shows a busy spinner, §4.1) and report failures as an error toast ("<Action> failed" + the server message) instead of failing silently; the native confirm dialogs are unchanged
+- Primary colour is blue and neutrals are gray (Nuxt UI app config); dark mode uses one palette shared with the terminal (`#0d1117` page, `#161b22` surfaces); in light mode solid primary elements use the 600 shade for contrast
+- Worker lifecycle actions (start, stop, restart, rebuild, remove, archive, save settings, unarchive, delete archived) run through one action helper: while an action for a worker runs, another action for it shows the toast "<Action> not started — Another action for this worker is still running …" instead of running; failures become an error toast ("<Action> failed" + the server message); the card shows a busy spinner (§4.1)
+- Panes of a worker are closed only **after** a destructive action (remove, archive) succeeded; after a rebuild the worker's tabs are closed and a fresh terminal tab opens
 - Development server only: activating the Nuxt DevTools Component Inspector, selecting a component and closing its panel leave an open modal (and its unsaved fields) open; Close, Escape and a backdrop click still dismiss it
 
 ### 1.2 Sidebar Header
-- Agentor mark (`AppLogo`, `data-testid="agentor-logo"`, decorative `alt=""`) beside the "Agentor" heading with "Orchestrator" subtitle — the heading stays a real `<h1>` text
-- ThemeToggle component (3 buttons: System/Light/Dark)
-- Collapse sidebar button (double-chevron icon, `aria-expanded="true"`)
+- Agentor mark (`AppLogo`, `data-testid="agentor-logo"`, decorative `alt=""`) beside the "Agentor" heading (`<h1>`) with "Orchestrator" subtitle; in a very narrow sidebar (≤ 224px) only the mark is visible (the name stays for assistive tech)
+- ThemeToggle component (3 buttons)
+- Collapse sidebar button (UButton, double-chevron icon, `title` and `aria-label` "Collapse sidebar", `aria-expanded="true"`)
 - Landscape phones (height ≤ 500px): compact header — less padding, no "Orchestrator" subtitle, smaller mark
 
 ### 1.3 Sidebar Action Buttons
-- "+ New Worker" button opens create worker modal
-- "Import worker" icon button (`aria-label="Import worker"`, icon `i-lucide-import`, next to New Worker) opens the Import Worker modal (§28)
-- "Environments" button opens environments modal
-- "Capabilities" button opens capabilities modal
-- "Instructions" button opens instructions modal
-- "Init Scripts" button opens init scripts modal
-- The Capabilities / Instructions / Init Scripts trio sits on one row while the sidebar is wide; once the sidebar is narrower than ~280px the row stacks the three buttons vertically so their labels never get truncated
+- Exactly two actions below the brand row:
+  - **New Worker** (primary, plus icon, no leading "+" in the text) opens the New Worker modal (§6) — which also holds "Import from bundle" (§28.2)
+  - **Environments** (outline, layers icon, `aria-label` / title "Environments"; its text hides when the header is ≤ 240px wide) opens the Environments modal (§7)
+- There are no Import, Capabilities, Instructions or Init Scripts buttons
 
-### 1.4 Sidebar Sections (all collapsible with chevron toggle)
-- **Workers** — list of non-stopped container cards (running / creating / error / removing). Badge counts non-stopped workers only.
-- **Stopped** — list of `status === 'stopped'` container cards; sits between Workers and Archived. Mutually exclusive with Workers (a stopped worker shows here, not in Workers), mirroring Archived. Uses the same `ContainerCard` (Restart button instead of Stop, view/workspace buttons hidden). Empty-state copy "No stopped workers."; badge counts stopped workers. Restarting a stopped worker moves it back to the Workers tab; stopping a running worker moves it here.
-- **Archived** — collapsed by default, only shown when archived workers exist, shows count
-- **Port Mappings** — always visible
-- **Domain Mappings** — only visible when domain mapper is enabled (BASE_DOMAINS configured)
-- **Usage** — always visible, has refresh button
-- **Images** — always visible
-- **Settings** — always visible, contains "Logs" button, "System Settings" button, and "API Docs" link
-- The active section tab carries `aria-current="true"`; empty-state texts and System card headers use higher-contrast grays
+### 1.4 Sidebar Tabs
+- **Workers** — the worker list (§4) with a filter, drag/keyboard/menu reorder and a collapsible **Archived** section at the bottom (§21)
+  - Filter: a segmented `role="group"` named "Filter workers" (`data-testid="worker-filter"`, only when workers exist) with buttons "All (n)", "Running (n)", "Stopped (n)" (`aria-pressed`; the counts hide when the sidebar is ≤ 240px). "Running" lists running, creating and removing workers; "Stopped" lists stopped and error workers. The filter is persisted.
+  - List: `data-testid="worker-list"`, server order (the user's `sortOrder`, never re-sorted on the client); stopped workers stay in place and are dimmed (dashed, muted card)
+  - Loading: two skeleton cards (`aria-busy`, "Loading workers") until the first list arrives
+  - Empty: "No workers yet", "A worker is an isolated container with Claude Code, Codex and Antigravity ready to go." and a **Create a worker** button; an empty filter shows "No running workers." / "No stopped workers."
+  - A polite live region announces reorders ("<name> moved to position N of M.")
+- **Mappings** — "Port mappings" section (§12) and, when the domain mapper is enabled (`BASE_DOMAINS`), "Domain mappings" section (§13), stacked
+- **Usage** — the "Agent usage" panel (§14)
+- **System** (admins only) — "Images" card (§15) and "Tools" card: **Logs** (opens a Logs pane), **System Settings**, **Users**, **API Docs** (`/api/docs` in a new tab, external-link icon, "(opens in a new tab)" for assistive tech)
 - Footer: account card (opens Account settings), the PWA install button (§1.7, only when installable) and Sign out
-- Touch screens get larger targets for the section tabs, More button, dropdown items, system links, collapse and sign-out buttons; keyboard focus shows an inset focus ring on tabs, More, dropdown items and system links
+- Touch screens get larger targets for the tabs, filter, card and footer buttons; keyboard focus shows an inset focus ring on tabs and tool links
 
-### 1.5 Sidebar Tab Bar Overflow
-- All tab buttons (Workers / Stopped / Archived / Ports / Domains / Usage / System) are rendered in a horizontally scrollable row
-- The scrollbar itself is hidden for a clean look; scrolling still works via mouse wheel (vertical wheel is converted to horizontal scroll), trackpad, and keyboard
-- When one or more tabs have less than 20% of their width visible inside the scroll viewport, a "More" chevron button pins to the right edge with a gradient fade and opens a dropdown listing those (mostly) hidden tabs
-- A tab with at least 20% of its width visible stays out of the dropdown — this gives a small hysteresis zone so tabs don't pop in and out while scrolling past them
-- Scrolling the tab bar updates the dropdown live — tabs that become visible drop out, tabs that scroll off join
-- Once the sidebar is wide enough that every tab is fully visible (or at least 20% visible after scrolling), the "More" button disappears entirely
-- The More button is named "More tabs" with `aria-haspopup` / `aria-expanded`; the dropdown closes on an outside tap / click and on Escape, which returns focus to the More button (and does not also close the phone overlay)
-- The active tab is scrolled into view on load (e.g. a persisted active tab past the right edge after a reload) and whenever it changes (e.g. picked from the More dropdown)
-
+### 1.5 Sidebar Tab Bar
+- Four tabs at most (`[data-tab-id]` = `workers`, `mappings`, `usage`, `system`), each a button with `aria-label` / title = its label and `aria-current="true"` when active; labels show by default and are replaced by icons when the sidebar is ≤ 296px wide
+- No count badges on the tabs (counts live in the filter and section headers) and no overflow / "More" dropdown
+- Tab ids stored by earlier versions map to their new home (`stopped`/`archived` → `workers`, `ports`/`domains` → `mappings`); an unknown or inaccessible tab falls back to `workers`
 
 ### 1.6 Branding & Favicon
 - Every page links the favicon set from `<head>`: `favicon.ico` (16–256 px embedded sizes), `favicon-16x16.png` / `favicon-32x32.png` / `favicon-48x48.png`, `apple-touch-icon.png` (180×180) and the web manifest `site.webmanifest`
-- The icon files, `android-chrome-192x192.png` / `android-chrome-512x512.png`, `maskable-icon-192x192.png` / `maskable-icon-512x512.png` and the manifest are served from the site root (`orchestrator/public/`); the manifest names the app `Agentor`, uses `#030712` as theme/background colour, `id` / `scope` / `start_url: /`, and lists four icons: the two android-chrome icons (`purpose: any`) and the two maskable icons (`purpose: maskable`); every icon is a PNG whose pixel size matches its `sizes`
-- Exactly one `theme-color` meta tag, which follows the colour mode: `#f9fafb` in light mode, `#030712` in dark mode (§1.7)
+- The icon files, `android-chrome-192x192.png` / `android-chrome-512x512.png`, `maskable-icon-192x192.png` / `maskable-icon-512x512.png` and the manifest are served from the site root (`orchestrator/public/`); the manifest names the app `Agentor`, uses `#0d1117` as theme/background colour, `id` / `scope` / `start_url: /`, and lists four icons: the two android-chrome icons (`purpose: any`) and the two maskable icons (`purpose: maskable`); every icon is a PNG whose pixel size matches its `sizes`
+- Exactly one `theme-color` meta tag, which follows the colour mode: `#f9fafb` in light mode, `#0d1117` in dark mode (§1.7)
 - The README shows the full wordmark logo (`docs/assets/agentor-logo-light.png`, dark variant via `<picture>`); it is not part of the app
 
 ### 1.7 Progressive Web App
-- **Installable**: `site.webmanifest` describes a standalone app (`id` / `scope` / `start_url` `/`, `display: standalone`, `orientation: any`, `#030712` background / theme, `launch_handler` `focus-existing`) with `any` and `maskable` icons (no white frame on Android adaptive icons). The manifest link is sent with credentials (`crossorigin="use-credentials"`), so installing works behind the dashboard's basic auth
+- **Installable**: `site.webmanifest` describes a standalone app (`id` / `scope` / `start_url` `/`, `display: standalone`, `orientation: any`, `#0d1117` background / theme, `launch_handler` `focus-existing`) with `any` and `maskable` icons (no white frame on Android adaptive icons). The manifest link is sent with credentials (`crossorigin="use-credentials"`), so installing works behind the dashboard's basic auth
 - **Head metadata**: `<html lang="en">`; one viewport meta `width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content` (pinch-zoom allowed — no `maximum-scale` / `user-scalable`); `application-name`, `mobile-web-app-capable` and `apple-mobile-web-app-capable` (`yes`), `apple-mobile-web-app-title` `Agentor`, `apple-mobile-web-app-status-bar-style`, `format-detection` `telephone=no`
-- **Theme colour**: exactly one `theme-color` meta that switches with the colour mode (`#f9fafb` light / `#030712` dark)
-- **Service worker** (`/sw.js`): registered at scope `/` only in production builds on a secure context (HTTPS or localhost); `<html data-pwa-sw>` reports `registered`, `dev` (dev server — our worker is unregistered), `insecure` (plain http on a LAN address — no worker, no install), `unsupported` or `failed`. It caches only `offline.html` and answers only top-level page navigations (network-first); API, WebSocket, editor / desktop proxy, MCP, OAuth discovery, icon and asset requests never go through it
-- **Offline / unreachable fallback**: when a page navigation fails (offline) or the proxy answers 502 / 503 / 504 (orchestrator restarting), the worker serves a self-contained page: heading "Agentor is unreachable", "You are offline, or the server is restarting. This page reconnects automatically.", a **Retry** button and the status "Checking again in N s.". It checks `/api/health` every 5s (30s after 3 consecutive reloads within 60s) and on the browser's `online` event, and returns to the dashboard on its own. It follows the colour mode and loads nothing from the server
+- **Theme colour**: exactly one `theme-color` meta that switches with the colour mode (`#f9fafb` light / `#0d1117` dark)
+- **Service worker** (`/sw.js`): registered at scope `/` only in production builds on a secure context (HTTPS or localhost); `<html data-pwa-sw>` reports `registered`, `dev` (dev server — our worker is unregistered), `insecure` (plain http on a LAN address — no worker, no install), `unsupported` or `failed`. It caches only `offline.html` (cache `agentor-offline-v2`) and answers only top-level page navigations (network-first); API, WebSocket, editor / desktop proxy, MCP, OAuth discovery, icon and asset requests never go through it
+- **Offline / unreachable fallback**: when a page navigation fails (offline) or the proxy answers 502 / 503 / 504 (orchestrator restarting), the worker serves a self-contained page: heading "Agentor is unreachable", "You are offline, or the server is restarting. This page reconnects automatically.", a **Retry** button and the status "Checking again in N s.". It checks `/api/health` every 5s (30s after 3 consecutive reloads within 60s) and at once on the browser's `online` event, and returns to the dashboard on its own with a single reload once the server answers (an `online` event alone never reloads it back into itself). It follows the colour mode (dark background `#0d1117`) and loads nothing from the server
 - `/sw.js`, `/offline.html` and `/site.webmanifest` are served with `cache-control: no-cache` and without a session
 - A session check that fails because the server is unreachable (network error / 5xx) shows the offline page instead of redirecting to `/login` (when the worker controls the page); a real signed-out state still goes to `/login`. The offline page's **Retry** returns to the dashboard
 - **Install button**: once the browser offers installation (`beforeinstallprompt`), an icon-only **Install app** button appears in the sidebar footer between Account settings and Sign out; clicking it opens the browser's install prompt, after which the button disappears. On iPhone / iPad (not installed) the footer instead shows an **Add to Home Screen** button whose popover says "Tap Share, then Add to Home Screen." with **Dismiss** (hides it for good, `localStorage` `agentor-ios-install-hint-dismissed`). Neither shows when the app runs installed
 - **Launches**: launching the installed app focuses the open window; a deep link (e.g. an OAuth authorize URL) navigates that window
 - **After an orchestrator self-update** the "Reconnecting..." overlay stays up until the new server answers (after an observed outage, or after ~30s) and the page then reloads itself to load the new client build
-- **Launch screen**: until the app has mounted, a full-screen `#030712` (`#f9fafb` in light mode) background with the app icon is shown instead of a blank page
+- **Launch screen**: until the app has mounted, a full-screen `#0d1117` (`#f9fafb` in light mode) background with the app icon is shown instead of a blank page. If one of the app's build assets (`/_nuxt/…`, not counting `<link rel="prefetch">` hints) fails to load before the app has mounted (e.g. a load interrupted by a network change), the page reloads itself — at most 3 times a minute (`sessionStorage` `agentor-boot-reloads`), after which the launch screen stays up
 - **Local icons**: lucide icons are served by the orchestrator (`/_nuxt_icon`) and the always-visible chrome icons ship in the client bundle; the login page and dashboard never request `api.iconify.design`
 - **iOS home-screen app**: keeps its own cookies (sign in again inside the app); the Desktop / Editor panes hide "Open in tab" there (§18)
 
 ### 1.8 Phones, touch & keyboard
 - The whole dashboard is sized to the visible viewport (follows the soft keyboard) and padded for the notch / home indicator
-- **Modal sheets**: below 640px every modal (New Worker, Worker Settings, Upload, Account settings, Environments, Capabilities / Instructions / Init Scripts, System Settings, Users, Import Worker) fills the visible viewport; action rows (Create / Cancel, Save / Save & Rebuild, Import, Upload, Update, Close …) are sticky at the bottom and always on screen. Desktop modals are unchanged
-- **Dialog names**: every modal is named by its heading (`getByRole('dialog', { name: 'New Worker' | 'Account settings' | 'Environments' | 'Capabilities' | 'Instructions' | 'Init Scripts' | 'System Settings' | 'Users' | 'Import Worker' | 'Upload to Workspace' | '<name> — Settings' })`)
+- **Modal sheets**: below 640px every modal (New Worker, Worker Settings, Upload, Account settings, Environments, System Settings, Users, Quick switcher) fills the visible viewport; action rows (Create / Import / Cancel, Save / Save & Rebuild / Close, Upload, Update / Create / Cancel, Close …) are sticky at the bottom and always on screen. Desktop modals are unchanged
+- **Dialog names**: every modal is named by its heading (`getByRole('dialog', { name: 'New Worker' | 'Account settings' | 'Environments' | 'System Settings' | 'Users' | 'Upload to Workspace' | 'Quick switcher' | '<name> — Settings' })`); confirm dialogs are named by their title (§1.11)
 - No double-tap-zoom delay or grey tap flash on controls, no iOS long-press callout on tabs, and iOS does not zoom the page when focusing a form field (fields are 16px on iOS touch devices); pinch-zoom stays available
-- Larger touch targets on coarse pointers (sidebar tabs, links, card / footer / app-row / mapping buttons, filter buttons)
-- Technical inputs (repo URL, branch, paths, env vars, scripts, SSH key, domains, ports, CPU / memory) do not autocapitalise, autocorrect or spellcheck; port inputs show a numeric keyboard
-- Reduced motion: the sidebar slide, update / status pulses and progress-bar transitions respect `prefers-reduced-motion`
-- Errors in forms and panels are announced (`role="alert"`), success messages in Account settings with `role="status"`
+- Larger touch targets on coarse pointers (sidebar tabs, filter, links, card / footer / app-row / mapping buttons, filter buttons, drag handles)
+- Technical inputs (repo URL, branch, paths, env vars, scripts, SSH keys, domains, ports, CPU / memory) do not autocapitalise, autocorrect or spellcheck; port inputs show a numeric keyboard
+- Reduced motion: the sidebar slide, update / status pulses, spinners and progress-bar transitions respect `prefers-reduced-motion`
+- Errors in forms and panels are announced (`role="alert"`), success messages with `role="status"`
+- Minimum text size is 12px everywhere (badges included)
 
 ### 1.9 Background polling
 - Polls pause while the browser tab is hidden or the device is offline; when the page is shown again (or back online), data older than one interval refreshes immediately
 - A pane tab hidden behind another tab of its group stops polling (Apps instances 5s, Desktop / Editor status 5s, tmux windows 3s) and refreshes at once when shown again; pane contents stay mounted, so sockets and iframes survive
-- The worker list (10s), port mappings (10s), domain mappings (10s), worker metrics (10s) and usage (5 min) each run on one shared poller however many components use them; an unchanged result is not re-rendered, and a failed port / domain mapping poll keeps the last list. Polls never overlap; the app type list is fetched once per page load
+- The worker list (10s), the archived list, port mappings (10s), domain mappings (10s), worker metrics (10s) and usage (5 min) each run on one shared poller however many components use them; an unchanged result is not re-rendered, and a failed port / domain mapping poll keeps the last list. Polls never overlap; the app type list is fetched once per page load; the environment list is one shared list fetched once per page and after each change
+- Worker-list poll results are held back while a card is being dragged (the list never jumps back mid-drag)
+- The Rex account status polls every 2s while the gateway is `starting` and the Rex section is shown (§33.5)
+
+### 1.10 Quick switcher
+- ⌘K on Apple keyboards, Ctrl+K elsewhere, toggles a dialog named "Quick switcher" (search field "Search workers and actions…"); it does not open on top of another open dialog, and off Apple keyboards a focused terminal keeps Ctrl+K (the shell's kill-line)
+- **Workers** group: every worker with its status as suffix; choosing one shows its actions — running: Open terminal / Open editor / Open desktop / Open apps; stopped: Start; error: Restart; other states are disabled
+- **Actions** group: New worker, Environments, Account settings, and for admins Logs and System settings
+- Choosing an item closes the switcher and runs it once the switcher has finished closing, so the new terminal keeps focus and a dialog it opens (e.g. New worker) never stacks on the closing switcher
+
+### 1.11 Confirm dialog
+- One app-wide confirmation dialog (`data-testid="confirm-dialog"`, named by its title) replaces the browser's `confirm()` / `prompt()` / `alert()` everywhere; Escape or an overlay click cancels
+- It always stacks above the dialog it was asked from (e.g. discarding Worker Settings changes, removing the password in Account settings): its buttons are clickable and Escape closes only the confirm dialog
+- The confirm button is named after the action, cancel defaults to "Cancel" (destructive actions in red, warnings in amber):
+
+  | Action | Title | Confirm button |
+  |---|---|---|
+  | Rebuild worker | "Rebuild <name>?" | Rebuild |
+  | Remove worker | "Remove <name>?" | Remove |
+  | Archive worker | "Archive <name>?" | Archive |
+  | Delete archived worker | "Delete <name> permanently?" | Delete |
+  | Discard unsaved worker settings / environment edits | "Discard unsaved changes?" | Discard (cancel: "Keep editing") |
+  | Rebuild now with unsaved worker settings | "Save your changes and rebuild?" | Save & Rebuild (cancel: "Keep editing") |
+  | Export a worker again within 10 minutes (browser download) | "Export <name> again?" | Export again |
+  | Close tmux window | "Close terminal '<name>'?" | Close tab |
+  | Clear logs | "Clear all logs?" | Clear logs |
+  | Delete environment | "Delete environment “<name>”?" (with workers using it: "… They are moved to the default environment, which applies on their next rebuild.") | Delete |
+  | Reset default environment | "Reset the default environment?" | Reset |
+  | Remove password / passkey | "Remove your password?" / "Remove passkey "<name>"?" | Remove password / Remove passkey |
+  | Reset agent login | "Reset the <Agent> login?" | Reset |
+  | Revoke MCP app | "Revoke access for <app>?" | Revoke |
+  | Delete SSH key | "Delete SSH key "<name>"?" | Delete |
+  | Delete user | "Delete <email>?" | Delete |
+
+- A new request supersedes an unanswered one (treated as cancel); the busy check runs before asking, so a second click while the action runs does not ask again
 
 ---
 
@@ -217,7 +263,7 @@ Every user-facing feature of the Agentor web dashboard, organized by category. T
 - Width persisted to localStorage (persistence clamp 200–3000). A narrower viewport (window resize, docked DevTools) clamps only the rendered width to 90% of the viewport; the stored width is kept, so the sidebar grows back to it when the viewport widens again
 - No width transition while actively dragging — the sidebar tracks the cursor instantly
 - Works with mouse, touch and pen (Pointer Events with pointer capture); larger hit area on touch screens
-- The handle is a focusable separator (`role="separator"`, `aria-label="Resize sidebar"`, `aria-valuenow` = width, `aria-valuemin`); ArrowLeft / ArrowRight shrink / grow the sidebar by 16px and persist the width
+- The handle is a focusable separator (`role="separator"`, `aria-label="Resize sidebar"`, `aria-valuenow` = width, `aria-valuemin`, `aria-valuemax`, `aria-valuetext` "<n> pixels"); ArrowLeft / ArrowRight shrink / grow the sidebar by 16px and persist the width
 - Not shown in the mobile layout (§2.2)
 
 ### 2.2 Collapse/Expand
@@ -226,15 +272,13 @@ Every user-facing feature of the Agentor web dashboard, organized by category. T
 - Collapse state persisted to localStorage across reloads
 - A collapsed sidebar is `inert` (not in the tab order). Collapsing moves focus to the Expand button, expanding to the Collapse button
 - **Mobile layout** — viewport narrower than 768px, or a touch screen at most 500px high (landscape phones): the sidebar starts collapsed (transient, not persisted; leaving the mobile layout — e.g. when docked DevTools close — restores the desktop collapse state) and opens as an overlay `min(320px, 100vw − 56px)` wide, sized to the visible viewport (follows the soft keyboard, clears the notch / home indicator), with a shadow and a strip of backdrop
-  - Closes on a backdrop tap, on Escape (unless a dialog is open — the dialog closes first and the overlay stays) and whenever a pane opens (Terminal / Desktop / Editor / Apps / Logs, also after create, import and rebuild)
+  - Closes on a backdrop tap, on Escape (unless a dialog or menu is open — it closes first and the overlay stays) and whenever a pane opens (Terminal / Desktop / Editor / Apps / Logs, also after create, import and rebuild)
   - While it is open the pane area is `inert`; when it closes because a pane opened, focus moves to the Expand button only if it was inside the overlay
   - A modal opened from the overlay is painted on top of the overlay
 
-### 2.3 Panel Collapse States
-- Each panel section (Archived, Port Mappings, Domain Mappings, Usage, Images, Settings) independently collapsible
-- Panel states persisted to localStorage
-- Panel re-expand persists across reload
-- Multiple panel states persist independently
+### 2.3 Worker filter & archived section state
+- The Workers tab's filter (All / Running / Stopped) and the Archived section's collapse state (collapsed by default) are persisted and survive reloads
+- The legacy per-panel collapse states (`sidebar.panels`) no longer exist; stored values are ignored
 
 ---
 
@@ -251,420 +295,386 @@ Every user-facing feature of the Agentor web dashboard, organized by category. T
 ### 3.2 Persistence
 - Theme preference persisted across reloads via @nuxtjs/color-mode
 - Terminal themes switch reactively (DARK_THEME / LIGHT_THEME)
-- CSS custom properties for pane tabs, terminal area, scrollbars
+- Nuxt UI colour tokens drive the pane tab bar, terminal area and scrollbar CSS variables, so the dark dashboard and the terminal share one palette
 
 ---
 
-## 4. Container Cards (Worker Cards in Sidebar)
+## 4. Worker Cards (Sidebar)
 
 ### 4.1 Card Content
-- Display name (`displayName` in an `<h3>`, truncated with an ellipsis and the full name as title tooltip; falls back to `shortName(id)` only if the label were ever empty). A long name never pushes the status badge out of the card — the badge group always stays visible on the right, and the header does not scroll. The display name is free-form (spaces / mixed case allowed) and is NOT the worker's internal identity — the internal `id` is an immutable UUID v4.
-- Status badge: running (green), stopped (neutral), creating (warning), error (error), removing (warning); `creating` and `removing` show a spinning loader icon
-- While a lifecycle action for the worker is in flight (§1.1), a spinner (`role="img"`, `aria-label="Working"`) appears next to the status badge; no buttons are disabled
-- Short image ID in monospace (first 10 chars, higher-contrast gray)
-- Active card: blue-tinted background with blue border and shadow
-- Clicking name/status area opens detail modal
+- Root is an `<article class="worker-card rounded-lg">` named after the worker (`aria-labelledby` the name button), with `data-reorder-id="<id>"` and `data-status="<status>"`
+- Name: `<h3>` holding a `<button class="worker-card-name">` with the display name (`displayName`, falling back to `shortName(id)`), truncated with an ellipsis and the full name as `title`; clicking it opens the Worker Settings modal (§5). The name keeps at least 8rem; the badges wrap below it instead of truncating it to nothing. The display name is free-form and NOT the worker's internal identity — the internal `id` is an immutable UUID v4.
+- Badges (always visible on the right): status badge — running (green), stopped (neutral), creating / removing (amber, with a spinning loader icon); an **error** badge (red, alert icon, focusable) whose tooltip explains the cause: "Docker reports the container in an error state. Restart or rebuild the worker; System → Logs has the details." or, when no container exists, "The container could not be created. Rebuild the worker to try again; System → Logs has the details."
+- `rebuild pending` amber badge (focusable, tooltip "Settings changed — rebuild to apply") while rebuild-tier edits are unapplied
+- While a lifecycle action for the worker is in flight (§1.1), a spinner (`role="img"`, `aria-label="Working"`) appears next to the badges
+- States: the card of the focused pane's worker is highlighted (primary-tinted border/background); stopped workers are dimmed (muted surface, dashed border, muted name); error workers get a red border
+- The image id is no longer shown on the card (it is in Worker Settings → Info)
 
 ### 4.1b Per-worker live metrics
 - All per-worker metrics are derived **entirely through the Docker API** (no host `/proc`/`statfs`), so they behave identically across OSes and runtimes (Docker Desktop, Linux, etc.).
-- When the worker is running, a compact metrics row (`data-testid="worker-metrics"`) shows live **CPU %** (of total host, from `docker stats`), **RAM** used bytes (limit in the tooltip — no percentage), **Disk** used bytes (the container's writable filesystem layer + its `/workspace` + agent data), and network throughput (↓ down / ↑ up). CPU/RAM colorize green/amber/red by threshold (<50 / 50-79 / ≥80).
+- When the worker is running, a compact metrics row (`data-testid="worker-metrics"`) shows live **CPU %** (of total host, from `docker stats`), **RAM** used bytes (limit in the tooltip — no percentage), **Disk** used bytes (the container's writable filesystem layer + its `/workspace` + agent data), and network throughput (↓ down / ↑ up). CPU/RAM colorize green/amber/red by threshold (<50 / 50-79 / ≥80). The row wraps instead of scrolling when narrow.
 - Sampled once in the sidebar via `useWorkerMetrics()` (one 10s poll → `GET /api/worker-metrics`) and passed to each card as a `metric` prop (no per-card polling). cpu/mem/net come from `container.stats` on a 3s server cadence. Disk is sampled server-side on a slower (60s) cadence — the container's writable-layer size (Docker `SizeRw`, which excludes the base image) plus a `du` of its `/workspace` + agent-data volumes (so it works in both volume and directory storage modes; the DinD image store is excluded). 0 until first sampled; `POST /api/worker-metrics/refresh` forces an immediate sample.
 - Hidden when the worker is not running or has not been sampled yet.
 
-### 4.1a Settings Pencil
-- A "Settings" pencil button (icon `i-lucide-pencil`, wrapped in `<UTooltip text="Settings">`) sits in the card's action button row
-- Clicking it (or clicking the card title) opens the editable **Worker Settings modal** (§5) — there is no inline-on-card rename input anymore; renaming and all other editable settings live in the modal
-- When the worker has unsaved rebuild-requiring edits, the card shows an amber `rebuild pending` badge next to the status badge (tooltip "Settings changed — rebuild to apply")
+### 4.2 Visible actions
+- Running: icon buttons **Terminal**, **Editor**, **Desktop**, **Apps** (tooltips = accessible names) — each click opens a new pane tab of that type
+- Stopped: a **Start** text button (loading while busy)
+- Error: **Restart** (the worker still has a container) or **Rebuild** (no container could be created)
+- Always, on the right: **Settings** (icon `i-lucide-settings-2`, tooltip "Settings") opens Worker Settings; **More actions** (ellipsis, `aria-label` / title "More actions") opens the card menu (§4.3)
+- On touch screens the buttons get ≈36px targets; the row wraps, it never scrolls (no wheel hijacking)
 
-### 4.2 View Buttons (only when running)
-- Terminal button (tooltip "Terminal") — opens terminal pane
-- Desktop button (tooltip "Desktop") — opens desktop pane
-- Editor button (tooltip "Editor") — opens editor pane
-- Apps button (tooltip "Apps") — opens apps pane (VS Code Tunnel and SSH are managed as apps inside this pane)
-- Upload button (tooltip) — opens upload modal
-- Download button (tooltip) — downloads workspace as .tar.gz
-- Export button (tooltip "Export worker", icon `i-lucide-package`) — sits in the **workspace** group right next to Download Workspace (so running-only). While the bundle is being prepared it shows a spinner and is disabled (tooltip reads "Preparing export…"), then downloads a full worker export bundle (see §28)
-- Every icon button's accessible name equals its tooltip text: Terminal, Editor, Desktop, Apps, Upload to Workspace, Download Workspace, Export worker / Preparing export…, Settings, Restart / Stop, Rebuild, Archive, Remove; the group dividers are hidden from assistive tech
+### 4.3 More actions menu
+- A `role="menu"` dropdown with groups:
+  - **Lifecycle**: Start (stopped) — or Restart (running / error) and Stop (running); Rebuild (always)
+  - **Files**: Upload to workspace / Download workspace (running only); Export worker (running or stopped; reads "Exporting…" with a spinner and is disabled while an export runs; on the browser-download path — no save dialog — exporting the same worker again within 10 minutes asks "Export <name> again?" first)
+  - **Order**: Move up / Move down with Alt+↑ / Alt+↓ shortcut hints, disabled at the ends of the visible list
+  - **Danger**: Archive (amber), Remove (red)
+- Start / Restart / Stop run immediately; Rebuild, Archive and Remove ask first (§1.11)
+- The Worker Settings and Upload modals are created on first open per card and stay mounted afterwards
 
-### 4.2a Action row layout
-- All action buttons are **left-aligned** (no right-side spacer) and organised into logical groups separated by thin vertical divider lines: **views** (terminal/editor/desktop/apps) | **workspace** (upload/download/export) | **lifecycle** (settings/restart-or-stop/rebuild) | **destructive** (archive/remove). The views + workspace groups appear only when running; lifecycle + destructive are always present (no dangling leading/trailing dividers).
-- The row (`.card-actions`) is a single non-wrapping flex strip with `overflow-x: auto` and a hidden scrollbar; when the sidebar/card is too narrow it scrolls horizontally. A vertical mouse-wheel over the row scrolls it horizontally.
-- On touch screens (coarse pointer) the row wraps onto several lines instead of scrolling, with larger (≈36px) buttons.
-- The Worker Settings and Upload modals are created only when first opened (not per card on every list refresh)
+### 4.4 Reordering
+- **Drag**: a grip handle (`[data-reorder-handle]`, `aria-hidden`, title "Drag to reorder (or Alt+↑ / Alt+↓)") appears only in the "All" filter with more than one worker; touch and pen drag from the handle at once, a mouse can also grab the card body after a 5px move (not on buttons / links / inputs). The card follows the pointer, siblings slide aside, the list auto-scrolls near its edges, Escape cancels
+- **Keyboard**: Alt+↑ / Alt+↓ anywhere inside a card moves it one place (within the visible, possibly filtered list); focus stays on the moved card
+- **Menu**: More actions → Move up / Move down
+- Every reorder is optimistic and persisted with `PUT /api/containers/order` with **only the ids of the visible list**; positions are global (`sortOrder`, §24.2), so the optimistic update swaps the listed workers among the places they already hold, exactly like the server — a filtered list or an admin's merged list of several users' workers keeps its order after a reload. A 400 caused by a worker removed elsewhere refetches the list, drops it and retries once; failures of queued moves merge into one toast "Could not save the worker order" and the server order is restored; screen readers hear "<name> moved to position N of M." for keyboard moves and drags alike (a drag names the moved worker, read before the list re-renders)
+- A press or drag whose mouse release is lost is cancelled (a pointer move with no button held, `pointercancel`, `contextmenu`, window `blur`), so no phantom drag freezes the list
+- Alt+↑ / Alt+↓ is handled in the capture phase and stopped there: on the focused More actions button it moves the card without also opening the menu
+- The order is shared with the API (`sortOrder`), the quick switcher, the empty-pane list and the Rex sessions (§33)
 
-### 4.3 Action Buttons
-- "Stop" — visible when running, stops the container
-- "Restart" — visible when stopped, restarts the container
-- "Rebuild" — always visible, destroys and recreates container with latest image (confirm dialog, preserves workspace, agents, and DinD volumes + port/domain mappings — equivalent to archive + unarchive)
-- "Archive" — always visible, archives with confirm dialog
-- "Remove" — always visible, removes with confirm dialog
-
-### 4.4 State Transitions
-- Running → stopped: Stop button click
-- Stopped → running: Restart button click
-- Running/stopped → archived: Archive button click (confirm dialog)
-- Any → removed: Remove button click (confirm dialog)
-- Icon buttons hidden when stopped
+### 4.5 State Transitions
+- Running → stopped: Stop (menu)
+- Stopped → running: Start (card button or menu); the restart route also starts a stopped container
+- Running / error → restarted: Restart (menu, or the error card's button)
+- Any → rebuilt: Rebuild (confirm) — destroys and recreates the container with the latest image (preserves workspace, agents and DinD volumes + port/domain mappings), then opens a fresh terminal tab
+- Running/stopped → archived: Archive (confirm); the card moves to the Archived section
+- Any → removed: Remove (confirm)
+- View buttons are hidden unless running
 
 ---
 
 ## 5. Worker Settings Modal
 
-The worker "detail" view is a fully editable **Worker Settings modal** (no more read-only view). It shows only worker-related settings — environment-specific settings (CPU/memory, network, Docker, capabilities, instructions, setup script, env vars, exposed APIs) live in the Environments modal, not here.
+The editable worker settings, opened from the card name or the Settings button. Environment-specific settings (CPU/memory, network, Docker, platform access, env vars, exposed APIs, environment scripts) live in the Environments modal.
 
-### 5.1 Content
-- Header: `<displayName> — Settings` + status badge (color-coded) + an amber `Rebuild pending` badge when there are unapplied rebuild-requiring edits; the dialog is named by this heading
-- Pending-rebuild banner (only when `pendingRebuild`): "Settings changes are saved but not yet applied. Rebuild the worker to apply them." + a "Rebuild now" button
-- **Worker** section (read-only identity): Worker ID (the immutable worker UUID `container.id`, monospace), Container ID (the Docker `container.containerId`, first 12 chars), Image (`container.imageName`), Image ID (first 12 chars), Created timestamp
-- **Settings** section (editable):
-  - **Display name** — `<input>` with a `<label for>`, tagged `no rebuild needed` (applied without a rebuild)
-  - **Environment** — `<select>` of available environments (labelled), tagged `requires rebuild`
-  - **Repositories** — RepoInput rows + "+ Add repository" in a labelled group (`role="group"`), tagged `requires rebuild`
-  - **Volume Mounts** — MountInput rows + "+ Add mount" in a labelled group, tagged `requires rebuild`
-  - **Init Script** — preset `<select>` (labelled "Init Script") + textarea named "Init script content" (no autocorrect / autocapitalize / spellcheck; synced via `useInitScriptSync`), tagged `requires rebuild`
-- **Info** sections (read-only, shown only when present, reloaded every time the modal opens): Port Mappings (`:<external>` → `:<internal>` with an `internal` (blue) / `external` (orange) type label like the Ports panel), Domain Mappings (full host — `*.` prefix for wildcard mappings, a bare base domain without a leading dot, plus the path — and a `wildcard` badge), App Instances
-- Section headings are small uppercase gray labels
-- The banner and the save row wrap on narrow screens (the "Changes require a rebuild…" hint takes its own line on phones); below 640px the modal is a full-screen sheet with a sticky save row
+### 5.1 Header & tabs
+- Dialog named "<displayName> — Settings" (truncated, full name as title); header badges: `Rebuild pending` (amber, hammer icon) when rebuild-tier edits are unapplied, plus the status badge
+- Pending-rebuild banner (`data-testid="pending-rebuild-banner"`, only when `pendingRebuild`): "Settings changes are saved but not yet applied. Rebuild the worker to apply them." + **Rebuild now**
+- Tabs (`role="tab"`): **General**, **Scripts**, **Repos & mounts**, **SSH keys**, **Info**; a tab with unsaved edits shows a dot ("(unsaved changes)" for assistive tech). Fields on inactive tabs stay mounted (hidden). The content height is stable across tabs
+- Below 640px the modal is a full-screen sheet with a sticky footer
 
-### 5.2 Settings editing tiers
-- **Live** — `displayName`. Saving applies it to the running worker immediately (the `PATCH` updates the stored label and in-memory state; no recreation).
-- **Requires rebuild** — `environmentId`, `repos`, `mounts`, `initScript`. These are baked into the container at create time (the `WORKER`/`ENVIRONMENT` env JSON and Docker `Binds`), so saving them only updates the stored desired config and flags the worker `pendingRebuild: true`. A rebuild re-resolves from the stored config and applies them.
+### 5.2 Tabs content (shared worker config form, §6.2)
+- **General**: Display name (`no rebuild needed`) and Environment (`requires rebuild`, select + **Manage** button that closes the modal and opens the Environments modal on that environment; a one-line environment summary; a warning when the assigned environment no longer exists: "The assigned environment no longer exists — until you pick another one or rebuild, the worker has platform access none; a rebuild builds it with the default environment.")
+- **Scripts**: Setup script and Init script (both `applies on next start`); the assigned environment's own setup script ("Runs first: setup script of environment “<name>”", collapsible) and init script (info box explaining window placement) are shown read-only for context
+- **Repos & mounts**: Repositories and Volume mounts (both `requires rebuild`)
+- **SSH keys** (`no rebuild needed`): the SSH key picker (§32.2); an admin viewing another user's worker sees "SSH keys come from the worker owner's account, so only the owner can attach them." plus the number of attached keys instead of the picker
+- **Info** (`data-testid="worker-info"`, read-only, reloaded on every open; superseded responses dropped; load failures shown as "Could not load …"):
+  - Worker: Worker ID (the worker UUID, monospace), Container ID (first 12 chars), Image, Image ID (first 12 chars), Imported image (only for workers restored from a bundle with a filesystem), Environment, Created
+  - Port Mappings: `:<external>` → `:<internal>` with an `internal` (blue) / `external` (amber) badge and the app type badge (e.g. `ssh`); "No port mappings."
+  - Domain Mappings: full host (`*.` prefix for wildcard mappings, a bare base domain without a leading dot, plus the path) → `:<port>`, protocol badge, `wildcard` and `auth` badges; "No domain mappings."
+  - App Instances: app type, port, status badge; "Start the worker to see its apps." when not running, "No apps running." when empty
+- The form re-initialises from the worker each time the modal opens (starting on General); an unchanged form never looks dirty (the default environment is filled in once the list arrives)
+- **Changes made elsewhere while the dialog is open** (an agent editing its own scripts, another session): fields the user has not touched follow the polled worker; a field the user edited keeps their value and shows "Changed elsewhere while you were editing: …"; a change made only on the server never makes the form dirty, and Save sends only the user's own edits
+- The **Manage** links (environment, SSH keys) keep the unsaved draft and the open tab for the way back ("Your unsaved changes from before were kept.")
 
-### 5.3 Save actions
-- **Save** — `PATCH /api/containers/:id` with the edited fields. Disabled until a change is made and while the display name is empty/over 100 chars. Live fields apply immediately; rebuild fields are stored + the worker is flagged `pendingRebuild`.
-- **Save & Rebuild** — shown only when a rebuild-requiring field changed. Persists the edits, then rebuilds the worker (no extra confirm — the choice is explicit), so the running container immediately reflects the new config. The accompanying hint reads "Changes require a rebuild to take effect."
-- **Rebuild now** — in the pending banner; rebuilds to apply already-saved pending edits.
-- **Close** — dismisses without saving.
+### 5.3 Settings tiers
+- **Live** (`no rebuild needed`) — `displayName`, `sshKeyIds`, `gitSigningKeyId`: saved and applied to the running worker at once (SSH keys are re-synced inside it, §32.3); no recreation
+- **Next start** (`applies on next start`) — `setupScript`, `initScript`: fetched by the worker at every container start, so a restart or rebuild applies them; they do **not** set `pendingRebuild`
+- **Rebuild** (`requires rebuild`) — `environmentId`, `repos`, `mounts`: baked into the container; saving stores the desired config and flags the worker `pendingRebuild: true` while it differs from what the container was built with (setting a value back clears the flag); until the rebuild the worker keeps running its built environment entirely (platform access, exposed APIs, scripts)
 
-### 5.4 Interactions
-- Opens when clicking the worker name or the Settings pencil (§4.1a)
-- Close via Escape key or clicking the overlay
-- Re-openable; the form re-initialises from the worker each time it opens. An unchanged form never looks dirty (the default environment and a matching init-script preset are filled in once their lists arrive), so Save stays disabled until something changes
+### 5.4 Save actions
+- **Save** — `PATCH /api/containers/:id` with **only the changed fields** (SSH key ids no longer in the owner's library are dropped first); disabled until something changed and while the display name is empty or over 100 characters. The dialog waits for the server: a rejected save keeps it open with every edit and shows the reason inline (`role="alert"`, `data-testid="worker-settings-error"`); Close and Escape are ignored while saving
+- **Save & Rebuild** (amber) — shown only when an environment, repo or mount change is pending; persists the edits, then (only after the save succeeded) rebuilds without an extra confirmation and opens a fresh terminal tab; a failed rebuild shows a "Rebuild failed" toast
+- Footer hints (`aria-live`): "Changes require a rebuild to take effect." (rebuild tier), "Script changes apply on the next start (restart or rebuild)." (scripts), "The display name must be 1–100 characters."
+- Detaching the signing key also sends `gitSigningKeyId: null`
+- **Rebuild now** (banner) rebuilds to apply already-saved pending edits; with unsaved edits it first asks "Save your changes and rebuild?" (**Save & Rebuild** / **Keep editing**)
+- **Close** — closes; with unsaved changes Close, Escape or an overlay click ask "Discard unsaved changes?" (**Discard** resets the form and closes, **Keep editing** stays); all confirms inside the modal share one guard, so a confirm taking focus never triggers a second question
 
 ---
 
-## 6. Create Worker Modal
+## 6. New Worker Modal
 
-### 6.1 Form Fields
-- **Display name** — free-form text input (NO keystroke sanitization — spaces and mixed case are preserved), placeholder is a suggested display name fetched from `GET /api/containers/generate-name`. Not required to be unique. The client sends only this value; it does NOT send or choose the internal `name`.
-- **Environment** — dropdown selector with "Default" option + "Manage" button (opens environments modal)
-- **Repositories** — dynamic list with "+ Add repository" link in a labelled group (`role="group"`, "Repositories"), each row has RepoInput + remove button ("Remove repository")
-- **Volume Mounts** — dynamic list with "+ Add mount" link in a labelled group ("Volume Mounts"), each row has MountInput (source "Host path", target "Container path", read-only checkbox — clicking its "ro" label toggles that row's checkbox) + remove button ("Remove mount"); rows wrap on narrow screens
-- **Init Script** — preset dropdown (None, claude, codex, antigravity, custom scripts; labelled "Init Script") + "Manage" button (opens init scripts modal) + editable textarea named "Init script content" (3 rows, monospace, no autocorrect / autocapitalize / spellcheck)
-- The dialog is named "New Worker" (its heading); on phones (<640px) it is a full-screen sheet with a sticky Create / Cancel row
+### 6.1 Structure
+- Dialog named "New Worker", subtitle "Configure a new worker, or restore one from an export bundle."; full-screen sheet with a sticky footer on phones
+- Two tabs (`role="tab"`): **Create** and **Import from bundle** (§28.2); switching tabs and dismissing the modal are disabled while a create or import runs
+- Footer: **Create** (Create tab, disabled while the display name is over 100 characters) or **Import** (Import tab, `data-testid="import-submit"`, disabled until a bundle is chosen), plus **Cancel** (reads **Cancel upload** while an import uploads)
+- On open: repo lists are invalidated (refetched on first use), the environment list refreshes and a display-name suggestion is fetched from `GET /api/containers/generate-name` (a failure is logged, the server then generates the name)
+- The modal performs the request itself: on success it closes, the worker list refreshes and the new worker's terminal tab opens; on failure it stays open with an inline error (`data-testid="create-error"`, `role="alert"`) and keeps the form
+- Cancel resets the form; closing via a "Manage" link keeps the unsent draft (the next modal opens after this one's exit transition); the modal reopens on the Create tab
 
-### 6.2 Init Script Sync
-- Selecting a preset populates the textarea
-- Editing textarea to match a preset auto-selects it
-- Clearing textarea switches to "None"
-- Any other edit switches to "Custom"
+### 6.2 Worker config form (Create tab; shared with Worker Settings)
+- **Display name** — free-form text input labelled "Display name" (no keystroke sanitization), placeholder = the suggestion; over 100 characters → "Use at most 100 characters."
+- **Environment** — select of the default environment plus the worker owner's own environments (the current assignment always stays selectable); the built-in one is labelled "<name> (default)" unless its name already contains "default"; **Manage** opens the Environments modal; a one-line summary of the selected environment; "Resources, network policy, Docker, env vars and platform access come from the environment."
+- **Repositories** — a `role="group"` named "Repositories" of RepoInput rows (§6.3) + **Add repository**; "Cloned into /workspace/<name> at every start when missing; changes to the list apply on rebuild."
+- **Setup script** — monospace textarea named "Setup script" (autoresizing, autocorrect / autocapitalize / spellcheck off) with the explanation: runs as `agent` at every container start after the environment's setup script, must be idempotent and non-interactive, only `/workspace` and agent data survive a rebuild
+- **Init script** — monospace textarea named "Init script" with the explanation: started in tmux once setup finished at every start; window 0 (`main`), or window 1 (`init`) when the environment has its own init script; when it exits a plain shell takes over; placeholder lists `claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `agy --dangerously-skip-permissions`
+- **SSH keys** — the SSH key picker (§32.2) with "Attached keys are written to /run/agentor/ssh/ inside the worker …"
+- **Volume mounts** — a `role="group"` named "Volume mounts" of MountInput rows (inputs "Host path" / "Container path", a **Read-only** checkbox whose label toggles its own row, remove "Remove mount") + **Add mount**; rows wrap on narrow screens; saving mounts as a non-admin is refused (403) unless the server sets `ALLOW_USER_HOST_MOUNTS=true`
+- There is no init-script preset dropdown any more (presets were removed, §10)
+- Empty optional fields are not sent; the client sends only `{ displayName, environmentId?, repos?, mounts?, setupScript?, initScript?, sshKeyIds?, gitSigningKeyId? }` — never an `id`
 
 ### 6.3 Repository Input Features
 - Git provider dropdown (`aria-label="Git provider"`): GitHub, GitLab (gitlab.com), and one `GitLab (<name>)` entry per self-managed GitLab server in `GITLAB_INSTANCES`
-- Provider-agnostic: when the user has a token for the selected provider (its `tokenEnvVar`, e.g. `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_<NAME>_TOKEN`), the URL field becomes a searchable dropdown (`aria-label="Repository"`) of the provider's repositories — `owner/repo` on GitHub, nested `group/subgroup/project` paths on GitLab — with lock/book icons for private/public, keyboard navigation (ArrowUp/Down/Enter/Escape)
+- Provider-agnostic: when the user has a token for the selected provider (its `tokenEnvVar`, e.g. `GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_<NAME>_TOKEN`), the URL field becomes a searchable dropdown (`aria-label="Repository"`) of the provider's repositories — `owner/repo` on GitHub, nested `group/subgroup/project` paths on GitLab — with lock/book icons for private/public, a loading row, keyboard navigation (ArrowUp/Down/Enter/Escape; Escape closes only the dropdown, not the modal)
 - Create new repo from dropdown (public or private): a bare name goes to the user's own namespace, a path to the namespace before its last segment (`group/sub/name` → GitLab group `group/sub`); a failed create shows the provider's error in the dropdown
 - Branch selector (`aria-label="Branch"`), loaded after picking or creating a repo (or when a settings row opens with a repo already set), shows `<default branch> (default)` as placeholder and accepts any typed branch
 - Without token: plain text URL input (`aria-label="Repository URL"`, provider-specific placeholder) + plain branch input; a repo path or a full clone URL both work
-- Self-contained per row: both the Create Worker and the Worker Settings modals get the full picker; repo lists are shared per provider (refetched after 60s, when the Create Worker modal opens, or after saving env vars), branch state stays with its row (rows have stable keys, so removing an earlier row never mixes up state)
-- The searchable dropdown lights up **immediately** after a token is saved in the Account modal — `useGitProviders()` is a refreshable singleton whose `refresh()` is called on a successful env-vars save, so the `tokenConfigured` gate no longer stays stale until a full page reload (regression fix).
-- When a token is set but the provider request fails (bad token, missing scopes, rate limit, unreachable instance), the dropdown surfaces the error inline (red row with an alert icon), instead of showing a silently-empty list.
-- On phones a row wraps: provider, branch and remove stay on the first line and the repository field takes a full-width line of its own (wider than 200px on a 390px screen); repo and branch inputs have autocapitalize / autocorrect / spellcheck off
+- Self-contained per row: both the New Worker and the Worker Settings modals get the full picker; repo lists are shared per provider (refetched after 60s, when the New Worker modal opens, or after saving env vars), branch state stays with its row (rows have stable keys, so removing an earlier row never mixes up state)
+- The searchable dropdown lights up **immediately** after a token is saved in the Account modal — `useGitProviders()` is a refreshable singleton refreshed on a successful env-vars save
+- When a token is set but the provider request fails (bad token, missing scopes, rate limit, unreachable instance), the dropdown surfaces the error inline (red row with an alert icon), instead of showing a silently-empty list
+- On phones a row wraps: provider, branch and remove stay on the first line and the repository field takes a full-width line of its own; repo and branch inputs have autocapitalize / autocorrect / spellcheck off; remove button "Remove repository"
 
-### 6.4 Actions
-- "Create" button — validates, creates container, auto-opens terminal tab, closes modal, resets form
-- "Cancel" button — closes modal
-- Escape key — closes modal
-- Cross-modal navigation: "Manage" buttons close create modal, open target modal (350ms delay)
+### 6.4 Display name & worker identity handling
+- The client sends the value the user typed or, when the field is left blank, the suggestion it showed. It NEVER sends an `id`.
+- The orchestrator mints the worker's internal identity itself: an immutable **UUID v4** (`crypto.randomUUID`) stored as `id`. It is stable across rebuild/unarchive.
+- `containerName = agentor-worker-<id>`. There is NO `userId` segment.
+- No custom `Hostname` is set on the container, so the in-container `hostname` command (and the shell prompt) returns the Docker short container id — NOT the worker UUID and NOT a friendly label.
+- `displayName` is always populated in the API response (a friendly adjective-animal slug when omitted), free-form, capped at 100 chars, NOT required to be unique, renameable post-creation (§5).
+- New workers are appended to the end of the worker list (`sortOrder` = global max + 1).
 
-### 6.5 Display name & worker identity handling
-- The client sends only `{ displayName }` on create — either the value the user typed or, when the field is left blank, the suggestion fetched from `GET /api/containers/generate-name`. It NEVER sends an `id`.
-- The orchestrator mints the worker's internal identity itself: an immutable **UUID v4** (`crypto.randomUUID`) stored as `id`. The client cannot choose or influence it. It is stable across rebuild/unarchive.
-- `containerName = agentor-worker-<id>`, so the Docker container name looks like `agentor-worker-<uuid>`. There is NO `userId` segment.
-- No custom `Hostname` is set on the container, so the in-container `hostname` command (and the shell prompt) returns the Docker short container id (e.g. `16b082a7681b`) — NOT the worker UUID and NOT a friendly label. The friendly, editable label lives only in `displayName` and only ever appears in the dashboard UI.
-- `displayName` is always populated in the API response: the server defaults it to a friendly adjective-animal slug when the client omits it. It is free-form (spaces / mixed case allowed), capped at 100 chars, NOT required to be unique (one user, or two users, can have many workers sharing a displayName), and is renameable post-creation (see §4.1a / §5).
-- Per-worker `id` uniqueness is guaranteed by UUID v4, so two workers (same or different owners) can share any displayName without collision.
-
-### 6.6 Internal identity vs editable label (end to end)
-- **Internal identity (`id`)** — server-minted UUID v4, immutable and stable across rebuild/unarchive. It is the WorkerStore key, the `agentor.id` label, the directory-mode storage leaf, and the basis for `containerName`. Worker volumes (`<containerName>-workspace`, `-agents`, `-docker`) and the directory-mode dirs (`workspaces/<id>/`, `agents/<id>/`) are keyed by this UUID. The Docker container id (`containerId`) is separate and changes on every rebuild. Clients never choose `id` — it is only displayed read-only as "Worker ID" in the settings modal.
-- **Editable label (`displayName`)** — the only user-facing, mutable name. Set on create (typed or suggested) and changed at any time via `PATCH /api/containers/:id` (see §24.2). A rename touches ONLY `displayName`: the `id`, `containerName`, volumes, and port/domain mappings are unchanged, and the running container is not recreated. `displayName` is preserved across rebuild and archive/unarchive.
+### 6.5 Internal identity vs editable label (end to end)
+- **Internal identity (`id`)** — server-minted UUID v4, immutable and stable across rebuild/unarchive. It is the WorkerStore key, the `agentor.id` label, the directory-mode storage leaf, the `WORKER_ID` env var inside the worker and the basis for `containerName`. Worker volumes (`<containerName>-workspace`, `-agents`, `-docker`) and the directory-mode dirs (`workspaces/<id>/`, `agents/<id>/`) are keyed by this UUID. The Docker container id (`containerId`) changes on every rebuild. Clients never choose `id` — it is only displayed read-only as "Worker ID" in Worker Settings → Info.
+- **Editable label (`displayName`)** — the only user-facing, mutable name. A rename touches ONLY `displayName`: the `id`, `containerName`, volumes and mappings are unchanged, the container is not recreated, open pane tabs are relabelled in place and the worker's Rex session is renamed (§33).
 
 ---
 
 ## 7. Environments Modal
 
 ### 7.1 List View
-- "Environments" title + "New" button + "Close" button (dialog named "Environments"; full-screen sheet on phones)
-- Per-environment row: name + "Built-in" badge (if applicable) + "View" (built-in) / "Edit" + "Delete" (custom)
+- Dialog named "Environments", subtitle "Reusable worker configurations: resources, network, Docker, platform access, env vars and scripts.", **New** and **Close** buttons; full-screen sheet on phones
+- List (`aria-label="Environments"`) refreshed on every open; rows (`data-testid="environment-row"`): name, `Built-in` badge for the default environment, an owner badge for other users' environments (admins; names from `/api/users`), and a one-line summary (resources, network, Docker, platform access, …)
+- Sort order: the default environment first, then your own, then other users' (admins), each by name
+- Row buttons: **Edit** (pencil) when you may edit it, else **View** (eye); **Delete** for deletable environments (custom ones you own, or any custom one for admins — never the default)
+- Delete asks "Delete environment “<name>”?" with how many workers use it ("N workers use it. They are moved to the default environment: its platform access and exposed APIs apply at once, the rest on their next rebuild." / "No worker uses it. This cannot be undone.") → **Delete** (sent with `?force=true` when workers use it, §24.7); a failure shows the toast "Delete failed"
+- Opening the modal from a worker's **Manage** button opens that worker's environment straight in the editor
 
 ### 7.2 Editor View (EnvironmentEditor)
-- **Name** — text input (disabled in read-only/view mode)
-- **Resource Limits** — CPU (number, step 0.5, "0 = unrestricted", decimal keypad on phones), Memory (text, "e.g. 4g, 512m"); side by side from 640px, stacked on phones
-- **Docker** — "Enable Docker-in-Docker" checkbox with description
-- **Credentials** — read-only display of credential file status per agent (configured/not set)
-- **Network Access** — radio button group styled as cards:
-  - Full (no restrictions)
-  - Package managers (98 PM domains)
-  - Custom (textarea for allowed domains + include PM domains checkbox)
-  - Block (only agent API domains)
-  - Block all (no outbound)
-  - Agent API domains collapsible viewer (shown in restricted modes except block-all)
-  - Package manager domains collapsible viewer with count
-  - The mode cards show a focus ring when focused from the keyboard; the domain viewers expose `aria-expanded`
-- **Git Providers** — "Select All" toggle + one checkbox per git provider (display name + host), all checked by default (= `enabledGitProviderIds: null`, which also covers providers configured later). Unchecking a provider keeps its credentials out of the environment's workers (see §27.3); unchecking Select All deselects every provider (`[]`, for running untrusted code); checking every provider again stores `null`. On save, ids of providers no longer configured are dropped
-- **Expose APIs** — 3 checkboxes: Port Mappings, Domain Mappings, Usage Monitoring
-- **Capabilities** — "Select All" toggle + per-capability checkbox with name and "Built-in" badge
-- **Instructions** — "Select All" toggle + per-entry checkbox with name and "Built-in" badge
-- **Environment Variables** — a read-only "Provided to the worker by the orchestrator" list (lock icon, name + description, from `GET /api/worker-env-vars`) + custom textarea (KEY=VALUE format). The read-only list shows ONLY the env vars a worker actually receives from the orchestrator (`ENVIRONMENT`, `CAPABILITIES`, `INSTRUCTIONS`, `WORKER`, `ORCHESTRATOR_URL`, `WORKER_CONTAINER_NAME`, `EXPOSE_PORT_MAPPINGS`, `EXPOSE_DOMAIN_MAPPINGS`, `EXPOSE_USAGE`). Orchestrator-wide settings (BETTER_AUTH_*, DASHBOARD_*, ACME_*, BASE_DOMAINS, LOG_*) are intentionally NOT shown here because they are never passed to workers.
-- **Setup Script** — textarea (4 rows, monospace)
-- **Actions** — "Create"/"Update" + "Cancel"/"Close" (sticky at the bottom on phones)
-- Section legends are bold, high-contrast headings; icons are lucide
+- Header breadcrumb: an **All environments** back link + the editor title ("New environment", "Edit <name>", or "<name>" when read-only)
+- **Default environment**: admins can edit (and rename) it — note "The default environment is used by every user's workers that have no environment of their own. Platform access and exposed APIs apply at once, scripts on the workers' next start, everything else on their next rebuild." — and get **Reset to defaults**; non-admins get View only with "… Only admins can change it."
+- Other users' environments (admins) show "Owned by <name>"
+- **Name** — required (Update / Create disabled while empty)
+- **Resource Limits** — CPU ("Cores; 0 = unrestricted", decimal keypad) and Memory ("e.g. 4g or 512m; empty = unrestricted"); side by side from 640px, stacked on phones
+- **Docker** — "Enable Docker-in-Docker" checkbox: "Runs a Docker daemon inside the worker (the container runs privileged)."; for non-admins a new environment starts with it off and the hint adds "Needs an admin to allow Docker for users (ALLOW_USER_DOCKER)." (the server refuses it otherwise, §24.7)
+- **Network Access** — "Enforced by a firewall inside the worker; agents can reach their model APIs in every mode except Block all." — radio cards (focus ring from the keyboard, selected card has `border-primary`):
+  - Full ("No restrictions."), Package managers ("Package registries, git hosts and agent APIs."), Custom ("Your allow-list, git hosts and agent APIs."), Block ("Git hosts and agent APIs only."), Block all ("No outbound network at all.")
+  - Custom: "Allowed domains" textarea (one per line, `*` wildcards) + "Also include package manager domains"
+  - Collapsible package manager domain list (with count) and agent API domain list (`aria-expanded`) in restricted modes
+- **Git Providers** — "Select All" toggle + one checkbox per git provider (display name + host, indented under Select All), all checked by default (= `enabledGitProviderIds: null`, which also covers providers configured later). Unchecking a provider keeps its credentials out of the environment's workers (§27.3); unchecking Select All deselects every provider (`[]`); checking every provider again stores `null`. On save, ids of providers no longer configured are dropped
+- **Platform Access** — "How much of Agentor the agents in a worker may control on your behalf (through the agentor CLI and the worker API)." — three radio cards (§31.1):
+  - **None** — "Only the worker APIs enabled under Expose APIs (port mappings, domain mappings, usage). The worker cannot change its own settings."
+  - **Self** — "The worker may change its own scripts, display name and repositories, and rebuild or restart itself — nothing beyond that."
+  - **Owner** (badge "Full control") — "Full control as you: manage your workers, environments and mappings through the platform API, the worker MCP server and the agentor CLI. Turn off for untrusted code."
+- **Expose APIs** — "Worker APIs available at every platform access level. They gate only these worker APIs — with platform access Owner the worker reaches the same data through the full API anyway." — Port Mappings, Domain Mappings, Usage Monitoring checkboxes with descriptions
+- **Environment Variables** — "Added to every worker using this environment, after your account's env vars (so they win on conflicts)." — "Custom" KEY=VALUE textarea + a collapsed `<details>` "Provided to the worker by the orchestrator (N, read-only)" listing (lock icon, name + description, from `GET /api/worker-env-vars`) exactly the env vars a worker receives from the orchestrator (§24.15)
+- **Setup Script** — monospace textarea: "Runs as the agent user at every container start, under the network policy and before each worker's own setup script. Must be idempotent and non-interactive."
+- **Init Script** — monospace textarea: "Started in tmux window 0 (main) at every container start of every worker using this environment. A worker's own init script then runs in window 1 (init). Leave empty to let each worker decide."
+- **Your Agent Logins** — badges "<agent> — logged in / not logged in" for the signed-in user (logins are per user, shared by all of their workers)
+- Save errors are shown inline (`data-testid="environment-error"`, `role="alert"`) with the server's message and the editor stays open
+- Sticky footer: **Create** / **Update** (hidden when read-only), **Cancel** / **Close** (read-only), and for admins on the default environment **Reset to defaults** → confirm → toast "Default environment reset"
+- Section legends: Resource Limits, Docker, Network Access, Git Providers, Platform Access, Expose APIs, Environment Variables; headings Setup Script, Init Script, Your Agent Logins
+- Editing never mutates the shared list until saved (exposeApis are copied)
+- With unsaved edits, Escape, an outside click, **Cancel** and **All environments** ask "Discard unsaved changes?" (**Discard** / **Keep editing**); reset and delete confirms share the same guard
 
 ### 7.3 Validations
-- Name cannot be empty
-- Built-in environments: read-only (View mode, no edit/delete)
+- Name cannot be empty (client + server); the server validates every field (§24.7), incl. env var lines with reserved names
+- The built-in default environment is never deletable; only admins can edit or reset it
 
 ---
 
-## 8. Capabilities Modal
+## 8. Capabilities — removed
 
-### 8.1 List View
-- "Capabilities" title + "New" button + "Close" button (dialog named "Capabilities"; full-screen sheet on phones — the same applies to the Instructions and Init Scripts modals)
-- Per-capability row: name + "Built-in" badge + "View" (built-in) / "Edit" + "Delete" (custom)
-- Empty state: "No capabilities yet. Create one to get started."
-
-### 8.2 Editor View
-- Name input (disabled in view mode)
-- Content textarea (16 rows, monospace, YAML frontmatter + Markdown, disabled in view mode)
-- "Create"/"Update" button (hidden in view mode) + "Cancel"/"Close" (sticky at the bottom on phones)
-- Save disabled if name or content empty
+Capabilities (user-managed skill documents, their modal, store, API routes, MCP tools, environment selection and the `CAPABILITIES` worker env var) no longer exist. Agents get one hardcoded platform guide installed as the skill `agentor` (§30.6); users bring their own skills themselves.
 
 ---
 
-## 9. Instructions Modal
+## 9. Instructions — removed
 
-### 9.1 List View
-- "Instructions" title + "New" button + "Close" button
-- Same pattern as Capabilities: name + built-in badge + view/edit/delete buttons
-
-### 9.2 Editor View
-- Name input + content textarea (12 rows, Markdown)
-- Same save/cancel pattern as Capabilities
+Instructions (user-managed AGENTS.md documents, their modal, store, API routes, MCP tools, environment selection and the `INSTRUCTIONS` worker env var) no longer exist. User-owned `CLAUDE.md` / `AGENTS.md` / `GEMINI.md` files are never written by Agentor; files generated by older versions are moved aside once (§30.6).
 
 ---
 
-## 10. Init Scripts Modal
+## 10. Init Script presets — removed
 
-### 10.1 List View
-- "Init Scripts" title + "New" button + "Close" button
-- Same pattern as Capabilities: name + built-in badge + view/edit/delete
-
-### 10.2 Editor View
-- Name input + content textarea (8 rows, Bash)
-- New script pre-filled with `#!/bin/bash\n`
-- Same save/cancel pattern
+The init-script preset library (built-in `claude` / `codex` / `antigravity` presets, custom presets, the Init Scripts modal, store, API routes, MCP tools and preset dropdowns) no longer exists. Init scripts themselves remain: on workers (§6.2) and on environments (§7.2); the agent commands are suggested in the textarea placeholder.
 
 ---
 
-## 11. Settings Modal
+## 11. System Settings Modal
 
 ### 11.1 Content
-- "System Settings" title (names the dialog) + "Expand all" / "Collapse all" buttons
-- Description: "Read-only view of all system configuration"
-- Loading state: "Loading settings..."; a failed load shows the error (`role="alert"`) instead of an empty list
-- Collapsible sections by category: Docker, Worker Defaults, Git Providers (`GITLAB_INSTANCES` + clone domains per provider; tokens are per-user), Domain Mapping, Network, Logging, Authentication, Init Scripts, App Types. (The legacy Agent Authentication section is removed — agent API keys and OAuth tokens are per-user and managed from the Account modal.)
-- Logging section exposes `LOG_LEVEL`, `LOG_MAX_SIZE` (human-readable megabytes), `LOG_MAX_FILES`.
-- Authentication section exposes better-auth settings: `BETTER_AUTH_SECRET` (status badge — value is never returned), `BETTER_AUTH_URL` (the public URL / OAuth issuer origin; shows the auto-derived value with `(auto)` when unset), `MCP_ENABLED` (the MCP server URL, or `disabled — <reason>`), `BETTER_AUTH_TRUSTED_ORIGINS` (list, or "none" fallback), `BETTER_AUTH_RP_ID` (shows the auto-derived `<subdomain>.<baseDomain>` value when unset and the dashboard domain is configured, the host of an https `BETTER_AUTH_URL` with `(auto)` when there is no dashboard domain, or "passkeys disabled" when none of these applies).
-- Per-item: label + env var key (monospace) + value display
-  - Status type: colored badge (configured=success)
+- Dialog named "System Settings"; "Read-only view of all system configuration. Values are set via environment variables in …"; **Expand all** / **Collapse all** buttons; a "Filter settings" search input
+- `/api/settings` is fetched each time the modal opens — never at dashboard load (non-admins would get a 403) and not when it closes; the filter resets on open
+- Loading state: "Loading settings..."; a failed load shows the error (`role="alert"`) with **Retry**
+- Collapsible sections (`data-settings-section="<id>"`, header `aria-expanded`, all expanded by default, icon per section): Docker & Infrastructure, Worker Defaults, Git Providers (`GITLAB_INSTANCES` + clone domains per provider; tokens are per-user), Domain Mapping (Traefik), Network, Logging, Authentication, **Rex Gateway**, App Types. There is no Init Scripts section any more.
+- Worker Defaults section: `DEFAULT_CPU_LIMIT` / `DEFAULT_MEMORY_LIMIT` (fallbacks for environments that set none — CPU 0 / memory empty; a malformed memory value is logged once and ignored), `ALLOW_USER_DOCKER` ("Users may enable Docker-in-Docker") and `ALLOW_USER_HOST_MOUNTS` ("Users may set host bind mounts"), both default disabled
+- Domain Mapping section: "Reserved for the dashboard (no mappings)" lists the dashboard host and the public-URL host (§13.7)
+- Logging section exposes `LOG_LEVEL`, `LOG_MAX_SIZE`, `LOG_MAX_FILES`
+- Authentication section: `BETTER_AUTH_SECRET` (status badge — value never returned), `BETTER_AUTH_URL` (public URL / OAuth issuer; `(auto)` when derived), `MCP_ENABLED` (the MCP URL, or `disabled — <reason>`), `BETTER_AUTH_TRUSTED_ORIGINS`, `BETTER_AUTH_RP_ID` (auto-derived values or "passkeys disabled")
+- Rex Gateway section: `REX_GATEWAY` (mode), `REX_GATEWAY_PORT`, `REX_GATEWAY_HOST` (host shown to users), `REX_GATEWAY_EGRESS`, gateway status, users with Rex enabled
+- Sections and item types render generically (new server sections appear without client changes); per item: label + env var key (monospace) + value
+  - Status type: coloured badge (configured / running = success, starting = warning, error = error)
   - Boolean type: badge (enabled/disabled)
-  - List type: wrapped tags
+  - List type: wrapped tags (objects shown compactly)
   - String/Number type: monospace text (or em-dash for null)
 
 ### 11.2 Interactions
-- Section headers expand/collapse (`aria-expanded`)
-- "Expand all" / "Collapse all" buttons
-- "Close" button (sticky at the bottom on phones)
-- `/api/settings` is fetched each time the modal opens — never at dashboard load (non-admins would get a 403) and not when it closes
+- Section headers expand/collapse; while a filter is typed every matching section is shown open; "No settings match "<filter>"." when nothing matches (a section label match keeps all its items)
+- **Close** in a footer outside the scroll area (sticky on phones)
 - On phones each setting stacks its label above its value
 
 ---
 
-## 12. Port Mappings Panel
+## 12. Port Mappings (Mappings tab)
 
-> Port mappings and domain mappings both run on the same **Traefik** container (`agentor-traefik`). There is no separate `agentor-mapper` container. Each port mapping becomes a dedicated TCP entrypoint on Traefik (`pm-<port>`) with a `HostSNI(*)` catch-all router that forwards to `containerName:internalPort`. Adding or removing a port mapping triggers a Traefik container recreate because entrypoints are part of Traefik's static config.
+> Port mappings and domain mappings both run on the same **Traefik** container (`agentor-traefik`). Each port mapping becomes a dedicated TCP entrypoint on Traefik (`pm-<port>`) with a `HostSNI(*)` catch-all router that forwards to `containerName:internalPort`. Adding or removing a port mapping triggers a Traefik container recreate because entrypoints are part of Traefik's static config.
 
-### 12.1 Empty State
-- "No active mappings" message
+### 12.1 Section & Empty State
+- Section heading "Port mappings" (plug icon) with a count badge when mappings exist and an **Add** button (`aria-label="Add port mapping"`)
+- Empty: "No port mappings. Expose a worker port on the host with Add."
 
-### 12.2 Create Form (toggled by "+ Map" button)
-- Type dropdown: "internal" / "external" (the stored values are `localhost` / `external`; named "Mapping type")
-- Worker dropdown (only running containers, disabled placeholder "Worker"; named "Worker")
-- External port input (placeholder "Ext port"; named "External port")
-- Arrow indicator (→)
-- Internal port input (placeholder "Int port"; named "Internal port")
-- Port inputs bring up the numeric keyboard on phones (`inputmode="numeric"`, `enterkeyhint="done"`); all fields have visible borders and a focus ring
-- "Add" button
-- "Cancel" button (hides form)
-- Form errors are announced (`role="alert"`)
+### 12.2 Create Form (opened with Add)
+- A form named "New port mapping":
+  - "Mapping type" select (USelect combobox): **internal** ("Host only (127.0.0.1)", stored as `localhost`) / **external** ("Reachable from the network")
+  - "Worker" select (running workers only; placeholder "Worker", or "No running worker")
+  - "External port" (placeholder "Ext port") → "Internal port" (placeholder "Int port"); numeric keyboard on phones
+- **Cancel** and **Add mapping**; form errors are announced (`role="alert"`)
 
 ### 12.3 Mapping List
-- Mappings are **grouped by their owning worker**. Each group is a collapsible section: a header button (chevron + worker label + count badge) followed by the group's mapping rows. The worker label is resolved from the live container list / archived workers by id (`displayName`, fallback `shortName(m.workerId)`); the raw UUID is not printed. Groups default to **expanded**; clicking a header toggles its rows (collapse/expand) — the header stays visible while collapsed. Collapse state is per-group and component-local (resets on reload). Groups are sorted by worker label.
-- Per-mapping row (indented under its group): type badge (blue "internal" / orange "external") + external port (monospace, `:<port>`) + arrow + internal port (monospace, `:<port>`) + remove (X) button (named "Remove mapping", larger on touch screens). The worker label is shown once in the group header, not repeated per row.
-- Group headers expose `aria-expanded`
-- Delete removes mapping immediately
+- Mappings are **grouped by their owning worker**: each group is a collapsible header button (chevron + worker label + count badge, `aria-expanded`) followed by its rows. The label is the worker's display name (live or archived), fallback `shortName(workerId)`; groups default to expanded, collapse state is component-local, groups are sorted by label.
+- Row: type badge (blue "internal" / amber "external") + `:<external>` → `:<internal>` (monospace) + remove (X) button named "Remove mapping" (larger on touch screens)
+- Delete removes the mapping immediately
 
 ---
 
-## 13. Domain Mappings Panel
+## 13. Domain Mappings (Mappings tab)
 
 ### 13.1 Conditional Visibility
-- Only shown when domain mapper is enabled (BASE_DOMAINS env var configured)
+- Only shown when the domain mapper is enabled (`BASE_DOMAINS` configured)
 
-### 13.2 Empty State
-- "No active domain mappings" message
+### 13.2 Section & Empty State
+- Section heading "Domain mappings" (globe icon) with a count badge, a **CA cert** button (when a self-signed base domain exists, §13.6) and an **Add** button (`aria-label="Add domain mapping"`)
+- Empty: "No domain mappings. Route a (sub)domain to a worker port with Add."
 
-### 13.3 Create Form (toggled by "+ Map" button)
-- Protocol toggle buttons: http, https, tcp (segmented group, `aria-pressed`)
-  - https/tcp disabled when no TLS configured on selected base domains
-  - TCP exclusive (deselects http/https); http and https can combine
-- Worker dropdown (only running containers)
-- Subdomain text input (optional — empty maps bare domain)
-- Base domain toggle (multi-select when multiple; toggles individual domains on/off; `aria-pressed`)
-- When multiple protocols and/or multiple base domains selected, creates cartesian product via batch API
-- Path input (optional, hidden for TCP — e.g. /api; prefix stripped before forwarding)
-- Internal port input
-- Basic auth checkbox (hidden for TCP)
-  - When enabled: username + password inputs (named "Username" / "Password"; the browser does not autofill the dashboard login into them)
-- Wildcard subdomain checkbox
-  - Enabled only when all selected base domains have challenge type `none`, `dns`, or `selfsigned` (disabled with tooltip for `http` HTTP-01 ACME)
-  - When checked, shows live match preview `matches *.<sub>.<baseDomain>`
-  - Auto-unchecks and reverts to false when the user selects a base domain that cannot issue wildcard certs
-- "Cancel" and "Add" buttons
-- Fields are named ("Worker", "Subdomain (optional)", "Path (optional)", "Internal port"), bordered with a focus ring; subdomain / path / username have autocapitalize / autocorrect / spellcheck off; the internal port shows a numeric keyboard
-- The error message (`data-testid="domain-mapping-error"`) is announced (`role="alert"`)
+### 13.3 Create Form (opened with Add)
+- A form named "New domain mapping":
+  - "Protocol" group of toggle buttons http / https / tcp (`aria-pressed`); https/tcp disabled when no selected base domain has TLS; TCP is exclusive (deselects http/https), http and https combine
+  - "Worker" select (running workers only)
+  - "Subdomain (optional)" input — empty maps the bare base domain
+  - "Base domains" group (multi-select toggles, `aria-pressed`) when several base domains exist
+  - Several protocols and/or base domains create the cartesian product via the batch API
+  - "Path (optional)" input (hidden for TCP — e.g. /api; prefix stripped before forwarding)
+  - "Internal port" input (numeric keyboard)
+  - Wildcard checkbox (`data-testid="wildcard-checkbox"`): enabled only when all selected base domains use challenge type `none`, `dns` or `selfsigned` (disabled with a tooltip for HTTP-01); shows a live preview `matches *.<sub>.<baseDomain>`; auto-unchecks when an incompatible base domain is selected
+  - Basic auth checkbox (`data-testid="basic-auth-checkbox"`, hidden for TCP — replaced by an explanatory hint `data-testid="tcp-no-auth-hint"`); when enabled, "Username" / "Password" inputs (no browser autofill of the dashboard login)
+- **Cancel** and **Add mapping**; the error message (`data-testid="domain-mapping-error"`) is announced (`role="alert"`)
+- Subdomain / path / username have autocapitalize / autocorrect / spellcheck off
 
 ### 13.4 Mapping List
-- Mappings are **grouped by their owning worker**, identical to the Port Mappings panel (§12.3): a collapsible header (chevron + worker label + count badge) per worker, default expanded, click to toggle, sorted by worker label, collapse state component-local.
-- Per-mapping row (indented under its group): protocol badge (blue=http, green=https, purple=tcp) + challenge type badge + optional indigo `wildcard` badge + full domain with path (if set) + lock icon (if basic auth; named "Basic auth enabled") + arrow + internal port (`:<port>`) + remove button ("Remove mapping"). The worker label is shown once in the group header, not repeated per row. Group headers expose `aria-expanded`.
-- Wildcard mappings display the host with a `*.` prefix in the list
+- Grouped by owning worker exactly like §12.3
+- Row: protocol badge (blue=http, green=https, purple=tcp) + challenge type badge + optional `wildcard` badge + full domain with path + lock icon (`role="img"`, "Basic auth enabled") + arrow + `:<port>` + "Remove mapping"
+- Wildcard mappings display the host with a `*.` prefix
 - Challenge type badges: none (gray), http (emerald), dns (cyan), selfsigned/self (amber)
 
 ### 13.5 Protocol Interactions
-- Switching to TCP hides Basic auth and path input
-- Switching back from TCP restores Basic auth and path input
+- Switching to TCP hides Basic auth and path input; switching back restores them
 - Checking Basic auth reveals username/password fields
 
 ### 13.6 Self-Signed CA Certificate
-- "CA cert" download button shown when any base domain uses `selfsigned` challenge type
+- "CA cert" download button in the section header when any base domain uses `selfsigned`
 - Downloads PEM file (`agentor-ca.crt`) via `GET /api/domain-mapper/ca-cert` in place — no popup window or new tab (also works in the installed app)
-- User must trust this CA in their browser/OS to avoid TLS warnings
-- Self-signed domains use wildcard certificates signed by this CA
-- Per-wildcard-host certs (`sub.domain.com` with SAN `*.sub.domain.com`) are auto-generated on demand the first time a wildcard mapping targets that host, and reused for subsequent mappings
+- Self-signed domains use wildcard certificates signed by this CA; per-wildcard-host certs (`sub.domain.com` with SAN `*.sub.domain.com`) are generated on demand and reused
 
 ### 13.7 Wildcard routing
-- A mapping with `wildcard: true` matches both the exact host (`sub.domain.com`) and any single-label prefix (`anything.sub.domain.com`), modelling DNS/TLS wildcard semantics. Deeper nesting (`a.b.sub.domain.com`) is intentionally not matched because a wildcard certificate for `*.sub.domain.com` does not cover it.
-- Supported on all three protocols:
-  - **HTTP**: router rule is `Host(\`h\`) || HostRegexp(\`^[^.]+\.h$\`)`.
-  - **HTTPS**: same host clause as HTTP plus the wildcard cert config.
-  - **TCP**: router rule is `HostSNI(\`h\`) || HostSNIRegexp(\`^[^.]+\.h$\`)`. Because SNI is a TLS concept, TCP wildcard is only meaningful on base domains that have TLS — i.e. `:dns:provider` or `:selfsigned`. `:none` cannot do TCP at all (no SNI) and `:http` is rejected like for HTTP/HTTPS.
-- Wildcard is a modifier on the routing key `(subdomain, baseDomain, path, protocol)`; two mappings cannot share the same key regardless of wildcard flag.
-- Exact-host mappings win over wildcards — wildcard routers are given explicit low priority so a dedicated mapping for `foo.sub.domain.com` always beats the wildcard on `sub.domain.com`.
-- Allowed for challenge types: `none` (plain HTTP, no cert), `dns` (router requests `{ main: host, sans: ['*.host'] }` — one cert, `host` is the only name in CT log entries besides the wildcard SAN), and `selfsigned` (locally issued wildcard cert).
-- Rejected with 400 for challenge type `http` — HTTP-01 ACME cannot issue wildcard certificates, and issuing on demand for every possible child would leak all subdomains to Certificate Transparency logs.
-- Also works on the bare base domain (empty subdomain): `*.domain.com` routes all subdomains of the base domain to one worker.
+- A mapping with `wildcard: true` matches both the exact host (`sub.domain.com`) and any single-label prefix (`anything.sub.domain.com`); deeper nesting is not matched
+- HTTP: `Host(\`h\`) || HostRegexp(\`^[^.]+\.h$\`)`; HTTPS: the same plus the wildcard cert config; TCP: `HostSNI(\`h\`) || HostSNIRegexp(\`^[^.]+\.h$\`)` (needs TLS: `:dns:provider` or `:selfsigned`)
+- Wildcard is a modifier on the routing key `(subdomain, baseDomain, path, protocol)`; two mappings cannot share a key regardless of the flag
+- Exact-host mappings win over wildcards (wildcard routers get low priority)
+- Allowed for challenge types `none`, `dns` (one cert `{ main: host, sans: ['*.host'] }`) and `selfsigned`; rejected with 400 for `http` (HTTP-01 cannot issue wildcards and per-subdomain certs would leak subdomains to CT logs)
+- Works on the bare base domain too (`*.domain.com`)
+- **Reserved hosts**: a mapping (any protocol, with or without path; dashboard, batch, worker-self and import alike) whose host is the dashboard host (`DASHBOARD_SUBDOMAIN.DASHBOARD_BASE_DOMAIN`) or the public-URL host — exactly or through a wildcard, incl. a bare-domain wildcard on the dashboard's base domain — is refused with 409; the dashboard router has priority 1,000,000, and an already-stored conflicting mapping is skipped (and logged) when the Traefik config is written
 
 ---
 
-## 14. Usage Panel
+## 14. Usage Panel (Usage tab)
 
-> Per-user. The panel shows only the signed-in user's usage. `/api/usage` and `/api/usage/refresh` both require an authenticated session (return 401 otherwise) and are scoped to `requireAuth(event).user.id`. The orchestrator polls each user that has OAuth credentials independently. Workers fetch the same data via `/api/worker-self/usage` (no session needed — the user is identified via the calling worker's owner).
+> Per-user. The panel shows only the signed-in user's usage. `/api/usage` and `/api/usage/refresh` require a session (401 otherwise) and are scoped to the caller. Workers fetch the same data via `/api/worker-self/usage` (§31.3).
 
 ### 14.1 Content
-- Loading state: "Loading..."; if the first load fails, a red `role="alert"` row "Couldn't load usage" (error text as its tooltip) with a **Retry** button replaces it — Retry loads the usage again. A failed poll after a successful one keeps the last data
-- Per-agent row: name (Claude, Codex, Antigravity) + "Fetched Xm ago" timestamp + plan type badge + auth badge (OAuth=green, API key=blue, not configured=gray); badges are normal case (not uppercased), small text 10px
-- Usage windows: progress bars per window (`role="progressbar"` with `aria-valuenow` / `aria-valuemin` / `aria-valuemax`, named "<Agent> <Window> usage"; the fill animation honours reduced motion)
-  - Label (Session, Weekly, Sonnet, etc.; Antigravity: one per model group, e.g. Gemini / Claude and GPT — full label on hover when truncated)
+- Section heading "Agent usage" with a **Refresh usage** icon button (tooltip, spinning + disabled while refreshing); there is no separate Actions card
+- Loading state (spinner, "Loading..." for assistive tech); if the first load fails, a red `role="alert"` row "Couldn't load usage" (error text as its tooltip) with **Retry**; a failed poll after a successful one keeps the last data
+- Empty state (`data-testid="usage-empty"`, before anything was polled for the user): "No usage data yet", "Log in to an agent inside one of your workers (or add its API key in Account settings), then refresh." and **Refresh now**
+- Per-agent card: name (Claude, Codex, Antigravity) + "Fetched Xm ago" + plan type badge + auth badge (OAuth=green, API key=blue, not configured=gray)
+- Usage windows: progress bars (`role="progressbar"` with `aria-valuenow` / `aria-valuemin` / `aria-valuemax`, named "<Agent> <Window> usage"; the fill animation honours reduced motion)
+  - Label (Session, Weekly, Sonnet, etc.; Antigravity: one per model group — full label on hover when truncated)
   - Color-coded: green (<50%), amber (50-79%), red (>=80%)
-  - Percentage value (monospace)
-  - Reset time (relative) with ISO tooltip
-- Error display: red text
-- Fallback: "No usage data for API key auth", "Not configured"
+  - Percentage value (monospace) and relative reset time with an ISO tooltip
+- Error display: red text; fallbacks "No usage data for API key auth", "Not configured"
 
 ### 14.2 Interactions
-- Refresh button (spinning icon while refreshing, disabled during refresh)
-- Section collapse/expand
-- Timestamps update every 30 seconds (paused while the page is hidden)
+- Refresh triggers `POST /api/usage/refresh`
+- "Fetched Xm ago" updates every 30 seconds (paused while the page is hidden)
 
-> There is no whole-host/system metrics card — host CPU/RAM/disk are inherently OS- and runtime-dependent, so only per-worker metrics are surfaced (see §4.1b), computed entirely through the Docker API.
+> There is no whole-host/system metrics card — only per-worker metrics (§4.1b), computed through the Docker API.
 
 ---
 
-## 15. Images / Update Notification Panel
+## 15. Images / Update Notification (System tab)
 
 ### 15.1 Content
 - Per-image row: image name (orchestrator, worker, traefik)
-- Production mode indicators: digest values, update available (amber pulsing dot — no pulse with reduced motion — + old→new digest), error (the error detail on hover; apply errors are announced with `role="alert"`), current (green check), not found
-- Per-image "Update" button (production mode, when update available)
-- "Update All" button (production mode, when any updates available)
-- "Re-check" / "Check for updates" button
+- Production mode indicators: digest values, update available (amber pulsing dot — no pulse with reduced motion — + old→new digest), error badge (detail on hover; apply errors announced with `role="alert"`), up to date (green check, `role="img"` "Up to date"), not found
+- Per-image **Update** button named "Update <image>" (production mode, when an update is available)
+- **Update all** (production mode, when any updates are available)
+- **Check for updates** (the separate "Re-check" button is gone)
+- **Prune dangling images** with the result ("N removed") as `role="status"`
 - With `TRAEFIK_MODE=external` there is no Traefik row: the orchestrator neither runs nor updates Traefik
-- "Prune dangling images" button with result display
-- Private registries: the orchestrator authenticates its own pulls (worker image, orchestrator self-update, Traefik) and update checks with `REGISTRY_CREDENTIALS` (`host=user:password,...`) or a mounted docker `config.json` (inline `auths`); registries other than GHCR/Docker Hub get their token from the realm in their own `WWW-Authenticate` challenge (Bearer) or are queried with Basic auth. A fully qualified `ORCHESTRATOR_IMAGE` (`registry.example.com/me/agentor-orchestrator:tag`) is used without `WORKER_IMAGE_PREFIX`
+- Private registries: the orchestrator authenticates its own pulls (worker image, orchestrator self-update, Traefik) and update checks with `REGISTRY_CREDENTIALS` (`host=user:password,...`) or a mounted docker `config.json` (inline `auths`); registries other than GHCR/Docker Hub get their token from the realm in their own `WWW-Authenticate` challenge (Bearer) or are queried with Basic auth. A fully qualified `ORCHESTRATOR_IMAGE` is used without `WORKER_IMAGE_PREFIX`
+- A worker image update reaches existing workers on their next rebuild (the Rex gateway, which runs the worker image, is recreated automatically, §33.1)
 
 ### 15.2 Restarting State
-- Blue overlay (`role="status"`) with spinner + "Reconnecting..." + description when orchestrator restarts. It stays up until the new server answers — after an observed outage, or after ~30s — and then the page reloads itself to load the new client build (installed apps need no manual reload)
+- Blue overlay (`role="status"`) with spinner + "Reconnecting..." + "Orchestrator is restarting with the new image." when the orchestrator restarts. It stays up until the new server answers — after an observed outage, or after ~30s — and then the page reloads itself
 
 ---
 
 ## 16. Split Pane Layout
 
 ### 16.1 Pane Types
-- Terminal (xterm.js)
-- Desktop (noVNC iframe)
-- Editor (code-server iframe)
-- Apps (app instance management — includes VS Code Tunnel and SSH server as singleton app types)
-- Logs (centralized log viewer)
+- Terminal (xterm.js), Desktop (noVNC iframe), Editor (code-server iframe), Apps (app instance management — includes VS Code Tunnel and SSH server as singleton app types), Logs (centralized log viewer)
 
-Every pane type supports **multiple simultaneous instances**. Clicking the Terminal, Desktop, Editor, Apps, or Logs action button opens a brand-new tab each time — the same (container, type) pair can be opened any number of times and arranged side-by-side via the existing drag-to-split interactions. Each tab has its own unique id, independent xterm.js instance, iframe, or component state; backing services (tmux window attach, noVNC, code-server, app instance polling, log stream) already tolerate multiple concurrent clients so no additional reconciliation is required. Closing one tab does not affect sibling tabs of the same type.
+Every pane type supports **multiple simultaneous instances**. The Terminal, Desktop, Editor, Apps and Logs buttons (card, quick switcher, System tab) open a brand-new tab each time; each tab has its own id and independent terminal / iframe / component state. Closing one tab does not affect sibling tabs of the same type.
 
 ### 16.2 Tab Bar (PaneGroupTabBar)
-- Per-tab: type icon + "[Container] - [Type]" label (truncated at 140px, 180px from 640px wide; the full label as tooltip) + close button (visible on hover / focus, middle-click also closes)
+- Per-tab: type icon + "[Worker] - [Type]" label (truncated at 140px, 180px from 640px wide; the full label as tooltip) + close button (visible on hover / focus, middle-click also closes)
 - Active tab: highlighted background + accent bottom border
-- ARIA tabs: the bar is a `tablist` named "Open panes"; each tab is a `tab` with `aria-selected`, its label as accessible name and a roving `tabindex` (only the active tab is in the tab order)
+- ARIA tabs: the bar is a `tablist` named "Open panes"; each tab is a `tab` with `aria-selected`, its label as accessible name and a roving `tabindex`
 - Keyboard: ArrowLeft / ArrowRight / Home / End activate and focus a neighbouring tab, Enter / Space activate, Delete closes
 - Activating a terminal tab with a click or Enter / Space moves keyboard focus into its terminal (§17.1); arrow-key navigation keeps focus on the tabs
-- Close button: named "Close <label>" (e.g. "Close my-worker - Terminal"), tooltip "Close tab", not in the tab order. On touch screens only the active tab shows a larger (28px) close button; inactive tabs show none, so tapping one always activates it
-- Draggable tabs (HTML5 DnD)
-- Drop insert indicator (vertical blue line)
+- Close button: named "Close <label>", tooltip "Close tab", not in the tab order. On touch screens only the active tab shows a larger (28px) close button
+- Draggable tabs (HTML5 DnD) with a drop insert indicator
+- Renaming a worker relabels its open tabs in place
 - While the sidebar is collapsed, the top-left tab bar leaves 40px on its left for the expand button (§2.2)
 
 ### 16.3 Pane Splitting
-- Drag tab to edge (left/right/top/bottom, 25% threshold) to split
-- Drag tab to center to merge into existing group
-- 5-zone drop overlay with visual indicators (blue highlight + directional icons)
-- Minimum split size: 15%
-- Same-direction splits insert as siblings (no unnecessary nesting)
+- Drag tab to edge (left/right/top/bottom, 25% threshold) to split; to the center to merge
+- 5-zone drop overlay with visual indicators
+- Minimum split size: 15%; same-direction splits insert as siblings
 
 ### 16.4 Pane Separator Resize
-- 4px separator between panes (12px hit area, ±12px more on touch screens) with a 1px hairline dividing the panes
-- Drag to resize adjacent panes — with mouse, touch or pen (Pointer Events with pointer capture); at most one resize per animation frame
-- Accent-colour highlight on hover / focus / drag
-- Cursor: col-resize (horizontal) or row-resize (vertical)
+- 4px separator (12px hit area, ±12px more on touch screens) with a 1px hairline
+- Drag to resize with mouse, touch or pen (Pointer Events with pointer capture); at most one resize per animation frame
+- Accent-colour highlight on hover / focus / drag; cursor col-resize / row-resize
 - Pointer events disabled on iframes/xterm during drag
-- Keyboard: focusable `separator` named "Resize panes" (`aria-valuenow` = position in %); ArrowLeft / ArrowRight (side-by-side panes) or ArrowUp / ArrowDown (stacked panes) move it by 16px
+- Keyboard: focusable `separator` named "Resize panes" (`aria-valuenow` = position in %); arrow keys move it by 16px
 
 ### 16.5 Focus
-- Top border in the theme accent colour on the focused pane group (when multiple panes exist)
-- Pressing (mouse, touch or pen — `pointerdown`) on a pane focuses it
-- New tabs open in focused group
+- Accent top border on the focused pane group (when multiple panes exist)
+- `pointerdown` on a pane focuses it; new tabs open in the focused group
 
 ### 16.5a Hidden tabs
-- A tab is created on its first activation and then stays mounted while other tabs of its group are shown (sockets, iframes and scrollback survive); its polling pauses while it is hidden (§1.9)
+- A tab is created on its first activation and stays mounted while other tabs of its group are shown (sockets, iframes and scrollback survive); its polling pauses while hidden (§1.9)
 
 ### 16.6 Persistence
-- Entire pane layout (tree structure, tabs, focused node) persisted to localStorage
-- Survives page reload
-- Container removal clears associated tabs
+- Entire pane layout (tree structure, tabs, focused node) persisted to localStorage and restored on reload
+- Removing or archiving a worker closes its tabs (after success); rebuilding closes them and opens a fresh terminal
 - Node IDs rehydrated correctly after restore (no collisions)
 
 ---
@@ -672,52 +682,45 @@ Every pane type supports **multiple simultaneous instances**. Clicking the Termi
 ## 17. Terminal Pane
 
 ### 17.1 Terminal
-- xterm.js with WebSocket connection to Docker exec
-- 10,000 line scrollback
-- Alt+scroll for fast scrolling
+- xterm.js 6 with a WebSocket connection to a `docker exec` attached to the worker's tmux session `main`
+- 10,000 line scrollback; Alt+scroll for fast scrolling
 - Font: Menlo / SF Mono / Cascadia Code / Fira Code / JetBrains Mono / Roboto Mono; size from the terminal preferences (default 14px, 12px on phones; 8–28px)
-- Auto-resize on container element resize (ResizeObserver), incl. the soft keyboard opening (the app shell follows the visual viewport)
-- Theme-reactive (dark/light mode switching)
-- Clickable URLs in the output (web-links addon)
-- Activation focus (not on touch devices, where it would open the soft keyboard): opening or restoring a terminal pane, activating its pane tab or a tmux window (click or Enter, also in another split group, which then becomes the focused group) and creating a tmux window focus the terminal, so typing works without clicking into it. Only the focused group's shown tab takes focus; focus waits until the terminal has connected and is skipped if the user focused another control meanwhile, or while the composer / text view is open
+- 256 colours and truecolor: the exec runs with `TERM=xterm-256color` and `COLORTERM=truecolor` and tmux advertises RGB
+- Auto-resize on container element resize (ResizeObserver), incl. the soft keyboard opening
+- Theme-reactive (dark/light mode switching); clickable URLs (web-links addon)
+- Activation focus (not on touch devices): opening or restoring a terminal pane, activating its pane tab or a tmux window (click or Enter, also in another split group, which then becomes the focused group) and creating a tmux window focus the terminal. Only the focused group's shown tab takes focus; focus waits until the terminal has connected and is skipped if the user focused another control meanwhile, or while the composer / text view is open
 - Automatic reconnect: a dropped connection shows a "Disconnected — reconnecting…" pill (`data-testid="terminal-disconnected"`) with **Reconnect now**; reconnects with backoff while the page is visible, when the network comes back, and when the page becomes visible again (also after >30s in the background)
+- Each terminal connection uses its own grouped tmux session (`ws-*`) that is destroyed when the client detaches or dies (`destroy-unattached`), so no stale sessions pile up
+- The WebSocket URL's window segment accepts an index or a tmux window id (`@N`, also `%40N`); failures close with 4400 / 4401 / 4403 / 4404 / 1011 (§0.10); upgrades from untrusted page origins are refused
 
 ### 17.1a Selection & clipboard
-- Click-drag selects text locally — always (clicks/drags are never forwarded to tmux, no modifier key needed)
-- **The selection survives mouse movement**, also while an application (through tmux) requests any-motion mouse tracking (`CSI ?1003h`): xterm.js is never put into mouse-reporting mode; the requested modes are recorded and only the wheel is reported to the application
-- Mouse wheel: reported to tmux when it tracks the mouse (first wheel-up enters copy-mode, further ticks scroll the scrollback); Ctrl+wheel stays browser zoom; without mouse tracking the local scrollback scrolls
-- Copy: Cmd+C (macOS); Ctrl+Shift+C / Ctrl+Insert, or Ctrl+C while text is selected (selection then cleared, so the next Ctrl+C interrupts) elsewhere; Ctrl+C without a selection still sends the interrupt
-- Paste: Cmd+V (macOS); Ctrl+Shift+V / Shift+Insert elsewhere (native paste event → bracketed paste when the app enabled it)
+- Click-drag selects text locally — always (clicks/drags are never forwarded to tmux)
+- **The selection survives mouse movement**, also while an application requests any-motion mouse tracking (`CSI ?1003h`): xterm.js is never put into mouse-reporting mode; only the wheel is reported to the application
+- Mouse wheel: reported to tmux when it tracks the mouse (first wheel-up enters copy-mode, further ticks scroll); Ctrl+wheel stays browser zoom; without mouse tracking the local scrollback scrolls
+- Copy: Cmd+C (macOS); Ctrl+Shift+C / Ctrl+Insert, or Ctrl+C while text is selected (selection then cleared) elsewhere; Ctrl+C without a selection sends the interrupt
+- Paste: Cmd+V (macOS); Ctrl+Shift+V / Shift+Insert elsewhere (bracketed paste when the app enabled it)
 - Right-click context menu (not on touch devices): Copy (disabled without a selection), Paste, Select all, Open text view, Compose text, Larger / Smaller font, Reset font size, Show/Hide touch keys
-- Copy works on plain-http LAN origins too (legacy `execCommand('copy')` fallback); when clipboard reading is unavailable or denied, Paste opens the composer with a hint to long-press → Paste
+- Copy works on plain-http LAN origins too; when clipboard reading is unavailable or denied, Paste opens the composer with a hint
 
 ### 17.1b Touch & mobile input
-- Touch key toolbar (`data-testid="terminal-toolbar"`, `role="toolbar"`) below the terminal — shown automatically on touch (coarse-pointer) devices, toggled on any device from the keyboard button at the right of the tmux tab bar (`aria-label` "Show touch keys" / "Hide touch keys", `aria-pressed`); persisted (`terminal.toolbar`: auto / show / hide)
-  - Show/Hide keyboard (focus/blur the terminal), Esc, Tab, **Ctrl** and **Alt** latches (`data-key="ctrl"` / `"alt"`, `aria-pressed`; apply to the next toolbar key or the next character typed on the keyboard, then release), arrows (`data-key="up"` …; hold to repeat; application-cursor aware), ⇧↵ (newline in agents), ^C, Home, End, PgUp, PgDn (repeat), `/ - | ~ _`, smaller / larger font
+- Touch key toolbar (`data-testid="terminal-toolbar"`, `role="toolbar"`) — shown automatically on touch devices, toggled on any device from the keyboard button at the right of the tmux tab bar (`aria-label` "Show touch keys" / "Hide touch keys", `aria-pressed`); persisted (`terminal.toolbar`: auto / show / hide)
+  - Show/Hide keyboard, Esc, Tab, **Ctrl** and **Alt** latches (`data-key="ctrl"` / `"alt"`, `aria-pressed`), arrows (`data-key="up"` …; hold to repeat; application-cursor aware), ⇧↵, ^C, Home, End, PgUp, PgDn, `/ - | ~ _`, smaller / larger font
   - Fixed actions: **Compose text**, **Paste**, **Select text**
-  - Toolbar buttons never take focus, so tapping a key does not close the soft keyboard
-- Composer (`data-testid="terminal-composer"`): native multi-line text field (autocorrect, dictation, swipe typing, long-press paste; 16px so iOS does not zoom) with **Send** (paste + Enter), **Insert without Enter**, **Close composer**; Ctrl/Cmd+Enter sends, Escape closes
-- Text view (`data-testid="terminal-text-view"`): the window's text with 3000 lines of scrollback as natively selectable text (OS selection handles / copy menu), Copy (selection or everything), Reload, Close (Escape); falls back to the visible screen when the capture fails
-- Touch gestures on the terminal: swipe to scroll (with momentum; scrollback through tmux), long-press to select the word under the finger and drag to extend → floating **Copy / Select all / More… / ×** actions (`data-testid="terminal-selection-actions"`), two-finger pinch to change the font size, tap to focus (opens the soft keyboard) or open a link
-- No iOS zoom-on-focus (16px terminal inputs), no pull-to-refresh / overscroll bounce
+  - Toolbar buttons never take focus
+- Composer (`data-testid="terminal-composer"`): native multi-line text field with **Send** (paste + Enter), **Insert without Enter**, **Close composer**; Ctrl/Cmd+Enter sends, Escape closes
+- Text view (`data-testid="terminal-text-view"`): the window's text with 3000 lines of scrollback as natively selectable text, Copy, Reload, Close (Escape); falls back to the visible screen when the capture fails
+- Touch gestures: swipe to scroll (momentum; scrollback through tmux), long-press to select a word and drag to extend → floating **Copy / Select all / More… / ×** actions (`data-testid="terminal-selection-actions"`), two-finger pinch for the font size, tap to focus or open a link
+- No iOS zoom-on-focus, no pull-to-refresh / overscroll bounce
 
-### 17.2 Tmux Tab Bar (inner tab bar, 30px)
-- Per-window tab: name (max 120px, truncated) + close button (hidden for main window)
+### 17.2 Tmux Tab Bar (inner tab bar)
+- Per-window tab: name (max 120px, truncated) + close button (hidden for window 0)
 - Active tab: highlighted with accent bottom border
-- Click tab: switch window
-- Click active non-default tab: inline rename mode
-  - Enter: commit rename (sanitized: alphanumeric/underscore/hyphen only)
-  - Escape: cancel
-  - Blur: commit
-- Close tab: click X or middle-click (with confirm dialog)
-- Main ("shell") window: cannot be closed or renamed
-- New tab creation: text input for name (`aria-label` "New terminal tab name") + "+" button (`aria-label` "New terminal tab")
-  - Empty input uses auto-generated placeholder (shell-xxxx)
-  - Name collisions generate random name
-- Close buttons are labelled (`Close terminal <name>`)
-- Right edge: pane actions (touch keys toggle)
-- Larger targets on touch devices (38px bar, 32px tabs, 16px inputs)
-- Polls for external changes every 3 seconds
+- Click tab: switch window; click the active tab (not window 0): inline rename (Enter commits, Escape cancels, blur commits; sanitized to letters, digits, `_`, `-`)
+- Close tab: click X (`Close terminal <name>`) or middle-click → confirm "Close terminal '<name>'?" → **Close tab**
+- **Window 0** (named `main`, runs the init script) cannot be closed or renamed — in the UI and on the server (403); window 1 `init` exists when both the environment and the worker have an init script (§30.4)
+- New tab: name input (`aria-label` "New terminal tab name", placeholder `shell-xxxx`) + "+" button (`aria-label` "New terminal tab"); empty input uses the placeholder, collisions get a random name
+- Right edge: pane actions (touch keys toggle); larger targets on touch devices
+- Polls for external changes every 3 seconds (windows created by agents, the Rex gateway or other clients appear)
 
 ---
 
@@ -725,370 +728,318 @@ Every pane type supports **multiple simultaneous instances**. Clicking the Termi
 
 ### 18.1 Desktop (noVNC)
 - Starting state: large icon + spinner + "Desktop is starting..." text on the terminal background
-- Running state: a 30px header in the terminal bar colours with a green pulsing dot (no pulse with reduced motion) + "Desktop running" + an "Open in tab" button (external-link icon) over the full iframe
-- The iframe is titled "Desktop for this worker" and may go fullscreen (`allow` includes `fullscreen`, plus `allowfullscreen`)
-- "Open in tab" is hidden in an iOS home-screen app (the new tab would open in Safari, signed out)
-- Service status polled every 5 seconds while the tab is shown; a single failed status check no longer reloads the iframe — it is torn down only after 3 failures in a row or when the server reports the service stopped
+- Running state: a 30px header with a green pulsing dot (no pulse with reduced motion) + "Desktop running" + an "Open in tab" button over the full iframe
+- The iframe is titled "Desktop for this worker" and may go fullscreen
+- "Open in tab" is hidden in an iOS home-screen app
+- Service status polled every 5 seconds while the tab is shown; the iframe is torn down only after 3 failures in a row or when the server reports the service stopped
 
 ### 18.2 Editor (code-server)
-- Same pattern as Desktop
-- "Editor is starting..." → "Editor running" + iframe (titled "Editor for this worker")
-- "Open in tab" opens in new browser tab
-- Clipboard permissions (`clipboard-read; clipboard-write`) and fullscreen enabled on iframe
+- Same pattern as Desktop: "Editor is starting..." → "Editor running" + iframe (titled "Editor for this worker")
+- "Open in tab" opens in a new browser tab
+- Clipboard permissions (`clipboard-read; clipboard-write`) and fullscreen enabled on the iframe
+- The editor / desktop proxies check the session, worker ownership and (for WebSockets) the page origin; towards the worker they add its worker token (the in-worker service gate refuses requests without it, §30.2) and never forward the dashboard's credentials: session cookies (`agentor.*` / `better-auth.*`, also `__Secure-` / `__Host-`), `authorization`, `proxy-authorization`, `x-agentor-internal-auth` and a client-supplied `x-agentor-worker-token` are stripped from requests (other cookies stay), and `Set-Cookie` headers that would set a dashboard session cookie are dropped from responses
 
 ---
 
 ## 19. Apps Pane
 
 ### 19.1 Content
-- "Apps" heading; the pane uses the terminal theme surfaces (terminal background, bar-coloured cards) and less padding on phones
+- "Apps" heading; terminal theme surfaces; less padding on phones
 - Empty state: "No app types available"
 - Per app type: name, description, and either:
-  - **Multi-instance** (chromium, socks5): "+ New Instance" button (soft style; always shown, up to `maxInstances`).
-  - **Singleton** (vscode, ssh): "Start" button (soft style, play icon) shown only when no instance is running; hidden once one exists (Stop lives on the row).
+  - **Multi-instance** (chromium, socks5): "+ New Instance" button (up to `maxInstances`)
+  - **Singleton** (vscode, ssh): "Start" button shown only when no instance is running
 - A failed start (other than 409 "already running") shows the error toast "Could not start app"
 - Status dots are named by their status (`role="img"`); Stop buttons are larger on touch screens
-- Empty-state label per app type: "No running instances" (multi-instance) or "Not running" (singleton).
-- Per instance (chromium/socks5): status dot (green/gray), instance ID (monospace), port label with tooltip, "Stop" button.
-- Per instance (vscode — `VsCodeAppRow`): status dot (green=running, amber=auth_required), instance ID `vscode`, status label (`Stopped` / `Waiting for GitHub authentication` / `Connected as <machineName>`), "Stop" button. In `auth_required` the row also shows the clickable `https://github.com/login/device` URL plus the monospace device code with a copy button ("Copy code <code>"). The status label truncates (full text on hover). In `running` the row shows an instruction to install **Remote - Tunnels** in a local VS Code and connect to the machine name.
-- Per instance (ssh — `SshAppRow`): status dot, instance ID `ssh`, port label `:22 → host :<externalPort>`, "Stop" button. When running with a public key configured the row shows the SSH command `ssh agent@<host> -p <externalPort>` (selected entirely on tap) with a copy-to-clipboard button ("Copy SSH command"). When the user's `sshPublicKey` is empty the row shows an amber warning pointing to **Account → SSH Access**.
-
-- Copy buttons work on plain-http LAN origins too (clipboard fallback): the icon turns into a check mark for 1.5s, or the toast "Copy failed — select the text and copy it manually" appears
+- Empty-state label per app type: "No running instances" (multi-instance) or "Not running" (singleton)
+- Per instance (chromium/socks5): status dot, instance ID (monospace), port label with tooltip, "Stop"
+- Per instance (vscode — `VsCodeAppRow`): status dot (green=running, amber=auth_required), instance ID `vscode`, status label (`Stopped` / `Waiting for GitHub authentication` / `Connected as <machineName>`), "Stop". In `auth_required` the row shows the `https://github.com/login/device` URL plus the device code with a copy button ("Copy code <code>"); in `running` an instruction to connect with **Remote - Tunnels**
+- Per instance (ssh — `SshAppRow`): status dot, instance ID `ssh`, port label `:22 → host :<externalPort>`, "Stop". When running with a public key configured the row shows `ssh agent@<host> -p <externalPort>` (selected on tap) with "Copy SSH command". When the user's inbound public key is empty the row shows an amber warning "Public key not configured — add one in Account → SSH (Your public key) so sshd will accept logins."
+- Copy buttons work on plain-http LAN origins too: a check mark for 1.5s, or the toast "Copy failed — select the text and copy it manually"
 
 ### 19.2 App Types
 - **Chromium** — CDP, ports 9222–9322, `maxInstances: 10`
 - **SOCKS5 proxy** — microsocks, ports 1080–1180, `maxInstances: 10`
-- **VS Code Tunnel** — singleton (`maxInstances: 1`), no container port, launches `code tunnel --accept-server-license-terms --name <userId-prefixed-name>`. Auth persists per worker in the agent-data volume (`~/.vscode` symlinked to `.agent-data/.vscode`) — survives restarts, rebuilds, archive/unarchive.
-- **SSH Server** — singleton, OpenSSH on fixed internal port `22`, `PubkeyAuthentication yes` + `PasswordAuthentication no` + `StrictModes no`. Only the `agent` user is allowed. `authorized_keys` is bind-mounted read-only from `<DATA_DIR>/users/<userId>/ssh/authorized_keys` (the per-user key saved in **Account → SSH Access**).
+- Chromium's CDP port and microsocks listen on `0.0.0.0` without authentication (port mappings target the worker's address), so other workers on the shared Docker network can reach them — a documented residual risk (docs/apps.md), unlike code-server / noVNC, which sit behind the token gate
+- **VS Code Tunnel** — singleton, no container port, launches `code tunnel --accept-server-license-terms --name <userId-prefixed-name>`. Auth persists per worker in the agent-data volume (`~/.vscode`) — survives restarts, rebuilds, archive/unarchive.
+- **SSH Server** — singleton, OpenSSH on fixed internal port `22`, `PubkeyAuthentication yes` + `PasswordAuthentication no` + `StrictModes no`; only the `agent` user. `authorized_keys` is bind-mounted read-only from `<DATA_DIR>/users/<userId>/ssh/authorized_keys`. Each worker has its **own sshd host keys**, generated on first start and kept in the agent-data volume (`~/.agent-data/.agentor/ssh-host-keys`), so the host key stays the same across restarts and rebuilds (the image ships no shared host keys)
+- Logins over the SSH app get the full worker environment (same env vars as tmux and `docker exec` shells, §30.5)
+- App scripts live at `/opt/agentor/apps/<id>/manage.sh` (NDJSON `start` / `stop` / `list` contract)
 
 ### 19.3 SSH auto port mapping
-- Starting the SSH app creates a port mapping `type: external`, `internalPort: 22`, `externalPort` chosen from the unused ports in `[22000, 22999]`, stamped with `appType: 'ssh'`, `instanceId: 'ssh'`.
-- The chosen external port is applied with a strict Traefik reconcile; if it turns out to be occupied on the host (Traefik can't bind it), that candidate is dropped from the store and the **next free port is tried** (bounded retry), so the SSH app never persists an unbindable mapping.
-- If a mapping already exists for the same `(containerName, appType='ssh', instanceId='ssh')` it is reused — external port stays stable across stop/start, restart, archive/unarchive, and rebuild.
-- Stopping the SSH app does **not** remove the port mapping. Only permanent worker deletion does (via `cleanupWorkerMappings`).
-- Users can also delete the mapping manually from the Port Mappings panel.
+- Starting the SSH app creates a port mapping `type: external`, `internalPort: 22`, `externalPort` from the unused ports in `[22000, 22999]`, stamped with `appType: 'ssh'`, `instanceId: 'ssh'`
+- The port is applied with a strict Traefik reconcile; if it is occupied on the host, the candidate is dropped and the next free port is tried (bounded)
+- An existing mapping for `(containerName, appType='ssh', instanceId='ssh')` is reused — the external port stays stable across stop/start, restart, archive/unarchive and rebuild
+- Stopping the SSH app does **not** remove the port mapping; only permanent worker deletion (or a manual delete in the Mappings tab) does
 
 ---
 
 ## 20. Workspace Upload/Download
 
 ### 20.1 Upload Modal
-- Opens from upload icon button on container card
-- Title "Upload to Workspace" (names the dialog) + target path description; full-screen sheet with a sticky Upload / Cancel row on phones
-- FileDropZone: drag files/folders, click / tap to pick files (plain multi-file picker — works on phones), a separate "Choose a folder" button for folders, file list with remove/clear (§22)
-- Upload errors are announced (`role="alert"`)
+- Opens from the card's More actions → **Upload to workspace** (running workers)
+- Dialog named "Upload to Workspace" + target path description; full-screen sheet with a sticky row on phones; not dismissible while uploading
+- FileDropZone (§22) for files and folders
 - "Upload (N files)" button (disabled when empty, loading during upload)
-- Auto-closes on success
+- Upload progress (`data-testid="upload-progress"`): progress bar ("Upload progress") + "Uploading… N% (x of y)" (`role="status"`); the Cancel button reads **Cancel upload** and aborts it ("Upload cancelled.")
+- Upload errors are announced (`role="alert"`); auto-closes on success
 
 ### 20.2 Download
-- Download button on container card triggers .tar.gz download of /workspace
+- More actions → **Download workspace** (running workers) triggers a `.tar.gz` download of `/workspace`
 
 ---
 
 ## 21. Archived Workers
 
 ### 21.1 Section
-- "Archived (N)" header, collapsed by default
-- Collapsible with chevron toggle
-- Only visible when archived workers exist
-- Max height 192px, scrollable
+- At the bottom of the Workers tab, only when archived workers exist: a header button "Archived" (archive icon + count badge, `aria-expanded`, `aria-controls="archived-list"`), collapsed by default; the collapse state is persisted
+- Archived workers are listed newest-archived first
 
 ### 21.2 Archived Worker Card
-- Worker display name (truncated with tooltip)
-- "Archived [date]" text
-- "Unarchive" button (primary/blue)
-- "Delete" button (error/red)
-- Both buttons carry those names as `aria-label` and get larger touch targets; the date text has higher contrast
+- A `role="group"` named "Archived worker <name>" (muted surface)
+- Display name (truncated with tooltip), "Archived <date>" (`<time>` with the full timestamp as title) and the environment name (when it still exists)
+- **Unarchive** (primary soft) and **Delete** (red ghost) icon buttons with those accessible names and tooltips; larger touch targets; a "Working" spinner while busy
 
 ### 21.3 Interactions
-- Unarchive: recreates container from stored metadata, preserves workspace
-- Delete: permanently removes workspace + DinD volumes (with confirm dialog)
+- Unarchive: recreates the container from the stored settings (restores its old place in the worker order), preserves workspace, agent data and mappings
+- Delete: confirm "Delete <name> permanently?" → **Delete**; removes workspace + agent data + DinD volumes and mappings
 
 ---
 
 ## 22. File Drop Zone
 
 ### 22.1 Drop Zone
-- Dashed-border area with cloud-upload icon
-- "Drop files or folders here" + "or click to choose files" ("Tap to choose files" on touch devices)
-- Clicking / tapping the zone opens a plain multi-file picker (exactly one non-`webkitdirectory` file input)
-- A "Choose a folder" button below the zone opens the folder picker — only rendered where the browser supports `webkitdirectory`
-- Keyboard-operable: the zone is a `button` named "Choose files to upload" (Enter / Space, focus ring)
-- Blue highlight on dragover
-- Recursive folder processing via FileSystemEntry API (dropped folders)
+- Dashed-border area with cloud-upload icon; a `role="button"` (Enter / Space, focus ring) named "Choose files to upload" (upload) or "Choose an export bundle" (import, §28.2)
+- Title "Drop files or folders here" (upload) / "Drop an export bundle (.tar) here" (import) + "or click to choose files" ("Tap to choose files" on touch devices)
+- Clicking / tapping the zone opens a plain file picker (multi-file for upload, single `.tar` for import; the import input `data-testid="import-file"` is hidden inside the zone)
+- A "Choose a folder" button below the zone opens the folder picker — upload only, and only where the browser supports `webkitdirectory`
+- Blue highlight on dragover; recursive folder processing via the FileSystemEntry API (dropped folders)
+- Disabled while an upload / import runs
 
 ### 22.2 File List
 - Count + total size summary
-- "Clear all" link
-- Scrollable list (max 128px): filename + remove button (named "Remove <file>"; visible on hover, on keyboard focus and always on touch screens)
+- "Clear all" ("Clear" in single-file mode)
+- Scrollable list: filename + remove button (named "Remove <file>"; visible on hover, on keyboard focus and always on touch screens)
 
 ---
 
 ## 23. Log Pane
 
 ### 23.1 Opening
-- "Logs" button in System tab's Quick Links section opens the log pane
-- Opens as a split pane tab (type "logs"). Clicking the button again opens an additional independent Logs tab so multiple log panes can be viewed side-by-side. Each instance shares the underlying log stream but can be placed in its own pane group.
+- **Logs** in the System tab's Tools card (or the quick switcher, admins) opens a split pane tab (type "logs"); each click opens an additional independent Logs tab sharing the underlying log stream
 - Tab shows "Logs" label with scroll-text icon
 
 ### 23.2 Filter Bar
-- Source filter buttons: Orch, Worker, Traefik (toggle each source on/off)
-- Level filter buttons: DBG, INF, WRN, ERR (toggle each level on/off)
-- When no filters active, all entries shown (buttons appear inactive)
-- Active filter button shows accent border color; `aria-pressed="true"` marks the explicitly selected filters
-- Search input with 300ms debounce — filters entries by message substring (named "Search logs"; no autocorrect / autocapitalize / spellcheck)
-- Icon buttons are named "Auto-scroll to bottom" (`aria-pressed`) and "Clear all logs"
+- Source filter buttons: **Orchestrator**, **Worker**, **Traefik**, **Rex** (toggle each source on/off)
+- Level filter buttons: **Debug**, **Info**, **Warn**, **Error**
+- When no filters are active, all entries are shown
+- Active filter buttons show the accent / source colour; `aria-pressed="true"` marks explicitly selected filters
+- Search input "Search logs..." with 300ms debounce (`aria-label="Search logs"`; no autocorrect / autocapitalize / spellcheck)
+- Icon buttons "Auto-scroll to bottom" (`aria-pressed`) and "Clear all logs"
 - Filter buttons are at least 32px tall on touch screens; at pane widths of 640px or less the search field takes a full line
 
 ### 23.3 Log Entries
 - Each entry shows: timestamp (HH:MM:SS.mmm) + level badge + source badge + source ID (for container logs) + message
 - Long messages wrap (no ellipsis, no horizontal overflow); at pane widths of 640px or less each row wraps with the message on its own line and the source ID capped at 40%
-- Level badges color-coded: debug (gray), info (blue), warn (amber), error (red)
-- Source badges color-coded: orchestrator (purple), worker (green), traefik (orange)
-- Badge and row colours have light-theme and dark-theme variants (readable in both modes)
+- Level badges: debug (gray), info (blue), warn (amber), error (red)
+- Source badges: orchestrator (purple), worker (green), traefik (orange), rex (pink)
+- Badge and row colours have light-theme and dark-theme variants; all chrome text and badges are 12px
 - Source ID shows display name or container name (hidden for orchestrator entries)
-- Error-level entries: red text
-- Warn-level entries: amber text
-- Hover highlights entry row
-- Empty state: "No log entries" / "No log entries matching filters"
+- Error-level entries: red text; warn-level entries: amber text
+- Empty state: "No log entries." / "No log entries matching filters."
 
 ### 23.4 Auto-scroll
-- Auto-scrolls to bottom when new entries arrive (driven by an explicit live tick from the WebSocket — pagination prepends never trigger an unwanted jump to the bottom)
-- Manual scroll up disables auto-scroll
-- Scrolling back to bottom re-enables auto-scroll
-- Auto-scroll toggle button in filter bar
-- On first paint, the pane snaps to the bottom once entries arrive
+- Auto-scrolls to bottom when new entries arrive (driven by an explicit live tick — pagination prepends never jump to the bottom)
+- Manual scroll up disables auto-scroll; scrolling back to the bottom re-enables it; toggle button in the filter bar
+- On first paint the pane snaps to the bottom once entries arrive
 
 ### 23.5 Lazy load (scroll-up history)
-- The full log history is browsable by scrolling up — the viewport is not capped at the initial page
-- When the user scrolls within ~80px of the top, the next older page is fetched via `GET /api/logs?until=<oldest visible timestamp>&limit=500`
-- The fetch is debounced via a `loadingMore` flag so concurrent triggers do not stack
-- After the older entries are prepended, scroll position is anchored to the same content (the user does not jump) by adjusting `scrollTop` by `scrollHeight` delta
-- A spinner ("Loading older entries…") shows at the top of the pane while a page is in flight
-- A dashed "Beginning of logs" marker is shown when no further history exists
-- Filters are applied both server-side (so paginated fetches only return matching entries) and client-side (so live WebSocket entries are gated immediately). Changing filters refetches the most recent matching page from scratch.
+- Scrolling within ~80px of the top fetches the next older page via `GET /api/logs?until=<oldest visible timestamp>&limit=500`, debounced by a `loadingMore` flag
+- Scroll position stays anchored to the same content after prepending
+- Spinner "Loading older entries…" while a page loads; dashed "Beginning of logs" marker when no further history exists
+- Filters apply server-side (paginated fetches) and client-side (live entries); changing filters refetches the most recent matching page
 
 ### 23.6 Actions
-- Clear button: clears all log files (with confirmation dialog)
-- Status bar: green/red connection dot + "Connected"/"Disconnected" text (`role="status"`) + entry count
+- Clear: confirm "Clear all logs?" → **Clear logs** (deletes all log files)
+- Status bar: green/red connection dot + "Connected"/"Disconnected" (`role="status"`) + entry count
 
 ### 23.7 Live Streaming
-- WebSocket connection to `/ws/logs` for real-time log entries; bursts are rendered once per animation frame
+- WebSocket `/ws/logs` (admin-only, origin-checked) for real-time entries; bursts render once per animation frame
 - Auto-reconnect on disconnect (3s delay)
-- The socket is open only while at least one Logs pane is mounted — closing the last Logs tab disconnects it (entries are kept) — and closes after the page has been hidden for 60s; showing the page again refetches history and reconnects
-- History loaded from REST API on mount (500 most recent entries); all open Logs tabs share one filtered list and one history fetch per filter change
-- Client-side soft cap of 50,000 entries — older entries are evicted only while the user is at the bottom (auto-scroll on); when scrolled into history, eviction is paused so the viewport never collapses under the user. Evicted entries are recoverable via scroll-up since they are still on disk.
+- The socket is open only while at least one Logs pane is mounted and closes after the page has been hidden for 60s; showing the page again refetches history and reconnects
+- History loaded from the REST API on mount (500 most recent entries); all Logs tabs share one filtered list
+- Client-side soft cap of 50,000 entries — evicted only while auto-scroll is on
 
 ---
 
 ## 24. API Endpoints (Server-Side Features)
 
+### 24.0 Unknown API paths
+- Any `/api/**` path that no route serves answers **404 with a JSON error body** instead of the dashboard's HTML page with status 200 (so API clients, MCP probes and the platform proxy see a real "not found")
+- Unknown paths below `/api/worker-self/` answer 404 JSON as well (`workerSelfNotFound`, §31.3)
+
 ### 24.1 Health
 - `GET /api/health` — returns `{ status: 'ok', containers: N }`
 
 ### 24.2 Containers
-- Every `ContainerInfo` carries the standard base-resource fields: `id` (immutable worker UUID v4), `createdAt`, `updatedAt`, plus `userId` (owner). Identity fields: `id` is the stable worker identity; `containerId` is the Docker container id (changes on every rebuild/unarchive); `containerName = agentor-worker-<id>`; `imageName` (+ `imageId`); `.displayName` is the editable label and is always populated. There is NO `name` field.
-- On orchestrator startup, running workers are synced only after the worker store has loaded, so each keeps its owner (`userId`) from the first request on — worker-self calls right after a restart (e.g. an agent creating a domain mapping) are attributed to the right user.
-- **Normalized — references, not copies.** `ContainerInfo`/`WorkerRecord` store ONLY the worker's own settings (`displayName`, `repos`, `mounts`, `initScript`) plus foreign keys: `userId` (owner) and `environmentId` (assigned environment). They do NOT carry the environment's config (`environmentName`, `cpuLimit`, `memoryLimit`, `networkMode`, `dockerEnabled`, `allowedDomains`, `includePackageManagerDomains`, `setupScript`, `envVars`, `exposeApis`, `capabilityNames`, `instructionNames`) nor the git identity (`gitName`, `gitEmail`) — those are resolved live from the `EnvironmentStore` / the owning user at build time. The create/list/PATCH/rebuild/unarchive responses for a worker therefore expose none of those fields (they are `undefined`). Resource limits (`cpuLimit`/`memoryLimit`) are an environment property — `POST /api/containers` no longer accepts them, and there is no per-worker override.
-- **Persisted record vs runtime view.** The *persisted* `WorkerRecord` (workers.json) additionally omits everything the Docker API can re-discover: `containerId`, `containerName`, `imageName`, and `imageId` are NOT stored on disk. They are resolved at runtime in `ContainerManager.sync()` by matching the `agentor.id` label (and the container name is just recomputed as `agentor-worker-<id>`), then merged onto the *runtime* `ContainerInfo` that the API returns. So `GET /api/containers` items carry those four fields, but a `GET /api/archived` item (the raw stored record) does not.
-- `GET /api/containers` — list all workers. Each `ContainerInfo.id` is the immutable worker UUID; `.containerId` is the current Docker container id; `.imageName` is the image reference; `.displayName` is always populated.
-- `POST /api/containers` — create worker. Body NO LONGER accepts `id` (or `name`). Accepts optional `displayName` (string, trimmed, ≤100 chars else HTTP 400) plus environmentId, initScript, repos, mounts. The orchestrator mints the UUID `id` itself; the response `ContainerInfo.id` is that UUID, `.containerId`/`.containerName`/`.imageName` are populated, and `.displayName` is always populated (defaults to an adjective-animal slug when omitted). **Host bind-mount `source`/`target` are validated** (on both create and PATCH): a value containing `:` (Docker mount-option injection), the Docker socket (`/var/run/docker.sock`), or the orchestrator data dir is rejected with 400. **Repos are validated** (on both create and PATCH): an array of `{ provider?, url?, branch? }` strings; a missing `provider` defaults to `github`; an unknown provider id → 400 `Unknown git provider "<id>" (available: …)`.
-- `PATCH /api/containers/:id` — update editable worker settings WITHOUT recreating the container (`:id` is the worker UUID). Body is a partial `{ displayName?, environmentId?, initScript?, repos?, mounts? }` — only the present keys change. Returns the updated `ContainerInfo`. The internal identity (`id`, `containerName`, volumes, mappings) is always unchanged; `updatedAt` is bumped.
-  - **`displayName` applies immediately (no rebuild needed)** — applied to the running worker immediately. Backward compatible with the old rename: `PATCH { displayName }` works exactly as before.
-  - **`environmentId`, `initScript`, `repos`, `mounts` are rebuild-requiring** — the new value is stored (for `environmentId`, only the FK is stored, after validating it exists in the EnvironmentStore) and the worker is flagged `pendingRebuild: true` in the response and the container list. The running container is NOT changed until the next `POST /api/containers/:id/rebuild`, which re-resolves the environment config + git identity live from the stored FKs and clears the flag.
-  - Validation: empty/whitespace-only `displayName` → 400; `displayName` >100 chars → 400; non-existent `environmentId` → 400; malformed `repos`/`mounts` → 400; unknown worker id → 404; a regular user editing another user's worker → 403 (ownership via `requireContainerAccess`).
-  - `ContainerInfo.pendingRebuild` is `true` while rebuild-requiring edits are unapplied; a restart does NOT clear it (a restart reuses the baked env), only create/rebuild/unarchive do.
-- `GET /api/containers/generate-name` — returns `{ displayName: "<friendly slug>" }`, a display-name SUGGESTION (the field is `displayName`, not `name`). The slug matches `/^[a-z]+-[a-z]+$/` (adjective-animal), with a rare fallback of `worker-<6 lowercase alnum>`.
-- `POST /api/containers/:id/stop` — stop worker
-- `POST /api/containers/:id/restart` — restart worker
-- `DELETE /api/containers/:id` — remove worker (cleans up port/domain mappings, volumes, store)
-- `POST /api/containers/:id/rebuild` — rebuild worker (destroys and recreates with latest image, preserves workspace, agents, and DinD volumes plus metadata including host bind **mounts** — equivalent to archive + unarchive). Applies any `pendingRebuild` settings edits (environment, repos, mounts, init script) and clears the flag.
-- `POST /api/containers/:id/archive` — archive (port/domain mappings are preserved and reattach to the new container on unarchive via the stable `containerName`)
-- Port and domain mappings survive stop/restart, archive/unarchive, and rebuild — they are keyed by the globally unique `containerName` which is stable across the worker's whole lifecycle. Traefik routes to the container by DNS name, so lookups pick up the new container after rebuild/unarchive without any mapping changes. Mappings are only removed on permanent delete (`DELETE /api/containers/:id` or `DELETE /api/archived/:id`).
-- `GET /api/containers/:id/logs` — logs with optional ?tail=N (default 200, max 10000)
-- `GET /api/containers/:id/workspace` — download workspace .tar.gz; optional `?path=` downloads a file or sub-directory (relative to, or absolute inside, `/workspace`; filename `<displayName>-<basename>.tar.gz`). Paths escaping `/workspace` → 400, missing paths → 404. An abandoned download (client disconnects) ends Docker's archive stream, so the worker is not left locked
-- `POST /api/containers/:id/workspace` — upload files: multipart (each part's filename is its path under `/workspace`) or JSON `{ files: [{ path, content, encoding: 'utf8' | 'base64' }] }` (used by MCP). Paths are relative to, or absolute inside, `/workspace`; parent directories are created, files are owned by `agent`; `..` segments or paths outside the workspace → 400
-- `POST /api/containers/:id/exec` — run a bash command as the `agent` user (agent CLIs on PATH): body `{ command, cwd?, timeoutSeconds? }` (default cwd `/workspace`, timeout 60 s, max 600 s) → `{ exitCode, stdout, stderr, truncated, timedOut, durationMs }`; stdout/stderr capped at 1 MiB each. 400 on invalid body, 404 unknown worker, 403 other user's worker, 409 when not running
-- `GET /api/containers/:id/desktop/screenshot` — PNG (`image/png`, 1920x1080) of the worker's virtual display (maim). 409 when not running
-- `POST /api/containers/:id/desktop/input` — one mouse / keyboard action on the virtual display (xdotool): `{ action, x?, y?, toX?, toY?, text?, keys?, direction?, amount? }` with actions `click` / `double_click` / `right_click` / `middle_click` (at x,y or the current pointer), `move`, `drag` (x,y → toX,toY), `scroll` (direction up/down/left/right, amount 1–50, default 3), `type` (text), `key` (xdotool key names, e.g. `ctrl+l Return`). Field validation → 400
-- `GET /api/containers/:id/metrics` — single worker's live resource metrics (zeroed snapshot when not running / not yet sampled). Ownership-checked (`requireContainerAccess`): 401 unauth, 403 cross-user, 404 unknown id.
-- `GET /api/containers/:id/export` — stream a worker export bundle (`.tar`). `?includeRootfs=` (default `true`) toggles the `docker export` filesystem snapshot. 401/403/404 as above; the worker must be running or stopped. See §28.
-- `POST /api/containers/import` — restore a worker from an export bundle (raw `.tar` request body, `Content-Type: application/x-tar`). `?displayName=` overrides the restored label. Returns 201 + the new `ContainerInfo` (fresh UUID id). 400 on an invalid bundle, 401 unauth. See §28.
-- `GET /api/containers/:id/desktop/status` — desktop service status
-- `GET /api/containers/:id/editor/status` — editor service status
-- VS Code tunnel and SSH are managed through the generic apps endpoints below (`appType='vscode'` / `appType='ssh'`); no dedicated routes exist for them.
+- Every `ContainerInfo` carries the standard base-resource fields: `id` (immutable worker UUID v4), `createdAt`, `updatedAt`, plus `userId` (owner). `containerId` is the Docker container id (changes on every rebuild/unarchive); `containerName = agentor-worker-<id>`; `imageName` (+ `imageId`); `displayName` is the editable label and is always populated. There is NO `name` field.
+- Worker settings fields: `environmentId`, `repos`, `mounts`, `setupScript`, `initScript`, `sshKeyIds`, `gitSigningKeyId`, `sortOrder`, `pendingRebuild`, optional `importedImage`
+- **Normalized — references, not copies.** Workers store ONLY their own settings plus foreign keys (`userId`, `environmentId`). The environment's config (limits, network, Docker, env vars, scripts, exposed APIs, platform access, git providers) and the git identity (name/email) are resolved live at build time and never exposed on the worker (those fields are `undefined` in every response). There is no per-worker resource-limit override.
+- **Persisted record vs runtime view.** The persisted `WorkerRecord` omits everything Docker can re-discover (`containerId`, `containerName`, `imageName`, `imageId`); those are merged onto the runtime `ContainerInfo` returned by `GET /api/containers`, but not onto `GET /api/archived` items.
+- On orchestrator startup, running workers are synced only after the worker store has loaded, so each keeps its owner from the first request on; workers without a `sortOrder` are appended once, by creation time; `<DATA_DIR>/tmp` (export / import scratch space) is emptied
+- What each container was **built** with (environment id, repos, mounts — the baked `ENVIRONMENT` / `WORKER` JSON) is recorded at creation and read back with `docker inspect` after a restart; it decides `pendingRebuild` and which environment applies to the worker (§24.7)
+- A container removed outside Agentor (e.g. `docker container prune`) leaves the worker listed as `error` with no container (instead of dropping out of the lists); remove / archive treat the missing container as already gone and a rebuild recreates it; a container without an `agentor.id` label falls back to its Docker id
+- `GET /api/containers` — the caller's active workers (admins: everyone's) **ordered by `sortOrder`** (then creation time)
+- `PUT /api/containers/order` (`reorderContainers`) — body `{ ids: string[] }` (active worker ids in the desired order). `sortOrder` is **one global number space**: the current positions of exactly the listed workers are sorted and handed out again in the requested order, so they trade places while every unlisted worker (another user's, or one the caller did not list) keeps its position — a single id moves nothing, so clients send the list they show. A user's list and an admin's merged list stay consistent; admins may include any user's workers; another user's id → 403, unknown / archived / duplicate id or bad body → 400, missing Origin → 403 (CSRF); returns the caller's list (admins: all) in the new order
+- `POST /api/containers` — create a worker. Body: optional `displayName` (trimmed, ≤100 chars else 400), `environmentId` (the default or one of the caller's own — another user's → 403, unknown → 400), `repos`, `mounts`, `setupScript`, `initScript` (each ≤ 64 KiB), `sshKeyIds` (keys of the caller — unknown → 400), `gitSigningKeyId` (one of `sshKeyIds` or null). No `id` / `name` / `cpuLimit` / `memoryLimit`. Returns 201 once the container runs (boot continues inside: clone, setup scripts, init); new workers get the global max `sortOrder` + 1. Callers **inside a worker** (platform proxy / worker MCP) cannot set `mounts` or `sshKeyIds` (403; empty values are ignored). **Host bind mounts**: non-admins → 403 unless `ALLOW_USER_HOST_MOUNTS=true`; paths are normalized and must be absolute, without `..` segments, `:` or control characters, target not `/`, and the source must not be, contain or lie under the Docker / containerd socket or state, `/proc`, `/sys`, `/dev` or the orchestrator data directory (also by host path) → 400; stored normalized. Repos: `{ provider?, url?, branch? }` strings, missing provider = `github`, unknown provider → 400 `Unknown git provider "<id>" (available: …)`. No container is created when validation fails.
+- Containers are created **stopped**, registered, then started — so the worker-self API recognises the worker from its very first boot call; a failed start removes the container again (create, rebuild, unarchive, import)
+- `PATCH /api/containers/:id` (`updateContainerSettings`) — partial `{ displayName?, environmentId?, setupScript?, initScript?, repos?, mounts?, sshKeyIds?, gitSigningKeyId? }`, only present keys change, never recreates the container, returns the updated `ContainerInfo` (`updatedAt` bumped):
+  - **Live**: `displayName`, `sshKeyIds`, `gitSigningKeyId` (running workers re-sync their keys via `docker exec … agentor ssh-keys sync`; failures are logged, not fatal). Detaching the signing key in `sshKeyIds` clears `gitSigningKeyId`.
+  - **Next start**: `setupScript`, `initScript` — no `pendingRebuild`
+  - **Rebuild**: `environmentId` (the default or one of the **worker owner's** — also for admins), `repos` (a replacement list), `mounts` → `pendingRebuild: true` while they differ from what the container was built with (sending the built value back clears it); until the rebuild the worker keeps its built environment (platform access, exposed APIs, scripts)
+  - Validation: empty / >100-char `displayName` → 400; unknown environment / malformed repos / mounts / unknown SSH key / signing key not attached → 400; an environment the owner may not use → 403; host mounts by a non-admin without `ALLOW_USER_HOST_MOUNTS` → 403 (sending the current list back unchanged or removing entries is allowed); another user's worker → 403; unknown worker → 404; callers inside a worker changing mounts / SSH keys → 403
+  - `pendingRebuild` survives a restart; create / rebuild / unarchive clear it (settings saved while a rebuild runs are kept and keep it set when the new container was built without them)
+- `GET /api/containers/generate-name` — `{ displayName: "<adjective-animal>" }` (rare fallback `worker-<6 alnum>`)
+- `POST /api/containers/:id/stop` / `restart` — the restart route also starts a stopped worker; stop is idempotent (200 for an already stopped container). Status is written on the live entry, so a concurrent list poll cannot reset it, and a just-started worker never stays `creating`
+- `DELETE /api/containers/:id` — remove worker (mappings, volumes, store entry, its imported images, its Rex session)
+- `POST /api/containers/:id/rebuild` (`rebuildContainer`) — destroys and recreates the container with the current worker image and environment (preserves workspace, agent data, DinD data, mappings and metadata incl. mounts), applies pending edits and clears `pendingRebuild`. The image is pulled and the environment resolved **before** the old container is removed. `?async=true` (or body `{ async: true }`) answers **202** at once and rebuilds in the background. A rebuild already in progress → **409**. If the new container cannot be created the worker stays listed with **`status: 'error'` and an empty `containerId`** (stop / restart / tmux calls then answer 409; rebuild again, archive or delete it). The rebuild works from one snapshot of the settings and re-reads the live entry after each slow step: settings saved during the rebuild are kept. An imported worker falls back to the standard image only when its per-worker images are gone; any other image failure aborts the rebuild with the old container intact. A deleted environment → the default environment (logged)
+- `POST /api/containers/:id/archive` — archive (mappings preserved, reattach on unarchive)
+- `GET /api/containers/:id/logs` — logs with optional `?tail=N` (default 200, max 10000)
+- `GET /api/containers/:id/workspace` — download `/workspace` as `.tar.gz`; optional `?path=` (file or sub-directory; filename `<displayName>-<basename>.tar.gz`); escaping `/workspace` → 400, missing → 404; an abandoned download ends Docker's archive stream
+- `POST /api/containers/:id/workspace` — multipart or JSON `{ files: [{ path, content, encoding: 'utf8' | 'base64' }] }`; paths inside `/workspace`, parent dirs created, files owned by `agent`; traversal → 400
+- `POST /api/containers/:id/exec` — bash as `agent` (agent CLIs on PATH, worker env loaded): `{ command, cwd?, timeoutSeconds? }` (default cwd `/workspace`, 60 s, max 600 s) → `{ exitCode, stdout, stderr, truncated, timedOut, durationMs }`; output capped at 1 MiB each; 400 / 404 / 403 / 409 (not running)
+- `GET /api/containers/:id/desktop/screenshot` — PNG of the virtual display (maim); 409 when not running
+- `POST /api/containers/:id/desktop/input` — `{ action, x?, y?, toX?, toY?, text?, keys?, direction?, amount? }` with actions `click` / `double_click` / `right_click` / `middle_click` / `move` / `drag` / `scroll` / `type` / `key`; validation → 400
+- `GET /api/containers/:id/metrics` — single worker's live metrics (401 / 403 / 404)
+- `GET /api/containers/:id/export` and `POST /api/containers/import` — §28
+- `GET /api/containers/:id/desktop/status`, `/editor/status` — service status
+- Worker containers get the env vars `ENVIRONMENT`, `WORKER` (JSON, incl. `mounts`), `WORKER_ID`, `ORCHESTRATOR_URL`, `WORKER_CONTAINER_NAME`, `AGENTOR_WORKER_TOKEN` (new at every container creation, §31.3) plus the owner's account env vars — no `CAPABILITIES` / `INSTRUCTIONS` — and a `tmpfs` at `/run/agentor` (memory-only secrets such as attached SSH keys; never part of `docker export`). If the baked JSON would exceed 120 KiB it is baked without the scripts (the worker fetches them live anyway) and a warning is logged
+- VS Code tunnel and SSH are managed through the generic apps endpoints (§24.4)
 
-### 24.3 Tmux Panes
-- `GET /api/containers/:id/panes` — list tmux windows
-- `POST /api/containers/:id/panes` — create window (optional name, auto-generated "shell-xxxx")
-- `PUT /api/containers/:id/panes/:windowIndex` — rename window (name validation: alphanumeric/underscore/hyphen)
-- `DELETE /api/containers/:id/panes/:windowIndex` — kill window (window 0 protected: 403)
-- `POST /api/containers/:id/panes/:windowIndex/keys` — type into a window like a user at the keyboard: `{ keys?: string[], text?: string, enter?: boolean }` applied in order keys (tmux key names, e.g. `C-c`, `Up`) → literal text → Enter (short pause before Enter so TUIs don't treat it as part of a paste). Unknown window → 404; invalid body → 400
-- `GET /api/containers/:id/panes/:windowIndex/capture?history=N` — the window's visible screen as plain text (`{ content }`), plus N lines of scrollback (0–10000). Unknown window → 404
+### 24.3 Tmux Windows
+- The worker's tmux session is `main`; `TmuxWindow` = `{ id: '@N', index, name, active }` — `id` is stable while the window exists, `index` is reused by tmux after a window closes
+- `GET /api/containers/:id/panes` — list windows (empty while booting)
+- `POST /api/containers/:id/panes` — create a window (shell in `/workspace`; optional name, default `shell-xxxx`) → 201 with the new window incl. its `id`; right after a worker started it waits (up to 20s) for the tmux session, then 409 "terminal session is not ready yet"
+- `PUT /api/containers/:id/panes/:windowIndex` — rename (letters, digits, `-`, `_`); **window 0 → 403**
+- `DELETE /api/containers/:id/panes/:windowIndex` — close; **window 0 → 403**; unknown window → 404; strict index parsing
+- `POST /api/containers/:id/panes/:windowIndex/keys` — `{ keys?, text?, enter? }` applied in order keys → text → Enter (short pause before Enter); a window in copy mode (scrolled back) leaves it first, so the keys reach the program; unknown window → 404; invalid body → 400
+- `GET /api/containers/:id/panes/:windowIndex/capture?history=N` — visible screen + N lines of scrollback (0–10000) as `{ content }`
+- Window changes notify the Rex gateway sync (§33.3)
 
 ### 24.4 Apps
-- `GET /api/containers/:id/apps` — list all app instances. Each entry carries `{ id, appType, port, status }` plus optional `externalPort` (ssh) / `machineName` (vscode) / `authUrl` (vscode) / `authCode` (vscode). `status` is `'running' | 'stopped' | 'auth_required'`.
+- `GET /api/containers/:id/apps` — all app instances `{ id, appType, port, status }` (+ `externalPort` for ssh, `machineName` / `authUrl` / `authCode` for vscode); `status` ∈ `running | stopped | auth_required`
 - `GET /api/containers/:id/apps/:appType` — list by type
-- `POST /api/containers/:id/apps/:appType` — start instance. Returns `{ id, port, externalPort? }`. Returns HTTP **409** when starting a singleton (`vscode` / `ssh`) that already has a running instance. For `vscode` the orchestrator passes the per-user tunnel name as an extra arg to `manage.sh start`; for `ssh` the orchestrator allocates an external port in `22000–22999` (reusing any existing mapping for `(containerName, appType='ssh', instanceId='ssh')`), writes it to the port-mapping store with `appType: 'ssh'`, `instanceId: 'ssh'`, and triggers a Traefik reconcile.
-- `DELETE /api/containers/:id/apps/:appType/:instanceId` — stop instance. Idempotent. Does **not** remove any auto-created port mapping (that only goes away on permanent worker delete or via an explicit `DELETE /api/port-mappings/:port`).
-- `GET /api/app-types` — list app type definitions. Each entry includes `{ id, displayName, description, ports, maxInstances, singleton }` plus optional `fixedInternalPort` and `autoPortMapping: { type, externalPortStart, externalPortEnd }` for apps that declare them (ssh).
+- `POST /api/containers/:id/apps/:appType` — start → `{ id, port, externalPort? }`; 409 for a running singleton; ssh allocates/reuses its external port mapping
+- `DELETE /api/containers/:id/apps/:appType/:instanceId` — stop (idempotent; keeps auto-created port mappings)
+- `GET /api/app-types` — definitions `{ id, displayName, description, ports, maxInstances, singleton, fixedInternalPort?, autoPortMapping? }`
 
 ### 24.5 Port Mappings
-- Every `PortMapping` carries the standard base-resource fields: `id` (UUID), `userId`, `createdAt`, `updatedAt` — plus `workerId`, `containerName`, `externalPort`, `internalPort`, `type`.
-- `GET /api/port-mappings` — list all
-- `POST /api/port-mappings` — create (externalPort, internalPort, type, workerId). `workerId` resolves against either the globally unique Docker `containerName` (worker-API shortcut via `$WORKER_CONTAINER_NAME`) or the worker's UUID `id`. Response `workerId` equals the owning worker's UUID (`container.id`) and `containerName` equals `container.containerName`.
-- `DELETE /api/port-mappings/:port` — remove
-- `GET /api/port-mapper/status` — counts by type
-- Validations: port range 1-65535, type localhost/external, worker must exist and be running, duplicate port 409
-- **Misconfig safety (no Traefik wedge)**: external **80/443 are rejected with 409** when domain routing/the dashboard is active (reserved for Traefik's web entrypoints). The mapping is applied with a **strict, transactional** Traefik reconcile — if the host port can't be bound (occupied by another container/process), Traefik rolls back to its last-good config (the dashboard is never left unreachable) and the just-persisted mapping is **rolled back out of the store**, returning 409. The same reserved-port + transactional-rollback path guards the worker-self port-mapping route and the SSH auto-port-mapping allocator (which retries the next free port on conflict). See `docs/networking.md` → **Reconcile Robustness**.
-- **External mode (`TRAEFIK_MODE=external`)**: for running behind a reverse proxy the orchestrator does not manage. Every apply only (re)writes `<DATA_DIR>/traefik-config.yml` — the same file-provider config managed mode feeds its own Traefik — for that proxy to consume; no Traefik container is ever started, there is no host-port pre-flight (the ports belong to the external proxy), and a leftover managed-mode `agentor-traefik` is removed. The Images panel and update checker leave Traefik out (`traefik: null`). The default, `managed`, keeps the bundled Traefik.
+- Every `PortMapping` carries `id`, `userId`, `createdAt`, `updatedAt`, `workerId`, `containerName`, `externalPort`, `internalPort`, `type` (+ `appType` / `instanceId` for app mappings)
+- `GET /api/port-mappings`, `POST /api/port-mappings` (`externalPort`, `internalPort`, `type`, `workerId` = UUID or containerName), `DELETE /api/port-mappings/:port`, `GET /api/port-mapper/status`
+- Validations: port range 1-65535, type localhost/external, worker must exist and run, duplicate port 409
+- **Misconfig safety**: external 80/443 rejected with 409 while domain routing / the dashboard is active; strict transactional Traefik reconcile — an unbindable host port rolls Traefik back to its last-good config and the mapping out of the store (409). Same for worker-self and the SSH allocator
+- **External mode (`TRAEFIK_MODE=external`)**: applies only (re)write `<DATA_DIR>/traefik/traefik-config.yml` (the external proxy mounts `<DATA_DIR>/traefik` at `/data`; the old `<DATA_DIR>/traefik-config.yml` is deleted at startup with a warning); no Traefik container, no host-port pre-flight, a leftover `agentor-traefik` is removed; the update checker reports `traefik: null`
+- The managed Traefik container mounts only `<DATA_DIR>/traefik/` (config + self-signed certs, read-only, at `/data`), never the whole data directory; self-signed certificates from `<DATA_DIR>/selfsigned-certs/` are moved there at startup, and a Traefik container with the old mount is recreated
 
 ### 24.6 Domain Mappings
-- Every `DomainMapping` carries the standard base-resource fields: `id` (UUID), `userId`, `createdAt`, `updatedAt` — plus `workerId`, `containerName`, and the routing fields.
-- `GET /api/domain-mappings` — list all
-- `POST /api/domain-mappings` — create (subdomain, baseDomain, path, protocol, wildcard, workerId, internalPort, basicAuth). `workerId` resolves against either the `containerName` or the worker's UUID `id`. Response `workerId` equals the owning worker's UUID (`container.id`) and `containerName` equals `container.containerName`.
-- `POST /api/domain-mappings/batch` — batch create (single Traefik reconcile). Accepts `wildcard` per item.
-- `DELETE /api/domain-mappings/:id` — remove (idempotent)
-- `GET /api/domain-mapper/status` — enabled flag, baseDomains list, baseDomainConfigs (domain + challengeType + optional dnsProvider), hasSelfSignedCa flag, dashboard URL
-- `GET /api/domain-mapper/ca-cert` — download self-signed CA certificate PEM (404 when no selfsigned domains)
-- Validations: protocol http/https/tcp, HTTPS/TCP require TLS, subdomain format, path format (must start with /), path not allowed for TCP, port range, duplicate 409 (subdomain+baseDomain+path+protocol), protocol conflict 409, wildcard rejected 400 when base domain uses HTTP-01 ACME (`challengeType === 'http'`)
-- **Misconfig safety**: domain mappings apply with a **strict, transactional** Traefik reconcile (single + batch, dashboard + worker-self). The first domain mapping/dashboard binds host 80/443; if those can't be bound, Traefik rolls back to its last-good config and the just-persisted mapping(s) are **rolled back out of the store**, returning 409 — so a bad mapping never wedges Traefik or takes the dashboard down. See `docs/networking.md` → **Reconcile Robustness**.
+- Every `DomainMapping` carries `id`, `userId`, `createdAt`, `updatedAt`, `workerId`, `containerName` and the routing fields
+- `GET /api/domain-mappings`, `POST /api/domain-mappings`, `POST /api/domain-mappings/batch` (single reconcile, `wildcard` per item), `DELETE /api/domain-mappings/:id` (idempotent), `GET /api/domain-mapper/status`, `GET /api/domain-mapper/ca-cert` (404 without selfsigned domains)
+- Validations: protocol http/https/tcp, HTTPS/TCP require TLS, subdomain format, path format (leading `/`, not for TCP), port range, duplicate 409, protocol conflict 409, wildcard rejected 400 for HTTP-01, the dashboard / public-URL host (exact or through a wildcard) 409 (§13.7)
+- **Misconfig safety**: strict, transactional reconcile with store rollback (409) like port mappings
 
 ### 24.7 Environments
-- `GET /api/environments` — list all
-- `POST /api/environments` — create
-- `GET /api/environments/:id` — get single
-- `PUT /api/environments/:id` — update
-- `DELETE /api/environments/:id` — delete
-- Built-in "default" environment: cannot edit/delete
-- `enabledGitProviderIds` (`null` = every provider incl. ones configured later — the default, also on the built-in default and on environments saved before the field existed; `[]` = none; or a list of provider ids, deduplicated): settable on create and update, left untouched by updates that omit it; anything but null / an array of strings → 400; an unknown provider id → 400 `Unknown git provider "<id>" (available: …)`
+- `Environment` = `{ id, name, builtIn, userId, createdAt, updatedAt, cpuLimit, memoryLimit, networkMode, allowedDomains, includePackageManagerDomains, dockerEnabled, envVars, setupScript, initScript, exposeApis, platformAccess, enabledGitProviderIds }` — `enabledCapabilityIds` / `enabledInstructionIds` are gone (stripped from stored files and old export bundles)
+- `GET /api/environments` — the default environment (`builtIn: true`, `userId: null`) + the caller's own (admins: everyone's)
+- `GET /api/environments/:id`
+- `POST /api/environments` — only `name` required; defaults: no limits, `full` network, Docker on for admins (off for regular users), all exposeApis true, `platformAccess: 'owner'`, every git provider (`null`), empty scripts / env vars → 201
+- **Docker-in-Docker** (privileged = root on the host): `dockerEnabled: true` on create or update → 403 (message names `ALLOW_USER_DOCKER`) unless the caller is an admin and the environment is the default or an admin's own, or the server sets `ALLOW_USER_DOCKER=true`. A regular user's environment is never built with Docker (also ones saved before the restriction), and responses show the effective value
+- `PUT /api/environments/:id` — only sent fields change, `exposeApis` merged onto the existing flags; the **default environment is editable (and renameable) by admins** — non-admins get **403 "Only admins can modify the default environment"**; another user's environment → 403
+- `DELETE /api/environments/:id` — the default → 400 "The built-in default environment cannot be deleted"; an environment active or archived workers use → **409** naming them; `?force=true` deletes it anyway, moves those workers to the default environment with `pendingRebuild` and returns `{ ok, reassignedWorkers }` (until their rebuild they keep the baked parts; the default's platform access and exposed APIs apply at once, its scripts at the next start)
+- `POST /api/environments/:id/reset` (`resetEnvironment`, admin-only, `x-admin-only`) — restores the default environment to the shipped values (keeps id and `createdAt`); non-built-in → 400 "Only the built-in default environment can be reset"; non-admin → 403
+- One parser validates POST and PUT (400 with a clear message): body must be an object; `name` non-empty, ≤100 chars (required on POST); `cpuLimit` a non-negative number; `memoryLimit` empty or a Docker size (`512m`, `4g`, `1.5gb`); `networkMode` ∈ `full | block | block-all | package-managers | custom`; `allowedDomains` an array of hostnames (optional `*.` prefix, ≤ 1000, deduplicated); booleans for `dockerEnabled` / `includePackageManagerDomains`; `envVars` a string ≤ 64 KiB whose `KEY=VALUE` lines must not set reserved names (orchestrator-provided variables such as `ORCHESTRATOR_URL` / `AGENTOR_WORKER_TOKEN`, or names the worker boot depends on: `PHASE_*`, `BASH_ENV`, `ENV`, `IFS`, `TMUX*`, internal `AGENTOR_*`; tunables like `AGENTOR_SETUP_TIMEOUT` are fine); `setupScript` / `initScript` strings ≤ 64 KiB; `exposeApis` an object of booleans with only known keys; `platformAccess` ∈ `none | self | owner`; `enabledGitProviderIds` null or an array of known provider ids (unknown → 400 `Unknown git provider "<id>" (available: …)`). `null` counts as "not sent" (except `enabledGitProviderIds`); unknown / read-only keys are ignored
+- The default environment is stored at `<DATA_DIR>/defaults/environments.json`, seeded **only when missing** (admin edits survive restarts); a corrupt file is moved to `*.corrupt-<timestamp>` and reseeded; exactly one built-in environment exists. Shipped default: `full` network, Docker on, all exposeApis, git providers `null`, empty scripts, `platformAccess: 'owner'`
+- Stored environments are normalized on load: missing `initScript` = `''`, exposeApis defaults merged, missing `platformAccess` = `self` when `enabledGitProviderIds` is `[]` or `networkMode` is `block` / `block-all` (an "untrusted code" environment) else `owner` (the worker applies the same rule to old baked payloads)
+- **When changes apply** — switching a worker's environment applies on its rebuild; editing an environment's platform access and exposed APIs applies immediately (enforced live by the worker-self API for the workers **running** it, §31.1); editing its scripts on the next start; resources, network, Docker, env vars and git providers on the next rebuild. Worker-self gates, `/settings` and `/info` use the environment the container was built with (the default when that one was deleted)
 
-### 24.8 Capabilities
-- `GET /api/capabilities` — list all
-- `POST /api/capabilities` — create custom
-- `GET /api/capabilities/:id` — get single
-- `PUT /api/capabilities/:id` — update custom
-- `DELETE /api/capabilities/:id` — delete custom
-- Built-in capabilities: port-mapping, domain-mapping, usage, tmux
+### 24.8 Capabilities — removed
+- `/api/capabilities/**` no longer exists (unknown path → 404, §24.0)
 
-### 24.9 Instructions
-- `GET /api/instructions` — list all
-- `POST /api/instructions` — create custom
-- `GET /api/instructions/:id` — get single
-- `PUT /api/instructions/:id` — update custom
-- `DELETE /api/instructions/:id` — delete custom
-- Built-in entry: platform-guide
+### 24.9 Instructions — removed
+- `/api/instructions/**` no longer exists
 
-### 24.10 Init Scripts
-- `GET /api/init-scripts` — list all
-- `POST /api/init-scripts` — create custom
-- `GET /api/init-scripts/:id` — get single
-- `PUT /api/init-scripts/:id` — update custom
-- `DELETE /api/init-scripts/:id` — delete custom
-- Built-in scripts: claude, codex, antigravity (`agy --dangerously-skip-permissions`)
+### 24.10 Init Scripts — removed
+- `/api/init-scripts/**` no longer exists
 
 ### 24.11 Archived Workers
-- `GET /api/archived` — list. Each entry is the raw persisted `WorkerRecord`: `id` is the worker UUID (the WorkerStore key), `displayName` is the editable label, `status` is `archived`, plus `createdAt`/`updatedAt`/`archivedAt` and the config (`environmentId`, `repos`, `mounts`, `initScript`). It deliberately does NOT include the Docker-derived `containerId`/`containerName`/`imageName`/`imageId` (those exist only on the live `ContainerInfo`, discovered at runtime).
-- `POST /api/archived/:id/unarchive` — restore. The `:id` segment is the worker UUID. Returns a `ContainerInfo` whose `.id` is that same UUID (stable across unarchive); `displayName` is preserved while `containerId` is the freshly created container's id. The worker is resolved globally by `id` (via `WorkerStore.findById`) and ownership-checked: an **admin may unarchive any user's** archived worker, a regular user only their own (else 403). There is no `?userId=` query (the legacy `[name]` route folder + admin query were removed).
-- `DELETE /api/archived/:id` — permanently delete (`:id` is the worker UUID). Same global-resolve + admin-or-owner ownership check as unarchive.
+- `GET /api/archived` — the raw persisted `WorkerRecord`s (`id`, `displayName`, `status: archived`, `createdAt` / `updatedAt` / `archivedAt`, `environmentId`, `repos`, `mounts`, `setupScript`, `initScript`, `sshKeyIds`, `gitSigningKeyId`, `sortOrder`), **sorted by `archivedAt` descending**, without Docker-derived fields
+- `POST /api/archived/:id/unarchive` — restore (same `id`, new `containerId`, `displayName` preserved, old order position restored, `pendingRebuild: false` persisted); admins may unarchive any user's worker, users only their own (403)
+- `DELETE /api/archived/:id` — permanently delete (same ownership check)
 
 ### 24.12 Updates
-- `GET /api/updates` — status for 4 images
-- `POST /api/updates/check` — trigger manual check
-- `POST /api/updates/apply` — pull + recreate (optional { images } body for per-image)
-- `POST /api/updates/prune` — prune dangling images
+- `GET /api/updates` — status for orchestrator / worker / traefik
+- `POST /api/updates/check`, `POST /api/updates/apply` (optional `{ images }`), `POST /api/updates/prune`
 
 ### 24.13 Usage
-- `GET /api/usage` — agent usage status (per-agent auth type, windows, timestamps)
-- `POST /api/usage/refresh` — trigger immediate refresh
+- `GET /api/usage`, `POST /api/usage/refresh` — per-user
 
 ### 24.13a Resource Metrics (per-worker, via the Docker API)
-- There are NO system/host metrics endpoints — host metrics are OS/runtime-dependent and were removed deliberately. Only per-worker metrics exist, all sourced from the Docker API.
-- `GET /api/worker-metrics` — `{ workers: WorkerMetrics[] }` for every running worker the caller owns (admins see all). A worker appears after the next ~3s sample tick. Auth-gated (401 unauth).
-- `POST /api/worker-metrics/refresh` — force an immediate re-sample (cpu/mem/net + disk) and return the same shape. Auth-gated.
-- `GET /api/containers/:id/metrics` — a single worker's `WorkerMetrics` (see §24.2). `WorkerMetrics` = `{ workerId, containerName, displayName, status, cpuUtilization (0-100 of host, from docker stats), memoryUsedBytes, memoryLimitBytes, memoryUtilization, diskUsedBytes (writable layer SizeRw + du of /workspace + agent data; 60s cadence), netRx/TxBytesPerSec, blkRead/WriteBytesPerSec, lastChecked, error? }`.
+- No host metrics endpoints
+- `GET /api/worker-metrics` — `{ workers: WorkerMetrics[] }` for the caller's running workers (admins: all); auth-gated
+- `POST /api/worker-metrics/refresh` — force a sample
+- `GET /api/containers/:id/metrics` — one worker (`WorkerMetrics` = `{ workerId, containerName, displayName, status, cpuUtilization, memoryUsedBytes, memoryLimitBytes, memoryUtilization, diskUsedBytes, netRx/TxBytesPerSec, blkRead/WriteBytesPerSec, lastChecked, error? }`)
 
 ### 24.14 Git providers (GitHub, gitlab.com, self-managed GitLab)
-- Providers: `github` and `gitlab` (gitlab.com) are built in; `GITLAB_INSTANCES=<name>=<url>,…` adds `gitlab-<name>` per self-managed server (URL may carry a relative URL root; malformed, duplicate or gitlab.com entries are skipped with a warning). Every route below takes the provider id and uses the **caller's** token from their env vars (`tokenEnvVar`). Unknown provider → 404 on every route; unauthenticated → 401.
-- `GET /api/git-providers/:providerId/repos` — `{ repos: [{ fullName, private, defaultBranch }], tokenConfigured, username, namespaces, error? }`. `namespaces` = GitHub orgs / GitLab groups (Developer+) the user can create repos in. No token → `tokenConfigured:false`, empty lists. A configured-but-failing token (bad/missing scopes/rate-limited/unreachable) → `tokenConfigured:true` **with** an `error` string (e.g. `GitLab (acme) API error (401): 401 Unauthorized`). GitLab: projects are listed with keyset pagination (offset pages time out on large self-managed instances), and every page is requested on the configured URL — only the query of a `Link` header (which self-managed instances may point at their external URL) or `X-Next-Page` is used; `internal` projects count as private, repos sorted by `fullName`.
-- `POST /api/git-providers/:providerId/repos` — create an empty repo `{ owner, name, private? }` → `{ repo }`. `owner` is the user's login or a namespace (GitLab group path such as `group/sub`). No token → 400; missing/blank owner or name → 400; provider validation errors (e.g. name taken) → 400 with the provider's message; unknown namespace → 404.
-- `GET /api/git-providers/:providerId/branches?repo=<fullName>` — `{ branches: [{ name }], defaultBranch }` (`.git` suffix tolerated). No token / missing `repo` / malformed path (GitHub needs `owner/repo`, GitLab ≥ 2 segments) → 400; unknown repo → 404.
-- Upstream errors: provider 401 or 5xx/unreachable → 502 (a rejected provider token is never reported as the caller's own 401), no response within 30s → 504 `<provider> did not respond within 30s`, 422 → 400, other statuses pass through. Responses are cached 60s per provider + token; a create invalidates the repo list.
+- Providers: `github` and `gitlab` built in; `GITLAB_INSTANCES=<name>=<url>,…` adds `gitlab-<name>` per self-managed server. Routes use the **caller's** token (`tokenEnvVar`); unknown provider → 404; unauthenticated → 401
+- `GET /api/git-providers/:providerId/repos` — `{ repos: [{ fullName, private, defaultBranch }], tokenConfigured, username, namespaces, error? }` (GitLab: keyset pagination on the configured URL, `internal` = private, sorted)
+- `POST /api/git-providers/:providerId/repos` — create `{ owner, name, private? }` → `{ repo }`; no token / bad body / provider validation → 400; unknown namespace → 404
+- `GET /api/git-providers/:providerId/branches?repo=<fullName>` — `{ branches, defaultBranch }`; 400 / 404 as appropriate
+- Upstream errors: provider 401 / 5xx / unreachable → 502, timeout (30s) → 504, 422 → 400; 60s response cache per provider + token
 
 ### 24.15 Configuration
-- `GET /api/settings` — orchestrator-wide settings (Docker, Worker Defaults, Git Providers (`GITLAB_INSTANCES` — `name=url` list or `none` — and `<providerId>.cloneDomains` per provider, never tokens), Domain Mapping, Network, Logging, Authentication, Init Scripts, App Types). The old `agent-auth` section is removed — agent API keys live per user under `/api/account/env-vars`.
-- `GET /api/worker-env-vars` — the system env vars the orchestrator injects into every worker (the complete set a worker actually receives): `ENVIRONMENT`, `CAPABILITIES`, `INSTRUCTIONS`, `WORKER` (structured JSON payloads), `ORCHESTRATOR_URL`, `WORKER_CONTAINER_NAME`, and the `EXPOSE_PORT_MAPPINGS` / `EXPOSE_DOMAIN_MAPPINGS` / `EXPOSE_USAGE` flags. Each entry is `{ name, description }`. Intentionally does NOT include orchestrator-wide settings (BETTER_AUTH_*, DASHBOARD_*, ACME_*, BASE_DOMAINS, LOG_*) — those are never passed to workers and are admin-only via `/api/settings` — nor per-user secrets (`GITHUB_TOKEN`, `*_API_KEY`), which live under `/api/account/env-vars`. (Replaces the former `/api/orchestrator-env-vars`, which mislabeled orchestrator config as worker env and leaked config-status to non-admins.)
-- `GET /api/git-providers` — provider list `[{ id, type ('github' | 'gitlab'), displayName, url, placeholder, tokenEnvVar, tokenConfigured }]` (GitHub, GitLab, then `GitLab (<name>)` per `GITLAB_INSTANCES` entry with `tokenEnvVar` `GITLAB_<NAME>_TOKEN`); `tokenConfigured` is the **current user's** status from their `UserEnvVars`
-- `GET /api/agent-api-domains` — firewall allowlist
-- `GET /api/package-manager-domains` — PM domain list
+- `GET /api/settings` — orchestrator-wide settings by section (§11.1), admin-only
+- `GET /api/worker-env-vars` — the system env vars every worker receives: `ENVIRONMENT`, `WORKER` (JSON payloads), `WORKER_ID`, `ORCHESTRATOR_URL`, `WORKER_CONTAINER_NAME`, `AGENTOR_WORKER_TOKEN`, `AGENTOR_PLATFORM_ACCESS`, `EXPOSE_PORT_MAPPINGS`, `EXPOSE_DOMAIN_MAPPINGS`, `EXPOSE_USAGE` — each `{ name, description }`. Never `CAPABILITIES` / `INSTRUCTIONS`, orchestrator-wide settings or per-user secrets
+- `GET /api/git-providers` — `[{ id, type, displayName, url, placeholder, tokenEnvVar, tokenConfigured }]` (per-user `tokenConfigured`)
+- `GET /api/agent-api-domains`, `GET /api/package-manager-domains`
 
-### 24.15a Per-user Account env vars and credentials
-- `GET /api/account/me` — the current user `{ id, name, email, role, emailVerified, banned, createdAt, updatedAt }`
-- `PATCH /api/account/profile` — update the current user's `name` and/or `email` (validated; taken email → 409; `role` is ignored)
-- `GET /api/account/oauth-apps` — OAuth applications (MCP clients) the current user authorized: `[{ clientId, name, uri?, scopes, authorizedAt }]`
-- `DELETE /api/account/oauth-apps/:clientId` — revoke one (consent + refresh / access tokens deleted; the MCP endpoint rejects the client immediately); 404 when not authorized
-- `GET /api/account/env-vars` — returns the current user's `UserEnvVars` `{ userId, createdAt, updatedAt, envVars: [{ key, value }] }` — a single uniform list keyed by the env var NAME, no hardcoded fields. Owner-only — admins do NOT see other users' values via this endpoint.
-- `PUT /api/account/env-vars` — REPLACES the current user's `envVars` list with the supplied `{ envVars: [...] }`. There is no per-field/partial-update semantics anymore — the whole list is the unit of update. Every key must match `[A-Z_][A-Z0-9_]*`, must not collide with reserved names (`ENVIRONMENT`, `WORKER`, `ORCHESTRATOR_URL`, etc.), and must be unique. Validation failures return 400.
-- `GET /api/account/ssh-key` — returns the current user's SSH public key `{ sshPublicKey }`, read from `<DATA_DIR>/users/<userId>/ssh/authorized_keys`. Owner-only. The SSH key is NOT stored in env-vars.json.
-- `PUT /api/account/ssh-key` — writes `{ sshPublicKey }` to `<DATA_DIR>/users/<userId>/ssh/authorized_keys` (trimmed; empty string → empty file), which all of the user's workers see live through the read-only bind mount. Backed by `StorageManager.writeSshAuthorizedKeys`.
-- `GET /api/account/agent-credentials` — returns `[{ agentId, fileName, configured }]` for the current user. `configured` is true when the per-user OAuth file at `<DATA_DIR>/users/<userId>/credentials/<fileName>` contains more than `{}`.
-- `DELETE /api/account/agent-credentials/:agentId` — overwrites that agent's per-user OAuth file with `{}` so the next CLI login writes a fresh token. Unknown agent ids return 400.
-- **Scoping**: env vars and credentials are strictly per-user. Each user's workers inherit only their own env vars; user A's worker can never read user B's tokens.
-- **Worker provisioning**: when a worker is created/rebuilt/unarchived, the orchestrator resolves the worker owner's `UserEnvVars` and bind-mounts the user's three credential files directly at the CLIs' expected paths — `/home/agent/.agent-data/.claude/.credentials.json`, `/home/agent/.agent-data/.codex/auth.json`, `/home/agent/.agent-data/.gemini/antigravity-cli/antigravity-oauth-token` (Antigravity CLI's file token storage — workers have no D-Bus keyring). In directory mode, `StorageManager.ensureWorkerDirs` pre-creates the mountpoint files so Docker Desktop's virtiofs accepts the nested file bind. Writes from any of the user's workers update the same host file immediately, with no symlink indirection or restart dance.
-- **Precedence inside the worker**: agent + git tokens come from the user's uniform `UserEnvVars.envVars` list (rendered verbatim by `renderUserEnvVars`); the per-environment `envVars` field is exported by the entrypoint AFTER Docker's env array, so an Environment can override any per-user var (including `GITHUB_TOKEN`).
-- **User deletion cleanup**: a background `OrphanSweeper` runs at orchestrator startup and every 10 minutes; it reads the auth DB's user table and prunes any per-user `env-vars.json` row, `<DATA_DIR>/users/<userId>/` directory, and usage-state entry whose user is no longer present. Implemented as a timer rather than a middleware so nothing touches better-auth's request pipeline.
+### 24.15a Per-user Account
+- `GET /api/account/me`, `PATCH /api/account/profile` (name / email; taken email → 409; role ignored)
+- `GET /api/account/oauth-apps`, `DELETE /api/account/oauth-apps/:clientId` (404 when not authorized)
+- `GET` / `PUT /api/account/env-vars` — uniform `{ envVars: [{ key, value }] }` list, PUT replaces it; keys `[A-Z_][A-Z0-9_]*`, unique, and not reserved (400 otherwise) — reserved are the orchestrator-provided names (`/api/worker-env-vars`, incl. `AGENTOR_WORKER_TOKEN`), `HOME` / `PATH` / `USER`, and the names the worker boot depends on (`PHASE_*`, `BASH_ENV`, `ENV`, `IFS`, `TMUX*`, internal `AGENTOR_*`; tunables such as `AGENTOR_SETUP_TIMEOUT` are allowed); owner-only
+- `GET` / `PUT /api/account/ssh-key` — inbound public key `{ sshPublicKey }` in `<DATA_DIR>/users/<userId>/ssh/authorized_keys` (empty → empty file; > 64 KiB → 400); read live by workers (SSH app) and the Rex gateway
+- `/api/account/ssh-keys/**` — outbound SSH key library (§32.1)
+- `GET` / `PUT /api/account/rex` — Rex gateway access (§33.5)
+- `GET /api/account/agent-credentials`, `DELETE /api/account/agent-credentials/:agentId` (unknown agent → 400)
+- `GET /api/account/credentials`, `POST /api/account/set-password`, `POST /api/account/remove-password` (§0.12)
+- **Scoping**: strictly per user; a worker inherits only its owner's env vars and credentials. Account routes are never available from inside a worker (§31.2)
+- **Worker provisioning**: the owner's env vars are rendered into the container env; the three agent credential files are bind-mounted at `/home/agent/.agent-data/.claude/.credentials.json`, `.codex/auth.json` and `.gemini/antigravity-cli/antigravity-oauth-token` (directory mode pre-creates the mountpoints); writes from any worker update the shared host file immediately
+- **Precedence inside the worker**: the environment's `envVars` are exported after the account env vars, so an environment can override any per-user var (except git tokens withheld by §27.3)
+- **User deletion cleanup**: the orphan sweeper (startup + every 10 min, and right after `DELETE /api/users/:id`, which waits for it) first removes a deleted user's workers (active and archived: containers, volumes / directory-mode data, imported images, port / domain mappings, then a Traefik reconcile), then prunes their data, SSH keys, Rex record and gateway account. Sweeps never overlap; nothing is swept while the auth database has no users. A container whose owner is gone gets 401 from every worker-self route
 
 ### 24.16 Logs
-- `GET /api/logs` — query log entries with filters (sources, sourceIds, levels, since, until, limit, search). `since` is **inclusive** (`>=`) and `until` is **exclusive** (`<`) — paginate older by passing the oldest entry's timestamp as `until` to the next call. Returns `{ entries, hasMore }`.
-- `DELETE /api/logs` — clear all log files
-- `GET /api/log-sources` — list known container log sources (**admin-only**, like the rest of the Logs group — it leaks worker container/display names)
-- `WS /ws/logs` — live log stream (JSON-encoded LogEntry per message, read-only)
-- The orchestrator's *own* container stdout (Nuxt/Nitro/Vite, framework warnings, unhandled errors) is captured into `orchestrator.log` with `source: 'orchestrator'` and `sourceId` set to the orchestrator container name. Intentional `useLogger()` entries also live in the same file but carry no `sourceId`.
-- `since` is inclusive (`>=`); `until` is exclusive (`<`). The asymmetry guarantees that paginating older with `until = currentOldest` never re-returns the boundary entry.
-- Worker container logs include `dockerd`, `code-server`, `vscode-tunnel`, `chromium`, and `microsocks` output (each line tagged with a service prefix like `[dockerd]` or `[code-server]`) in addition to the entrypoint's own stdout.
-- Container log messages never contain a leading Docker `--timestamps` prefix — the prefix is parsed into the entry's `timestamp` field and stripped from `message` for both TTY (`\r\n`) and non-TTY streams.
-- Stdout and stderr of non-TTY containers are demuxed into separate line buffers; stderr lines are tagged `error` regardless of the heuristic level detection.
-- Tmux pane output inside workers (interactive shell / agent CLI) is intentionally **not** captured as a container log — it is served over the terminal WebSocket.
+- `GET /api/logs` — filters `sources` (`orchestrator,worker,traefik,rex`), `sourceIds`, `levels`, `since` (inclusive), `until` (exclusive), `limit` (default 500, max 5000), `search` → `{ entries, hasMore }` newest first
+- `DELETE /api/logs`, `GET /api/log-sources` (admin-only), `WS /ws/logs`
+- Sources: the orchestrator's own stdout (`sourceId` = its container name) and `useLogger()` entries; worker containers (`worker`, incl. `[dockerd]`, `[code-server]`, `[vscode-tunnel]`, `[chromium-…]`, `[socks5-…]`, `[sshd]`, `[setup:environment]`, `[setup:worker]`, `[repos:<name>]` and boot output); Traefik; the **Rex gateway** container (`rex`)
+- Container messages never keep a leading Docker timestamp; non-TTY stdout/stderr are demuxed (stderr tagged `error`)
+- Tmux pane output is intentionally not captured
 
 ### 24.17 WebSocket/Proxy
-- `WS /ws/terminal/:containerId` — terminal (default window)
-- `WS /ws/terminal/:containerId/:windowIndex` — terminal (specific window)
+- `WS /ws/terminal/:containerId` and `/ws/terminal/:containerId/:window` (index or `@N`) — terminal (§17.1)
 - `WS /ws/desktop/:containerId` — VNC relay
 - HTTP+WS `/editor/:containerId/**` — code-server proxy
 - HTTP `/desktop/:containerId/**` — noVNC proxy
+- The editor / desktop proxies and relays add the worker token and strip the dashboard's credentials both ways (§18.2)
+- `WS /ws/rex/attach/:workerId/:windowId` — Rex gateway tab attach (§33.4)
+- All cookie-authenticated WebSockets enforce the origin check (§0.10)
 
-### 24.18 Worker-self routes (no session needed)
-
-A dedicated set of routes mounted at `/api/worker-self/*` is **public to the auth middleware** (listed in `PUBLIC_API_PREFIXES`) but identifies the calling worker by source IP via `requireWorkerSelf()` (`server/utils/worker-auth.ts`). The orchestrator joins the same `agentor-net` Docker bridge that workers join, so each worker's source IP is unique and can be matched against the `agentor.managed=true` containers. Calls from outside the Docker bridge (e.g. host `localhost:3000`) return 401 because the source IP doesn't resolve to any managed worker.
-
-Every mutation is scoped to the calling worker only — a `workerId` body field is not accepted, list endpoints filter by the caller's `containerName`, and delete endpoints return 403 if the targeted mapping belongs to a different worker.
-
-The port-mapping / domain-mapping / usage routes additionally **enforce the calling worker's environment `exposeApis` flags**: the handler resolves the worker's environment and returns **403** when the relevant flag (`portMappings` / `domainMappings` / `usage`) is false. `info` and the `*-mapper/status` routes are always reachable. (This was previously documentation-only — disabling a flag now actually blocks the endpoint, not just the capability doc.)
-
-| Method | Path | Behaviour |
-|--------|------|-----------|
-| `GET`  | `/api/worker-self/info` | `{ workerId, containerName, userId, status, displayName }` — `workerId` is the worker UUID (`container.id`); `displayName` is always a real, editable label |
-| `GET`  | `/api/worker-self/port-mapper/status` | Total port-mapping counts |
-| `GET`  | `/api/worker-self/port-mappings` | Mappings owned by the calling worker only |
-| `POST` | `/api/worker-self/port-mappings` | Body: `{ externalPort, type, internalPort, appType?, instanceId? }`. Returns the created mapping with `containerName` populated from the caller. |
-| `DELETE` | `/api/worker-self/port-mappings/:port` | Idempotent. 403 if the mapping is owned by a different worker. |
-| `GET`  | `/api/worker-self/domain-mapper/status` | `enabled`, `baseDomains`, `baseDomainConfigs`, `totalMappings`, `hasSelfSignedCa`, `dashboardUrl` |
-| `GET`  | `/api/worker-self/domain-mappings` | Mappings owned by the calling worker only |
-| `POST` | `/api/worker-self/domain-mappings` | Body: `{ subdomain?, baseDomain, path?, protocol, wildcard?, internalPort, basicAuth? }`. Same validation as `/api/domain-mappings` minus `workerId` (the caller IP determines the target worker). |
-| `POST` | `/api/worker-self/domain-mappings/batch` | Same per-item shape; single Traefik reconcile |
-| `DELETE` | `/api/worker-self/domain-mappings/:id` | Idempotent. 403 if the mapping is owned by a different worker. |
-| `GET`  | `/api/worker-self/usage` | Usage status scoped to the worker's owning userId |
-| `POST` | `/api/worker-self/usage/refresh` | Force-refresh for the same userId |
-
-The session-authenticated `/api/port-mappings`, `/api/domain-mappings`, and `/api/usage` routes still exist for the dashboard UI but are unreachable from inside a worker (no session cookie). All worker-side built-in capabilities reference the `/api/worker-self/*` form exclusively.
+### 24.18 Worker-self routes
+- See §31.3 (routes, gates, browser rejection, platform proxy, worker MCP)
 
 ### 24.19 Users (admin)
-- `GET /api/users` — list users (`User` shape as in §24.15a)
-- `POST /api/users` — create `{ name, email, password?, role? }` (email lowercased and validated, password ≥ 8 chars, role `admin` | `user`, default `user`); duplicate email → 409
-- `PATCH /api/users/:id` — update `name`, `email` (409 when taken), `role`; an admin cannot remove their own admin role (400)
-- `PUT /api/users/:id/password` — set another user's password `{ newPassword }` (≥ 8 chars) without the current one; your own → 400 (use the Account modal, which requires the current password)
-- `DELETE /api/users/:id` — delete the user and their sessions, then sweep all their Agentor data immediately; deleting yourself → 400
-- Every route: 401 unauthenticated, 403 for non-admins, 404 unknown user. Implemented on better-auth's server API / internal adapter (the admin plugin's own endpoints only accept browser sessions)
+- `GET /api/users`; `POST /api/users` `{ name, email, password?, role? }` (email lowercased, password ≥ 8, role `admin | user`; duplicate → 409); `PATCH /api/users/:id` (name, email (409), role; demoting yourself → 400); `PUT /api/users/:id/password` `{ newPassword }` (yours → 400); `DELETE /api/users/:id` (deletes sessions, then removes their workers, volumes and mappings and sweeps all their data incl. SSH keys and the Rex account before answering; yourself → 400)
+- Every route: 401 unauthenticated, 403 for non-admins, 404 unknown user
+
+### 24.20 Rex gateway internal route
+- `POST /api/rex-gateway/windows` (`rexGatewayCreateWindow`, tag Internal, `x-mcp: false`) — called only by the Rex gateway container (§33.3); not reachable from workers (§31.2)
 
 ---
 
@@ -1096,110 +1047,347 @@ The session-authenticated `/api/port-mappings`, `/api/domain-mappings`, and `/ap
 
 ### 25.1 localStorage Key
 - Single key: `agentor-ui-state`
-- 500ms debounced writes, flushed on `pagehide` and when the page becomes hidden (iOS Safari and backgrounded / killed PWAs never fire `beforeunload`)
+- 500ms debounced writes, flushed on `pagehide` and when the page becomes hidden
 
 ### 25.2 Persisted State
-- Sidebar width (persistence clamp 200–3000, runtime-clamped to 90% of viewport)
-- Sidebar collapsed state
-- Panel collapse states (archived, portMappings, domainMappings, usage, images, settings)
-- Split pane tree (rootNode + focusedNodeId)
-- Tmux active windows per container — reopening a terminal tab restores the worker's last active tmux window (falls back to the first window when it is gone)
+- `sidebar.width` (persistence clamp 200–3000, runtime-clamped to 90% of viewport), `sidebar.collapsed`
+- `sidebar.activeTab` (`workers` | `mappings` | `usage` | `system`; legacy ids mapped, §1.5)
+- `sidebar.workerFilter` (`all` | `running` | `stopped`, default `all`) and `sidebar.archivedCollapsed` (default true) — they replace the old `sidebar.panels`
+- Split pane tree (`panes.rootNode` + `panes.focusedNodeId`)
+- Tmux active windows per worker — reopening a terminal tab restores the last active window (falls back to the first window when it is gone)
+- `terminal.fontSize` (null = device default) and `terminal.toolbar` (`auto` | `show` | `hide`)
 
 ### 25.3 Graceful Degradation
-- Corrupt localStorage: falls back to defaults
-- Partial state: fills missing fields with defaults
-- Width clamping: below 200 → 200, above 3000 → 3000 (persistence); above 90% of viewport → rendered width clamped on load/resize (the stored width is kept)
+- Corrupt localStorage falls back to defaults; partial state is filled with defaults; invalid filter / toolbar values are ignored
+- Width clamping: below 200 → 200, above 3000 → 3000 (persistence); above 90% of viewport → rendered width clamped (stored width kept)
 
 ---
 
-## 26. Agent Setup Defaults
+## 26. Agent Setup (inside workers)
 
-### 26.1 Default MCP Servers
-- All agents get two MCP servers pre-configured on first startup
-- **Playwright MCP** (`@playwright/mcp@latest`): browser automation via Playwright
-- **Chrome DevTools MCP** (`chrome-devtools-mcp@latest`): Chrome DevTools Protocol access
-- Claude: configured in `~/.claude.json` under `mcpServers` (user scope)
-- Codex: configured in `~/.codex/config.toml` under `[mcp_servers.*]` sections
-- Antigravity: configured in `~/.gemini/config/mcp_config.json` under `mcpServers` (listed by `agy mcp list`)
-- Write-once: user modifications to config files are preserved on restart/rebuild
-- MCP packages are downloaded via `npx -y` on first agent use
+### 26.1 Agents
+- Claude Code (`claude`), OpenAI Codex (`codex`) and Google Antigravity (`agy`) are installed in the worker image; each agent is a directory `/opt/agentor/agents/<id>/` with a manifest `agent.json` (`id`, `displayName`, `command`, `versionCommand`, `persist`, `skillsDir`, `legacyInstructionFiles`, `env`, `setupTimeout`), `install.sh` and `setup.sh` — on the worker side adding an agent means adding a directory; the orchestrator needs one entry in `AGENTS` (`agent-config.ts`: API domains for the firewall, the OAuth credential file — credential mounts, mountpoints and export exclusions derive from it)
+- Each agent's installer runs in its own image layer, so one broken upstream installer cannot break the others
+- Agent state persists in the agent-data volume: every manifest `persist` path (`~/.claude`, `~/.claude.json` stored as `~/.claude/.claude.json`, `~/.codex`, `~/.agents`, `~/.gemini`) plus `~/.vscode` and `~/.ssh/known_hosts` is symlinked into `~/.agent-data` (home-side parent directories are created, so nested paths work; one entry that fails is a warning, the phase is critical only when the volume itself is not writable); an older `~/.claude.json` layout is migrated automatically with the user's keys kept; `CLAUDE_CONFIG_DIR=~/.claude`
+- Every boot runs each installed agent's `setup.sh` with its own timeout (60 s; claude 90 s); a failure or a missing CLI never aborts the boot; a repeat boot changes nothing (idempotent)
+- **Merge semantics**: agent config defaults are merged **under** the user's values (claude settings / onboarding), codex `config.toml` is never rewritten (missing tables are appended), agy keeps its existing settings — user changes always win
+- **Legacy cleanup** (once per agent-data volume) removes only the four built-in capability skills (`agentor-port-mapping`, `agentor-domain-mapping`, `agentor-usage`, `agentor-tmux`); skills generated from users' own capabilities stay
+- Antigravity: `/workspace` is added to `trustedWorkspaces`; `modelProvider: "gemini"` is set when the user has a `GEMINI_API_KEY` but no OAuth login and dropped again when the key goes away; onboarding is left to the user
 
-### 26.2 Antigravity CLI (`agy`)
-- Google Antigravity CLI replaces the Gemini CLI (shut down for personal accounts in June 2026); installed with Google's installer into `~/.local/bin/agy` and self-updating
-- `~/.gemini/antigravity-cli/settings.json` (write-once) trusts `/workspace` (`trustedWorkspaces`); when the user has a `GEMINI_API_KEY` but no OAuth login it also sets `modelProvider: "gemini"` (API-key mode). A `modelProvider: "gemini"` left behind after the key was removed is dropped on the next start, because `agy` refuses to start without the key
-- Instructions go to `~/.gemini/GEMINI.md` (a global rule for `agy`), capabilities to `~/.gemini/config/skills/agentor-<name>/SKILL.md`
-- Login: `agy` → Google OAuth prints a URL; the user signs in in their browser and pastes the code back. The token lands in the shared per-user credential file. Onboarding (color scheme, Terms of Service) is left to the user
+### 26.2 Default MCP servers
+- Playwright MCP (`@playwright/mcp@latest`) and Chrome DevTools MCP (`chrome-devtools-mcp@latest`) are seeded **once** per agent (a marker in `~/.agent-data/.agentor/seeded/`), so a server the user deleted does not come back; the user's own entries are kept
+- Claude: `~/.claude.json` `mcpServers` (user scope); Codex: `~/.codex/config.toml` `[mcp_servers.*]`; Antigravity: `~/.gemini/config/mcp_config.json`
+- Playwright browsers live at `/opt/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`), visible to the agent user
+
+### 26.3 Agentor MCP server registration (by platform access)
+- At every boot the MCP server `agentor` → `$ORCHESTRATOR_URL/api/worker-self/mcp?token=<worker token>` (streamable HTTP, no OAuth; the token is in the URL because some CLIs cannot send headers — redacted as `?token=***` in logs and exports, re-registered after a rebuild mints a new token) is **added** to every agent when the environment's platform access is `owner`, and **removed** otherwise — via each CLI's own command (`claude mcp add --transport http -s user agentor …`, `codex mcp add agentor --url …`, `agy mcp add --type http agentor …`), only when the entry differs; when `codex mcp remove` fails, the table is removed from `config.toml` directly (a `.agentor-bak` copy kept, written only when the result parses and equals the original minus that table)
+- `claude mcp list` reports it connected; `codex mcp list` shows `Auth: Unsupported`; codex's OAuth discovery probes for it get 404 (§31.3)
+
+### 26.4 Platform skill
+- Every boot installs / refreshes `<skillsDir>/agentor/SKILL.md` (claude `~/.claude/skills`, codex `~/.agents/skills`, antigravity `~/.gemini/config/skills`) from `GET /api/worker-self/platform-guide` (§30.6); on fetch failure the previous copy is kept
 
 ---
 
-## 27. Git Identity
+## 27. Git Identity, Credentials & SSH
 
 ### 27.1 Per-User Git Config
-- A worker's `git config --global user.name` and `user.email` are the **owning user's** profile (name and email from the auth system), **resolved live at build time** from the worker's `userId` (`getUserById`) — NOT stored on the worker
-- The `WORKER` JSON env var includes `gitName` and `gitEmail` fields (populated with the resolved values at create/rebuild/unarchive)
-- The entrypoint reads these fields via `jq` and calls `git config --global`
-- `ContainerInfo` and `WorkerRecord` do **NOT** carry `gitName`/`gitEmail` — they reference the owner by `userId` only, and the identity is resolved live (normalization). The API response never exposes `gitName`/`gitEmail`.
-- Git identity survives rebuild and archive/unarchive automatically (re-resolved from `userId` and re-passed in WORKER JSON), and always reflects the user's current profile
-- No per-agent git wrapper — agent CLIs add `Co-authored-by` trailers to their commits for attribution
-- No `/usr/local/bin/git` wrapper installed — `git` resolves to `/usr/bin/git` directly
+- A worker's `git config --global user.name` / `user.email` are the **owning user's** profile, resolved live at build time from `userId` and passed in the `WORKER` JSON (`gitName`, `gitEmail`) — NOT stored on the worker and never exposed by the API
+- Survives rebuild and archive/unarchive (re-resolved), always reflects the current profile
+- No git wrapper — `git` is `/usr/bin/git`; agents add `Co-authored-by` trailers themselves
 
 ### 27.2 Git Provider Auth in Workers
-- The `WORKER` JSON env var carries `gitProviders: [{ id, type, url, tokenEnvVar, containerRegistry? }]` — every configured provider
-- For each provider whose token variable is set in the worker env (the owner's account env vars, or an environment override), the entrypoint configures HTTPS credentials for that host: GitHub via `gh auth git-credential`; GitLab via a credential helper that answers `username=oauth2` + `password=$<TOKEN_VAR>` from the environment at use time — **the token is never written to `~/.gitconfig`**. Clone, pull and push work; `git@<host>:` URLs are rewritten to HTTPS
-- `glab` (GitLab CLI) is installed and configured per GitLab host (token, API protocol, HTTPS git protocol; a host with a port or relative URL root gets `api_host`, and a host with a port also a bare-host entry so `glab --hostname <host>` works); `glab` works inside a clone (host from the remote) and outside with `--hostname`; update checks are disabled. Because glab lets `GITLAB_TOKEN` override every host, users with tokens for gitlab.com and a self-managed host use `env -u GITLAB_TOKEN glab …` for the latter (documented in the platform guide)
-- Repo cloning: GitHub repos via `gh repo clone` when the user has a GitHub token; other providers — and GitHub without a token, so public GitHub repos clone anonymously — via `git clone`, resolving a repo path (`owner/repo`, `group/subgroup/project`) to `<provider url>/<path>.git`; full clone URLs are used as-is; the optional branch is checked out. A repo that needs credentials the worker lacks fails its clone (logged, marked failed on the loading screen) instead of blocking the boot on a credential prompt
-- With Docker-in-Docker, the inner daemon logs into each provider's container registry the user has a token for (`ghcr.io`, `registry.gitlab.com`)
-- Restricted network modes (all but `full` / `block-all`) allowlist every provider's hosts (`github.com`, `gitlab.com`, `*.gitlab.com`, each self-managed GitLab host)
+- `WORKER.gitProviders: [{ id, type, url, tokenEnvVar, containerRegistry? }]` lists every configured provider
+- For each enabled provider whose token variable is set, the boot configures HTTPS credentials: GitHub via `gh auth git-credential` (+ `GH_TOKEN`); GitLab via a credential helper answering `username=oauth2` + `password=$<TOKEN_VAR>` at use time — **the token is never written to `~/.gitconfig`**. Clone, pull and push work; for these token-authenticated providers `git@<host>:` remotes are rewritten to HTTPS (`url.<url>/.insteadOf`)
+- Providers **without** a token this boot get no rewrite (an earlier boot's rewrite is removed; a user's own `insteadOf` entries are kept), so their `git@<host>:` remotes use the worker's attached SSH keys (§32.3)
+- `glab` is configured per GitLab host (token, API protocol, HTTPS git protocol, `api_host` for ports / relative roots, a bare-host alias for hosts with a port); `env -u GITLAB_TOKEN glab …` for self-managed hosts when a gitlab.com token is also set
+- Repo cloning (at **every** start into `/workspace/<name>` when that directory is missing; the list itself comes from the baked `WORKER` JSON, so list changes apply on rebuild): `gh repo clone` for GitHub with a token, `git clone` otherwise (public repos clone anonymously); full clone URLs used as-is; optional branch checked out; `GIT_TERMINAL_PROMPT=0` and batch-mode ssh, so a repo that needs missing credentials fails (logged with `[repos:<name>]`, marked on the loading screen) instead of blocking the boot; clones time out after `AGENTOR_CLONE_TIMEOUT` (default 900 s)
+- With Docker-in-Docker the inner daemon logs into each enabled provider's registry the user has a token for
+- Restricted network modes (all but `full` / `block-all`) allowlist every provider's hosts
 
 ### 27.3 Git Provider Access per Environment
-- An environment's `enabledGitProviderIds` (Environments modal → Git Providers) decides which providers' credentials its workers get. For every provider it does not enable, untrusted code running there cannot reach the owner's repositories on that provider:
-  - The provider's token env var (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_<NAME>_TOKEN`) is withheld from the owner's account env vars **and** dropped from the environment's own env vars. So are the CLI variables of its type (`GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` for GitHub; `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN` for GitLab) — gh / glab use those for any host, so they go as soon as one provider of the type is not enabled. An enabled provider's own token variable is never withheld; all other env vars (agent API keys, custom vars) are passed as usual
-  - git has no credential helper for its host, gh / glab are not signed in to it, and the Docker-in-Docker daemon does not log into its registry
-  - Credentials an earlier boot left behind for it (its git credential helper, gh `hosts.yml` / glab `config.yml`, its registry login — e.g. from a rootfs restored from an export) are removed on every start; enabled GitLab hosts are configured again right after
-  - Its public repositories still clone; private ones fail to clone. The git identity (name/email) is still configured
-- Enabled providers work exactly as in §27.2. `ENVIRONMENT.enabledGitProviderIds` inside the worker is the resolved list of enabled provider ids (never null); the platform guide tells agents what it means
-- Like other environment settings it applies on create / rebuild / unarchive / import — a changed selection takes effect on a worker's next rebuild
+- An environment's `enabledGitProviderIds` decides which providers' credentials its workers get; for every provider it does not enable:
+  - its token variable (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `GITLAB_<NAME>_TOKEN`) is withheld from the account env vars **and** dropped from the environment's own env vars; so are the CLI variables of its type (`GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`; `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) as soon as one provider of the type is withheld; an enabled provider's own token variable never is
+  - git has no credential helper for its host, gh / glab are not signed in, DinD does not log into its registry
+  - credentials an earlier boot left behind (helper, gh `hosts.yml` / glab `config.yml`, registry login, our insteadOf rewrite — e.g. from a restored rootfs) are removed on every start; enabled GitLab hosts are configured again right after
+  - public repositories still clone; private ones fail; the git identity is still set
+- `ENVIRONMENT.enabledGitProviderIds` inside the worker is the resolved list (never null)
+- Applies on create / rebuild / unarchive / import
+- The withholding only holds together with platform access `none` or `self`: an `owner` worker cannot read the account routes (§31.2), but it acts as the user and could, e.g., create a worker on an environment that enables the provider (documented in the environment schema and docs/environments.md)
+
+### 27.4 Git commit signing with SSH keys
+- When a worker has a signing key (§32), every commit and tag made in it is signed: `gpg.format ssh`, `user.signingkey /run/agentor/ssh/<name>`, `commit.gpgsign true`, `tag.gpgsign true`, `gpg.ssh.allowedSignersFile ~/.ssh/allowed_signers` (managed block `<email> <pubkey>`), so `git log --show-signature` verifies ("Good signature")
+- Without a signing key (or when the key file is missing, e.g. the key fetch failed at boot) those settings are unset — but only when they point into `/run/agentor/ssh` (a user's own signing setup stays); unsigned commits then work
 
 ---
 
 ## 28. Worker Export / Import
 
 ### 28.1 Export
-- The worker card's **Export** button (in the workspace group, running-only) downloads a single `.tar` bundle (`<displayName>-worker-export.tar`) via `GET /api/containers/:id/export`. The button uses `fetch` (not a bare anchor) so it can show a spinner + disable while the server materialises the bundle (which is slow when the `docker export` rootfs is included), then saves the response via a blob URL.
-- Bundle layout (outer uncompressed tar): `manifest.json` + `workspace.tar.gz` + `agents.tar.gz`, and (when `includeRootfs` is true — the default) `rootfs.tar.gz` (a `docker export` of the container filesystem, gzipped).
-- The manifest embeds the worker's own config (displayName, repos, mounts, initScript), the **full environment definition** (so it restores on another machine), and the worker's port + domain mappings (stripped of identity).
-- Per-user OAuth credential files (`.claude/.credentials.json`, `.codex/auth.json`, `.gemini/antigravity-cli/antigravity-oauth-token`) are **stripped** from `agents.tar.gz` — an export never carries another user's tokens.
-- Validation: 401 unauth, 403 cross-user, 404 unknown worker; the worker must be running or stopped (archived workers have no container to export).
+- More actions → **Export worker** (running or stopped workers) downloads `<displayName>-worker-export.tar` via `GET /api/containers/:id/export`. Where the browser has a save dialog the response streams straight into the chosen file (spinner + "Exporting…" on the card, then the toast "Export saved"); elsewhere the browser's download manager streams it after the toast "Export started" (bundles are never held in memory); failures show "Export failed"
+- Bundle: `manifest.json` + `workspace.tar.gz` + `agents.tar.gz`, and with `includeRootfs` (default `true`) `rootfs.tar.gz` (a `docker export`, gzipped)
+- The manifest embeds the worker's own config (displayName, repos, mounts, setupScript, initScript), the **full environment definition** (incl. initScript and platformAccess) and the worker's port + domain mappings. Not exported (not portable): `sshKeyIds`, `gitSigningKeyId`, `sortOrder`
+- Secrets that are not portable are left out (one list, `EXPORT_SECRET_PATHS`): from `agents.tar.gz` every agent's OAuth credential file, `.vscode/cli` (the VS Code tunnel login) and `.agentor/ssh-host-keys` (the SSH app's host keys); the agents' MCP configs are redacted (the worker token in the `agentor` URL becomes `***`); the rootfs omits `run/agentor` (memory-only secrets such as SSH keys), `opt/agentor` (the image's own scripts), `tmp`, and the gh / glab / Docker credential stores of `agent` and `root` (`.config/gh`, `.config/glab-cli`, `.docker/config.json`); file capabilities (e.g. `ping`'s `cap_net_raw`) survive
+- A client that disconnects aborts the export (incl. the `docker export`); temp files never pile up
+- Validation: 401 / 403 / 404; the worker must be running or stopped
+- `x-mcp: false` — not an MCP tool; not available to workers (§31.2)
 
 ### 28.2 Import
-- The sidebar **Import worker** button opens the Import Worker modal (dialog named "Import Worker"; full-screen sheet with a sticky Import / Cancel row on phones): a file picker for the `.tar` bundle (`data-testid="import-file"`, labelled "Export bundle"), an optional Display name (`data-testid="import-name"`, labelled "Display name" — clicking a label focuses / opens its input), and an **Import** button (`data-testid="import-submit"`, disabled until a file is chosen). Errors are announced (`role="alert"`).
-- Import streams the bundle as the raw request body to `POST /api/containers/import` (no multipart buffering — bundles can be multi-GB), creates a **brand-new worker** (fresh UUID, `containerName = agentor-worker-<id>`), and on success opens a terminal tab for it.
-- Restore steps: resolve/create the environment (built-in reused by id; a user's same-named env reused; otherwise the embedded definition is recreated as a new custom env) → import `rootfs.tar.gz` into a per-worker image (`agentor-import-<id>`) when present, replicating the standard image's entrypoint/env so it boots — **falls back to the standard worker image if the rootfs import fails** → create the container stopped → restore the workspace + agent-data volumes via `putArchive` → start → recreate port/domain mappings (skipping conflicts and base domains not configured on this machine).
-- A worker restored with a captured filesystem persists its per-worker image link (`importedImage` on the WorkerRecord) so the rootfs survives rebuild/unarchive; the image is removed on permanent delete.
-- Validation: 400 on an invalid/garbage bundle, 401 unauth. The displayName override (`?displayName=`) sets the restored worker's label.
+- New Worker modal → **Import from bundle** tab (§6.1): description, an "Export bundle" drop zone (`role="button"` "Choose an export bundle", hidden input `data-testid="import-file"` — use `setInputFiles`, it is not visible), an optional "Display name" (`data-testid="import-name"`, placeholder "Defaults to the exported worker's name"), and **Import** (`data-testid="import-submit"`, disabled until a file is chosen)
+- Progress (`data-testid="import-progress"`): an upload bar with "Uploading… N% (x of y)", then "Upload complete — restoring the worker. This can take a few minutes for large bundles."; **Cancel upload** aborts ("Import cancelled."); errors `data-testid="import-error"` (`role="alert"`); the modal cannot be dismissed while importing
+- The bundle streams as the raw request body to `POST /api/containers/import` (`?displayName=` overrides the label) and becomes a **brand-new worker** (fresh UUID, appended to the order); on success the modal closes and the worker's terminal opens
+- The bundle is validated before anything is created: settings, mounts, scripts and the embedded environment go through the create routes' parsers (an invalid memory limit, a `#` in `allowedDomains`, a reserved env var name, … → 400); repos on git providers this server lacks are dropped (logged); bundle mounts are dropped (logged) unless the importer may set host mounts; Docker-in-Docker is coerced off for a regular user unless `ALLOW_USER_DOCKER=true`
+- Restore: resolve/create the environment (built-in reused; a same-named own environment reused; otherwise recreated, with legacy fields stripped and `platformAccess` normalized) → derive the image → create the container stopped → restore workspace + agent data → start → recreate mappings with the create routes' validation, the reserved-port / reserved-host checks and a strict Traefik apply (all at once, then one at a time; invalid, conflicting, unbindable or unknown-base-domain mappings are skipped and logged), so a bad bundle mapping never blocks mapping changes for anyone
+- A failed import removes everything it created (environment, images, container, volumes, record)
+- **Rootfs import derivation**: `rootfs.tar.gz` is imported as `agentor-import-<id>:base`; the worker runs `agentor-import-<id>:latest`, derived from it by copying in the current `/opt/agentor` and running its install hooks, with the worker image's config (entrypoint, env, user, workdir, healthcheck) — so even old exports boot with today's scripts. Rebuild / unarchive re-derive whenever the worker image changed (reuse otherwise); workers imported before this change get their raw image re-tagged as `:base` first; permanent delete removes both tags; a failed import falls back to the standard worker image. Each re-derive leaves the previous derived image dangling until "Prune dangling images". Tools missing from a very old rootfs stay missing (the boot tolerates a missing `ss`)
+- `importedImage` on the worker record keeps the link across rebuild/unarchive
+- Errors: 400 for an invalid bundle; disk, Docker and store failures keep their status or become 500; 401 unauthenticated; `x-mcp: false`; not available to workers
 
 ---
 
 ## 29. MCP Server
 
 ### 29.1 Endpoint & protocol
-- MCP server at `<public URL>/mcp` (Streamable HTTP; stateless — serves both the 2025-era and the 2026-07-28 protocol revisions; GET/DELETE → 405). The public URL is configured via `.env.example` (`BETTER_AUTH_URL`; defaults to the Traefik dashboard URL, else `http://localhost:3000`)
-- Enabled unless `MCP_ENABLED=false`; automatically disabled (404, reason in System Settings) when the public URL is plain http on a non-loopback host
-- Server info `agentor`; the initialize result carries **instructions**: what Agentor is, core concepts (workers, environments, capabilities, instructions, init scripts, port/domain mappings, apps, archive vs delete, account), typical workflows referencing real tool names, and rules of thumb. The same guide is readable as the resource `agentor://guide` (`text/markdown`)
+- MCP server at `<public URL>/mcp` (Streamable HTTP; stateless, 2025-era and 2026-07-28 revisions; GET/DELETE → 405); enabled unless `MCP_ENABLED=false`, disabled automatically (404, reason in System Settings) when the public URL is plain http on a non-loopback host
+- Server info `agentor`; the initialize result carries **instructions** (also the resource `agentor://guide`, `text/markdown`) explaining workers and their settings tiers (live / next start / rebuild), worker order (`reorder_containers`), setup and init scripts, environments (incl. platform access and git provider access), SSH keys, mappings, apps, archive vs delete, git providers, account and Rex — referencing only tools that exist. There are no capabilities, instructions or init-script presets
 
 ### 29.2 Authorization (OAuth 2.1)
 - Unauthenticated requests → 401 with `WWW-Authenticate: Bearer resource_metadata="<public URL>/.well-known/oauth-protected-resource/mcp", scope="agentor"`
-- Protected-resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource`: `resource` = the MCP URL, `authorization_servers` = [`<public URL>/api/auth`], `scopes_supported` = [`agentor`]
-- Authorization-server metadata (RFC 8414) at `/.well-known/oauth-authorization-server/api/auth` (and `/api/auth/.well-known/…`): authorize / token / registration / JWKS / introspection / revocation endpoints, `S256` PKCE, scopes `openid profile email offline_access agentor`, Client ID Metadata Documents supported
-- Clients register via Dynamic Client Registration (`POST /api/auth/oauth2/register`, no session needed; clients with only http loopback redirect URIs are treated as native apps) or CIMD
-- Users sign in on `/login` and approve on `/oauth/consent` (§0.13); access tokens are JWTs bound to the MCP resource with scope `agentor` (full access as the user); `offline_access` adds refresh tokens
-- Every MCP request re-checks the user (deleted or banned → 401) and the user's consent for the client (revoked → 401) — revocation is immediate even for unexpired tokens
+- Protected-resource metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource`; authorization-server metadata (RFC 8414) at `/.well-known/oauth-authorization-server/api/auth` (and `/api/auth/.well-known/…`)
+- Discovery documents for resources under `/api/worker-self/` answer **404** (the worker MCP endpoint has no OAuth)
+- Clients register via DCR (`POST /api/auth/oauth2/register`; loopback-only redirect URIs → native app) or CIMD
+- Users sign in on `/login` and approve on `/oauth/consent` (§0.13); access tokens are JWTs bound to the MCP resource with scope `agentor`; `offline_access` adds refresh tokens
+- Every MCP request re-checks the user (deleted / banned → 401) and the consent (revoked → 401)
 
 ### 29.3 Tools
-- Generated at runtime from the REST API's OpenAPI spec (`/api/docs/openapi.json`) with `mcp-from-openapi`: one tool per documented route (`snake_case(operationId)`, e.g. `create_container`, `exec_command`, `send_tmux_keys`, `capture_tmux_window`, `get_desktop_screenshot`, `send_desktop_input`, `upload_to_workspace`, `download_workspace`, `list_git_providers`, `list_git_repos`, `list_git_branches`, `create_git_repo`, `list_users`, …) — ~97 tools for an admin
-- Excluded: worker-self, setup, health and internal proxy/WebSocket routes, and routes marked `x-mcp: false` (own-password set/remove, worker export/import)
-- Admin-only routes (`x-admin-only`) are hidden from regular users' tool lists (users, logs, settings, updates)
-- Input schemas = path + query + JSON body parameters from the route metadata (enums, required fields, descriptions); tool descriptions = summary + description; annotations from the HTTP method (GET read-only, DELETE destructive, …); arguments violating the schema are rejected before the route runs
-- Execution: each call is re-dispatched (loopback HTTP) to the REST route as the calling user (single-use internal capability), so validation, ownership (403 for other users' resources) and side effects are identical to the dashboard
-- Results: JSON → pretty-printed text; `text/*` → text; images → image content (desktop screenshot); other binaries (workspace `.tar.gz`) → embedded blob resource; any response body above 16 MiB is abandoned while streaming and reported as a tool error; route errors → tool error `HTTP <status>: <message>`
+- Generated at runtime from the REST API's OpenAPI spec: one tool per documented route (`snake_case(operationId)`) — ~90 tools for an admin, e.g. `create_container`, `update_container_settings`, `reorder_containers`, `rebuild_container` (with `async`), `exec_command`, `send_tmux_keys`, `capture_tmux_window`, `get_desktop_screenshot`, `send_desktop_input`, `upload_to_workspace`, `download_workspace`, `list_environments`, `update_environment`, `reset_environment` (admin), `list_account_ssh_keys`, `create_account_ssh_key`, `rename_account_ssh_key`, `delete_account_ssh_key`, `get_account_rex`, `update_account_rex`, `list_git_repos`, `list_users`, …
+- No capability / instruction / init-script tools
+- Excluded: worker-self, setup, health and internal routes (proxies, WebSockets, `/api/rex-gateway/windows`), and `x-mcp: false` routes (own-password set/remove, worker export/import)
+- Admin-only routes (`x-admin-only`) are hidden from regular users' tool lists
+- Input schemas from path + query + JSON body; descriptions = summary + description; annotations from the HTTP method; schema violations rejected before the route runs
+- Execution: re-dispatched over loopback HTTP (`node:http`, no client-side timeout — calls longer than 300 s, e.g. a 600 s `exec_command`, complete) to the REST route as the calling user (single-use internal capability); the MCP request's cancellation aborts the route call
+- Results: JSON → text; `text/*` → text; images → image content; other binaries → blob resource; bodies over 16 MiB are abandoned while streaming and reported as an error; route errors → `HTTP <status>: <message>`
+- The worker-scoped MCP endpoint for agents inside workers is §31.4
 
+---
+
+## 30. Worker Boot & Runtime
+
+### 30.1 Image layout
+- Ubuntu 24.04 worker image with Node 26 LTS; everything Agentor-owned lives in `/opt/agentor` (`bin/`, `lib/`, `boot.d/`, `agents/`, `apps/`, `rex-gateway/`, `tmux.conf`, loading screen), copied as the last image layers; `agentor` is on PATH (`/usr/local/bin/agentor`)
+- `ENTRYPOINT /opt/agentor/bin/boot`; `HEALTHCHECK tmux has-session -t main`
+- Includes `iproute2` (`ss`), `psmisc`, the Rex binary (used only by the gateway), passwordless sudo for `agent` via `/etc/sudoers.d/agent`
+
+### 30.2 Boot phases
+- The boot runs `/opt/agentor/boot.d/NN-*.sh` in order, each in its own bash process under a timeout (0 = none) with stdin `/dev/null`; a failure or timeout marks the phase `warn` and the boot continues — only the critical phases (tmux, agent data when the volume is not writable) abort it; a phase file that cannot even be sourced runs as a plain step named after its file and is marked `warn` instead of stopping the loop (so a malformed tunable never skips the setup and launch phases while the boot still reports ready)
+- Tunables (`AGENTOR_SETUP_TIMEOUT`, `AGENTOR_CLONE_TIMEOUT`, `AGENTOR_SETTINGS_ATTEMPTS`, `AGENTOR_SETTINGS_TIMEOUT`, `AGENTOR_API_TIMEOUT`) accept surrounding blanks and one pair of quotes; any other non-number falls back to the default with a warning; `0` means no limit for the setup and clone timeouts
+
+  | Phase | Label | Timeout |
+  |---|---|---|
+  | tmux | Terminal session (hidden, critical) | 15 s |
+  | agent-data | Agent data (critical) | 180 s |
+  | env | Environment | 15 s |
+  | config | Worker settings | attempts × (timeout + 5) + 15 s (93 s by default) |
+  | ssh-keys | SSH keys | 30 s |
+  | agents | Agent setup | 300 s |
+  | docker | Docker daemon | 60 s |
+  | display | Display stack (websockify on 127.0.0.1:6081 + service gate on 6080, x11vnc localhost only) | 30 s |
+  | editor | Code editor (code-server on 127.0.0.1:8444 + service gate on 8443) | 30 s |
+  | git | Git configuration | 60 s |
+  | repos | Repositories | `AGENTOR_CLONE_TIMEOUT` (900 s) |
+  | firewall | Network firewall | 30 s |
+  | setup | Setup scripts | 2 × `AGENTOR_SETUP_TIMEOUT` + 60 s |
+  | launch | Launch (after READY) | 30 s |
+
+- The animated loading screen in tmux window 0 shows 12 phases (`TOTAL|12`) with millisecond timings, then is replaced by the init window
+- `/run/agentor/boot-status.json`: `{ state: booting | ready | failed, startedAt, readyAt, settingsSource: live | baked, log, phases: [{ id, label, status, kind, critical, exitCode, durationMs }] }`; `agentor status [--json]` prints it
+- Logs: `/var/log/agentor/boot.log` (previous boot `boot.prev.log`), `setup-environment.log`, `setup-worker.log`, daemon logs (size-capped); boot output also goes to the container log
+- `docker stop` ends a worker quickly (no stuck PID 1)
+- **Service gate** (`/opt/agentor/bin/service-gate`, dependency-free Node, supervised daemons `editor-gate` / `desktop-gate`): code-server and noVNC listen on loopback only; the gate on 8443 / 6080 forwards HTTP and WebSocket upgrades (streamed) only with the container's worker token in `X-Agentor-Worker-Token` (stripped before forwarding) and answers 403 otherwise — so other workers on the shared Docker network cannot open this worker's editor or desktop; without a token it refuses everything
+- tmux forces `base-index 0`, `pane-base-index 0` and `renumber-windows off` after the user's `~/.tmux.conf`, and the tmux phase moves the first window back to index 0, so window 0 (`main`) and its protection (§24.3) survive a user's `base-index 1`
+
+### 30.3 Live settings & fallback
+- The config phase fetches `GET /api/worker-self/settings` (up to 6 attempts, ~15 s) and uses the **live** setup / init scripts, exposed APIs and platform access; if the orchestrator is unreachable it falls back to the scripts baked into the `ENVIRONMENT` / `WORKER` JSON, marks the phase `warn` and records `settingsSource: baked`
+- Thanks to the stopped-create-then-start sequence (§24.2) the first fetch succeeds right after create, restart, rebuild, unarchive and import
+- `environment` in the live settings is the environment the worker **runs** (its built one; a switched `environmentId` waits for the rebuild)
+- Repos are cloned from the baked `WORKER` JSON (list changes apply on rebuild; a missing repo directory is cloned again at every start)
+
+### 30.4 Setup scripts & init windows
+- **Setup** (after the firewall, so under the network policy): the environment's `setupScript`, then the worker's; each runs as `agent` (passwordless sudo) in `/workspace` via `run-script` (memfd, no temp file), with stdin `/dev/null`, killed after `AGENTOR_SETUP_TIMEOUT` (default 1800 s; exit 124 "timed out"; 0 = no limit); output goes prefixed `[setup:environment]` / `[setup:worker]` to the container log and raw (between `=== … start` / `=== exit N` lines) to `/var/log/agentor/setup-<kind>.log`; when the supervisor is interrupted or killed (SIGINT / SIGTERM / SIGHUP) the script's process group is ended too (SIGKILL after 5 s); a failing script marks the phase `warn` and the next script still runs; background processes a script starts survive it
+- **Init**: tmux session `main`; window 0 is named `main` and runs the environment's `initScript` if set, else the worker's, else a plain shell; when both are set the worker's runs in window 1 named `init`
+- Init windows carry the tmux option `@agentor-init` = `environment` | `worker` | `shell` and their own pane-died hook: when the script exits a clean `bash` replaces it (the script is not re-run until the next start); ordinary windows close when their process exits
+- Window 0 can never be renamed or closed through the API (§24.3)
+- Scripts apply at every container start: a restart or rebuild picks up edited scripts without `pendingRebuild`
+
+### 30.5 Environment in every shell
+- Phases export `WORKER_ID`, `EXPOSE_*`, `AGENTOR_PLATFORM_ACCESS`, the agent manifests' env (e.g. `CLAUDE_CONFIG_DIR`), the environment's `envVars` (values literal) and `GH_TOKEN` (when GitHub is authenticated) into `/run/agentor/env.sh` (0600)
+- Loaded by `/etc/profile.d/agentor.sh`, `BASH_ENV`, the first line of `/etc/bash.bashrc` and the tmux global environment — so tmux windows, `docker exec … bash -c`, `sh -lc`, interactive bash and SSH-app logins / commands all see the same variables (plain `sh -c` under `docker exec` does not). tmux shells and init windows load `env.sh` themselves too, so variables too large for tmux's environment (≈16 KB) still arrive; daemons never inherit the boot runner's internals
+- Environment `envVars` lines with names the boot depends on (`PHASE_*`, internal `AGENTOR_*`, `AGENT_*`, `ENVIRONMENT`, `WORKER`, `ORCHESTRATOR_URL`, `EXPOSE_*`, `BASH_ENV`, `ENV`, `IFS`, `TMUX*`, …) are skipped with a warning and the env phase shows `warn` (the API already refuses them, §24.7)
+
+### 30.6 Platform guide (skill `agentor`)
+- One hardcoded guide (`orchestrator/server/platform/agentor-skill.md`, YAML frontmatter `name: agentor` with broad trigger text), served by `GET /api/worker-self/platform-guide` with the calling worker's display name, id, environment, platform access, exposed APIs and orchestrator URL filled in; `agentor guide` prints it
+- Sections: what Agentor is; this worker; what survives what — persist your project (only `/workspace` and agent data survive a rebuild → install everything else in the worker's setup script, start servers in its init script, idempotent and non-interactive, test with `agentor setup run`, prove with `agentor rebuild`); reconfigure this worker (platform access levels); the platform as the user (`owner`: `agentor api`, worker MCP); worker-self API; port mappings; domain mappings; tmux; git, credentials, SSH keys; apps, remote access, Rex; env vars, firewall, Docker; usage limits; troubleshooting
+- Installed as `<skillsDir>/agentor/SKILL.md` for every agent at every boot (§26.4)
+- **One-time legacy cleanup** per agent-data volume (marker `legacy-platform-content-v1`): the four built-in capability skill directories (`<skillsDir>/agentor-{port-mapping,domain-mapping,usage,tmux}`) are deleted — skills generated from users' own capabilities stay; generated instruction files (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`) whose first line is `platform-guide` followed by a `====` line are renamed to `<file>.agentor-legacy`; any other user content (own skills, own instruction files) is left untouched
+
+### 30.7 `agentor` CLI
+- A thin client over `/api/worker-self/*` (no login — the orchestrator identifies the worker by its address plus the worker token, which the CLI sends as `X-Agentor-Worker-Token` on every call); `agentor --help` and `agentor <command> --help`
+- Commands: `info`, `status [--json]`, `settings [get]`, `settings patch JSON|@FILE|-`, `rebuild`, `restart`, `setup show|set|edit|clear|run [worker|environment|all]`, `init show|set|edit|clear|restart [worker|environment] [--force]`, `guide`, `env show|list|use ID`, `ssh-keys sync|list`, `ports list|add|rm` (`--type localhost|external`), `domains list|add|rm|status` (`--base-domain`, `--protocol`, `--path`, `--wildcard`, `--auth USER:PASSWORD`), `usage [refresh]`, `api METHOD PATH [JSON|@FILE|-]`, `mcp-url`
+- Help ends with the current platform access and what each level allows (none: read-only; self: + own settings and scripts, rebuild, restart; owner: + the whole platform as the user)
+- `setup run` runs the setup scripts now like a start does; `init restart` (re)starts an init script in its window — without an init window it takes over window 0 only while that is an idle shell, otherwise it opens a new `init` window — and refuses to restart the window it runs in (checked before anything is changed) unless `--force`; `setup|init show` fall back to this boot's settings copy (with a note) when the orchestrator is unreachable
+- `env use` = `PATCH /settings {environmentId}` (applies on the next rebuild; until then the old environment stays in force); `env show` shows the environment the worker runs; `settings patch` with `repos` replaces the whole list (help says to send the current entries back with the change); `api` goes through the platform proxy (path with or without `/api`; gives up after 900 s, `AGENTOR_API_TIMEOUT` changes it)
+- 403 errors explain which environment setting is missing (expose flag, `self`, `owner`, or a deleted environment); exit codes: 1 on errors, 2 on usage errors (unknown commands, an option without its value such as `agentor ports add --type`)
+
+---
+
+## 31. Platform Access & Worker Self-Control
+
+### 31.1 Platform access levels
+- Set per environment (`platformAccess`, §7.2 / §24.7) and enforced **live** on every worker-self call from the environment the worker **runs** — the one its container was built with: editing that environment's level applies at once (the baked env vars and agent MCP config follow on the next start), while switching the worker to another environment applies only on its rebuild:
+  - **`none`** — read-only: `/info`, `/settings`, `/platform-guide`, `/ssh-keys`, status routes, and the port / domain / usage routes its environment exposes
+  - **`self`** — + change its own `displayName`, `setupScript`, `initScript`, `repos` (`PATCH /settings`), `POST /rebuild`, `POST /restart`
+  - **`owner`** — + `environmentId` changes (the default or the owner's own) and the whole platform as the owner (role `user`) through the platform proxy and the worker MCP endpoint; the agents get the `agentor` MCP server. `owner` is the owner's full power minus §31.2 — it can create workers on any of the owner's environments, so git provider withholding, the network policy and the Expose APIs flags constrain only `none` / `self` workers
+- A worker whose built environment was deleted (force delete, §24.7) runs the default environment until its rebuild; a worker whose **assigned** environment is missing without running an existing one gets `none` (fail closed); its `/settings` reports `worker.environmentMissing: true` and scripts / exposed APIs come from the default environment
+- Old environments without `platformAccess` migrate to `self` when they withhold every git provider or block the network (`block` / `block-all`), else `owner` (§24.7)
+- Exposed APIs (`exposeApis`) gate the worker-self port-mapping, domain-mapping and usage routes at every level (403 naming the environment and flag when disabled); an `owner` worker reaches the same data through the platform proxy regardless
+- 403 messages name the environment setting: "… needs platform access 'self', but this worker's environment "<name>" grants 'none'. The user can change it in the dashboard: Environments > <name> > Platform access."
+
+### 31.2 Worker policy (what workers may call)
+- Calls from inside a worker (platform proxy, worker MCP tools) act as the owner with the role `user` and are checked centrally in the `/api` auth middleware; denied (403 "not available to workers"): `/api/worker-self/**`, `/api/auth/**`, `/api/setup/**`, `/api/account/**`, `/api/users/**`, `/api/rex-gateway/**`, `/api/containers/import`, `/api/containers/:id/export`, and methods other than GET / HEAD / POST / PUT / PATCH / DELETE / OPTIONS
+- Paths are normalized before matching (percent-decoded, lower-cased, dot segments refused, duplicate / trailing slashes removed), so tricks like `%61ccount`, `%2e%2e`, `..%2f`, `//` or upper case cannot slip past
+- Workers cannot set host bind mounts or attach SSH keys through any route (§24.2), so a worker cannot escape via mounts or read keys it was not given; Docker-in-Docker follows the regular-user rule (`ALLOW_USER_DOCKER`), also for an admin's worker
+- Admin-only routes refuse (role `user`)
+
+### 31.3 Worker-self routes (`/api/worker-self/*`)
+- Public to the session middleware; each route identifies the calling worker by its **source IP** on the Docker network **and its worker token** (`requireWorkerSelf`): unknown IP (e.g. from the host) → 401; the container's token (`AGENTOR_WORKER_TOKEN`, 32 random bytes minted at every container creation — create, rebuild, unarchive, import — never persisted, logged or returned by any API) is required as `X-Agentor-Worker-Token` or `Authorization: Bearer` (the worker MCP endpoint also accepts `?token=`; elsewhere a query token is ignored) — missing / wrong / another worker's token → 401 "worker token missing or invalid"; a container created before worker tokens is accepted by address alone (one warning) until rebuilt; a container without a worker record (owner deleted) → 401; worker not running → 409; the IP cache is refreshed after every container start
+- The `agentor` CLI, the boot's settings / guide / SSH-key fetches and the agents' MCP registration send the token automatically; `AGENTOR_WORKER_TOKEN` is a reserved env var name
+- **Browser requests are refused** on every route (403): any `Origin` or `Sec-Fetch-Site` header, or a `Host` other than `agentor-orchestrator`, `localhost` or an IP literal (defeats CSRF and DNS rebinding from pages open in the worker's browser); the agentor CLI, curl and MCP clients are unaffected
+- Never MCP tools (tag `Worker Self`)
+
+  | Route | Gate | Behaviour |
+  |---|---|---|
+  | `GET /info` | — | `{ workerId, containerName, userId, status, displayName, environmentId, environmentName, platformAccess, exposeApis }` — the environment the worker runs |
+  | `GET /settings` | — | `{ worker: { id, displayName, environmentId (assigned), environmentMissing?, setupScript, initScript, repos, sshKeyIds, gitSigningKeyId, pendingRebuild }, environment: { id, name, builtIn, setupScript, initScript, platformAccess, exposeApis, networkMode, dockerEnabled } }` — `environment` is the one the worker runs (it differs from `worker.environmentId` while a switch waits for the rebuild) |
+  | `PATCH /settings` | `self` | `displayName` (live), `setupScript` / `initScript` (next start), `repos` (rebuild; replaces the list); `environmentId` needs `owner` + the default or an owner's environment (applies on rebuild; switching back clears `pendingRebuild`); mounts / SSH keys → 403; same validation as the dashboard; returns the GET shape |
+  | `POST /rebuild` | `self` | 202 `{ accepted, action, workerId }`, rebuild starts ~0.5 s later (the response reaches the worker first); 409 when a rebuild is already running |
+  | `POST /restart` | `self` | 202, restart ~0.5 s later |
+  | `GET /platform-guide` | — | `text/markdown` guide with placeholders filled (§30.6) |
+  | `GET /ssh-keys` | — | `{ keys: [{ id, name, publicKey, privateKey }], gitSigningKeyId }` for the keys attached to the calling worker (unresolvable ids skipped) |
+  | `ALL /platform/**` | `owner` | platform proxy (below) |
+  | `POST /mcp` | `owner` | worker MCP endpoint (§31.4); GET / DELETE → 405 |
+  | `GET /port-mapper/status`, `GET /domain-mapper/status` | — | counts of the **caller's own** mappings only (+ base domain config for domains) |
+  | `GET/POST /port-mappings`, `DELETE /port-mappings/:port` | `exposeApis.portMappings` | caller-scoped CRUD; `workerId` body fields ignored; deleting another worker's mapping → 403; duplicate port → 409; garbage port → 400; reserved 80/443 and unbindable ports → 409 (transactional) |
+  | `GET/POST /domain-mappings`, `POST /domain-mappings/batch`, `DELETE /domain-mappings/:id` | `exposeApis.domainMappings` | caller-scoped CRUD, same validation as `/api/domain-mappings` |
+  | `GET /usage`, `POST /usage/refresh` | `exposeApis.usage` | the owner's usage |
+  | any other path | — | 404 JSON (`workerSelfNotFound`) |
+
+- **Platform proxy** (`/api/worker-self/platform/<path>` → `/api/<path>`, a leading `api/` accepted): executed as the owner (role `user`) via loopback with a single-use internal capability; only `Content-Type`, `Accept` and `Content-Length` request headers are forwarded (forged cookies / internal-auth headers are dropped); bodies stream both ways with backpressure; status, content-length and content-encoding pass through; `set-cookie` and hop-by-hop headers are stripped; the upstream call is aborted when the client disconnects; no client-side timeout (calls longer than 300 s work); the worker policy (§31.2) is checked before dispatch; non-GET calls are logged
+- `/.well-known/<document>/api/worker-self/**` → 404 (no OAuth discovery for worker endpoints; prevents MCP clients from attempting OAuth)
+
+### 31.4 Worker MCP endpoint
+- `POST /api/worker-self/mcp` — stateless Streamable HTTP, no OAuth (source IP + worker token — header or `?token=`), requires `owner`, independent of `MCP_ENABLED`
+- Same tool generation as `/mcp`, bound to the owner with role `user` and filtered by the worker policy (~60 tools: no account, user, auth, setup, worker-self or export/import tools)
+- Instructions are prefixed with "# You are running inside an Agentor worker" naming the worker id, display name, container and owner, warning that rebuilding / stopping / deleting its own worker ends the session (prefer `agentor rebuild` or the async rebuild), pointing at the `agentor` skill, listing what is not available from inside a worker (account tools, attaching SSH keys or host mounts, export / import — the "SSH and signed commits" workflow is the user's) and that an environment switch applies on rebuild
+- Tool calls run like OAuth MCP calls (loopback, 16 MiB cap, no 300 s timeout) with the worker policy enforced again in the middleware
+- Registered automatically as MCP server `agentor` in every agent while access is `owner` (§26.3)
+
+---
+
+## 32. SSH Keys
+
+### 32.1 Account SSH key library
+- Per-user outbound key pairs, stored in `<DATA_DIR>/users/<userId>/ssh-keys.json` (mode 0600, never bind-mounted); private keys are never returned by any account route; admins see only their own keys
+- **Account → SSH → SSH keys** (`data-testid="ssh-keys-section"`): "Key pairs your workers use to sign git commits and to connect to other servers over SSH. …"
+  - **Generate key** (`ssh-key-generate`) → form (`ssh-key-form`) "Generate an Ed25519 key" with Name (`ssh-key-name-input`; help "Letters, digits, '.', '_' and '-'. Workers see the key as /run/agentor/ssh/<name>.") → **Generate** (`ssh-key-submit`) → a success panel (`ssh-key-generated`, `role="status"`) 'Key "<name>" generated' with the public key (`ssh-key-new-public`, select-all) + **Copy**, the hint to add it to GitHub / GitLab (authentication and/or signing key) or a server's `authorized_keys`, and Dismiss
+  - **Import key** (`ssh-key-import`) → "Import an existing key" with Name, Private key (`ssh-key-private-input`; "Unencrypted OpenSSH or PEM key (Ed25519, ECDSA or RSA). Passphrase-protected keys are not supported.") and optional Public key (`ssh-key-public-input`; must belong to the private key) → **Import**
+  - Form errors `ssh-key-error` (`role="alert"`); Cancel closes the form
+  - Empty state `ssh-keys-empty` "No SSH keys yet"; load errors with Retry
+  - Rows (`ssh-key-row`, `data-ssh-key-name`): name, type, fingerprint (`ssh-key-fingerprint`, `SHA256:…`), creation date; buttons "Copy public key of <name>", "Show/Hide public key of <name>" (reveals `ssh-key-public`), "Rename <name>" (inline input `ssh-key-rename-input` "New name for <name>" + Save / Cancel, inline error), "Delete <name>" → confirm 'Delete SSH key "<name>"?' ("It is detached from every worker that uses it and removed from running workers right away. …") → **Delete**; notices (`role="status"`) such as 'Deleted "<name>"'
+  - Copy falls back to the toast "Copy failed — select the key and copy it manually"
+- API (tag Account; MCP tools):
+  - `GET /api/account/ssh-keys` (`listAccountSshKeys`) → `SshKey[]` oldest first: `{ id, userId, name, publicKey, fingerprint, keyType, createdAt, updatedAt }`
+  - `POST /api/account/ssh-keys` (`createAccountSshKey`) `{ name, privateKey?, publicKey? }` → 201. Without `privateKey`: a new **Ed25519** key (OpenSSH `openssh-key-v1`, verifiable with `ssh-keygen -y` / `-l` / `-Y sign`). With `privateKey`: import of unencrypted OpenSSH keys (any type; RSA / ECDSA / Ed25519 checked for consistency) and PEM / PKCS#8 RSA, ECDSA (P-256/384/521) and Ed25519 keys (stored as OpenSSH; fingerprints match `ssh-keygen`); CRLF accepted
+  - 400: invalid name (1–64 of `A-Za-z0-9._-`, not starting with `.`, not ending in `.pub`), passphrase-protected key ("passphrase-protected keys are not supported"), a `.pub` pasted as private key, corrupt / truncated / unsupported key (x25519, PEM DSA, RSA < 1024 bits), `publicKey` mismatch or `publicKey` without `privateKey`; 409: duplicate name (case-insensitive)
+  - Public key line format: `<type> <base64> agentor:<name>`
+  - `PATCH /api/account/ssh-keys/:id` (`renameAccountSshKey`) `{ name }` → key material and fingerprint unchanged, comment follows the name; running workers with the key are re-synced (file renamed to `/run/agentor/ssh/<new name>`); 400 / 404 / 409
+  - `DELETE /api/account/ssh-keys/:id` (`deleteAccountSshKey`) → first detached from every worker of the user (`sshKeyIds`, `gitSigningKeyId`, incl. archived workers; running workers remove the files immediately), then deleted; 404 for another user's / unknown key
+  - Not available from inside workers (§31.2)
+- The inbound public key (`/api/account/ssh-key`, §24.15a) is separate
+
+### 32.2 Attaching keys to workers
+- New Worker / Worker Settings → SSH keys: the picker (`data-testid="ssh-key-picker"`) lists the user's keys as checkbox cards in a group named "Attached SSH keys" (name, key type, fingerprint, a "signs commits" badge on the signing key); "N attached keys are not in your account (deleted, or owned by another user)." when applicable
+- **Git signing key** select ("None" + the attached keys; disabled until a key is attached): "Signs every commit and tag made in the worker (gpg.format ssh). Add the key's public half to GitHub or GitLab as a signing key so commits show as verified."; unchecking the signing key also clears the selection
+- No keys yet: "You have no SSH keys yet." + **Add an SSH key**; otherwise a **Manage SSH keys** link — both close the worker modal and open Account → SSH
+- Loading / error states ("Couldn't load your SSH keys" with Retry)
+- Saved as `sshKeyIds` / `gitSigningKeyId` (live tier, §5.3); the server accepts only the worker owner's keys and a signing key that is attached
+
+### 32.3 Keys inside the worker
+- `agentor ssh-keys sync` (boot phase `ssh-keys`, before git and repos; and via `docker exec` by the orchestrator whenever the attachment or a key name changes) fetches `/api/worker-self/ssh-keys` (the response is staged on the `/run/agentor` tmpfs, never in `/tmp`; `list` keeps only the public fields and deletes it at once) and writes `/run/agentor/ssh/<name>` (0600, owner `agent`, memory-only tmpfs) + `<name>.pub`, removing stale files
+- A managed block at the end of `~/.ssh/config`: `Host *` with one `IdentityFile` per key and `StrictHostKeyChecking accept-new`; removed when no key is attached. `~/.ssh/known_hosts` is persisted in the agent data, so host keys accepted once survive rebuilds. A block whose END marker went missing loses only its stray BEGIN line (with a warning) — the rest of the file is kept
+- ssh offers every key in turn, so servers with a low `MaxAuthTries` may refuse users with six or more keys; the documented workaround (guide, `agentor ssh-keys --help`) is a `Host <server>` block with `IdentityFile /run/agentor/ssh/<name>` above the managed block (`IdentitiesOnly` is deliberately not set: it would hide ssh-agent keys)
+- Signing configured / unset as in §27.4; `agentor ssh-keys list` shows the attached keys (never private keys)
+- `git@<host>:` remotes of providers without a token, and `ssh` to other servers, use these keys
+- Keys never appear in exports (the tmpfs is excluded) and are not readable by web pages in the worker's browser (§31.3)
+
+---
+
+## 33. Rex Terminal Gateway
+
+### 33.1 Gateway container
+- Optional **one SSH endpoint** for the Rex terminal app: each of a user's workers becomes a Rex session, each tmux window a tab
+- Config (`.env.example`): `REX_GATEWAY` = `auto` (default — the container exists while at least one user has Rex enabled) | `off`; `REX_GATEWAY_PORT` (default `2222`, published on all interfaces); `REX_GATEWAY_HOST` (host shown to users; default: the public URL's host); `REX_GATEWAY_EGRESS` = `local` (default) | `any`. Invalid values fail orchestrator startup
+- Container `agentor-rex` (label `agentor.managed=rex` — never treated as a worker, nor routed by Traefik), image = the worker image, run as root with the gateway entrypoint and its own health check, `Init`, `no-new-privileges`, `NET_ADMIN` when egress is `local`; volume `agentor-rex-data` at `/var/lib/agentor-rex` (host keys and user homes survive restarts and recreates; known_hosts stays valid); only on the network `agentor-rex-net`, which the orchestrator joins with the alias `agentor-orchestrator` (the gateway is NOT on `agentor-net`)
+- Recreated when the worker image, port, egress mode or container spec version changes; removed when no (unbanned) user has Rex enabled or `REX_GATEWAY=off`; adopted (not recreated) after an orchestrator restart; the orchestrator leaves `agentor-rex-net` again when no gateway is wanted
+- An orchestrator self-update creates the replacement on its primary network and connects `agentor-rex-net` afterwards, so the update works on Docker < 25 too
+- Each orchestrator labels its gateway with an owner id and never touches another installation's gateway (it reports an error naming `docker rm -f agentor-rex` instead)
+- Gateway logs are collected with source `rex` (§23)
+
+### 33.2 Accounts & SSH
+- Turning Rex on creates a Unix account for the user (group `agentor-rex`, home on the volume), username derived from the email's local part (lower-case, unique, avoiding system and other users' names — also when two users enable Rex at the same moment: all Rex store changes run on one queue); the account records its owning user, so an account registered to another owner is wiped (home, processes, temp files) and created fresh instead of being inherited; the account's `authorized_keys` is the user's **inbound SSH public key** (Account → SSH) — kept in sync when it changes (old key refused)
+- sshd: key-only, `AllowGroups agentor-rex` (the `agent` and system accounts are refused), local forwarding only (needed for Rex's Unix-socket forward; remote forwards, X11, agent forwarding and tunnels off), `REX_AUTOSTART=0`
+- Each account runs its own Rex server (restarted by a watchdog); turning Rex off deletes the account and its sessions (workers and tmux windows are untouched) — the account is locked first, its processes killed until none are left, then `userdel` runs and its home and temp files go; the registry entry is dropped only after that (a failure is retried, the username stays); turning it on again keeps the username and issues a new internal token (the old token stops working)
+- **Bans**: a banned user's Rex access counts as off — attach and window routes refuse (4403 / 403), the account is removed within one sync tick (15 s), and unbanning restores it while Rex is still enabled
+- Egress `local`: gateway accounts can reach only Docker's DNS and the orchestrator's own address on its port — not workers, not the Docker host behind the bridge gateway, not other accounts' loopback services, not the internet (IPv6 blocked too); the orchestrator pushes its current address to the gateway, which re-applies it after a restart; worker-self routes refuse the gateway (401)
+- `users/<id>/rex.json` (0600) holds `{ enabled, username, token }`; tokens never appear in logs; deleting a user removes their record and gateway account
+
+### 33.3 Session / tab sync
+- Agentor → Rex (every 5 s per enabled user plus on worker events, debounced; backoff up to 60 s on errors; a restarted Rex server triggers a full resync):
+  - every non-archived worker → one session labelled with its display name, **in worker order**; reorder and rename follow within ~1 s
+  - every tmux window of a running worker → one tab (block label `agentor:<workerId>:@N`, tab label = window name) attached through `agentor-attach`; new / closed windows appear / disappear within ~1–2 s
+  - a stopped worker → one placeholder tab whose text follows the worker's state (stopped, starting, error, removing); restart restores the real tabs; sessions are created together with this tab, so no empty, unlabelled session is ever left behind
+  - archived or deleted worker → session destroyed; unarchive brings it back; rebuild remaps the tabs to the new container
+- Rex → Agentor:
+  - closing a mapped tab (or a split pane) kills its tmux window (after 750 ms) — never window 0, whose tab reopens; destroying a whole session leaves the windows alone
+  - a tab whose attach program **exited** (Rex reports `child_exited` first) is not a user close: its tmux window stays and the tab is reopened (backing off 2 s → 60 s if it keeps exiting); dead tabs are found and replaced, also after a restart or an event-stream gap
+  - when a worker's windows cannot be listed (exec error, timeout) its tabs are left alone and kills / renames are retried, instead of treating it as "no windows"
+  - renaming a tab renames the tmux window (sanitized to `[A-Za-z0-9_-]`); renaming a session is reverted to the worker's display name
+  - moving a session reorders the workers (the user's sessions trade global positions, §24.2); a move the user makes right after a dashboard reorder is kept (the manager's own moves are recognised by their session + target pair)
+  - **user-opened tabs / splits** in a worker's session: the account shell calls `POST /api/rex-gateway/windows` `{ workerId, blockId }` (Bearer token, gateway source address; 401 bad token, 403 not the gateway, 400 bad body, 404 unknown / foreign worker, 409 not running) → a new tmux window is created and claimed, the tab relabels itself and attaches — no duplicate tab is added by the sync; without a worker it falls back to a login shell
+- The gateway ignores workers that do not belong to the account's user (ownership checked on every kill / rename / reorder)
+
+### 33.4 Attach
+- `agentor-attach <workerId> <@N>` (in the gateway) connects to `WS /ws/rex/attach/:workerId/:windowId?token=…` (`@N` or `%40N`): requires a valid Rex token **and** the gateway's address on `agentor-rex-net` **and** ownership of the worker
+- The server attaches a per-tab tmux session that links the window (`status off`, `prefix None`, `destroy-unattached on`, `TERM=xterm-256color`, `COLORTERM=truecolor`), so the tab shows exactly the worker's window, resizes it, and ends when the window is killed
+- Close codes: 4400 bad URL, 4401 bad / revoked token (or deleted user), 4403 not from the gateway (host or worker), not the user's worker, or a banned user, 4404 window or worker gone, 1011 attach failed or the windows could not be listed, 1013 the orchestrator is still starting; the client exits only on 4404 (Rex closes the tab); on 4400 / 4401 / 4403 (and missing config files) it keeps the message on screen and retries every 30–60 s, re-reading the token; on 1011 / 1013 / network errors it reconnects quickly with backoff; input typed before the first output is sent once connected
+- After an orchestrator restart the attach and window routes answer 503 / close 1013 until the Rex store and worker list are loaded (then wait up to 10 s for the first sync), and the account shell waits up to 45 s for the orchestrator, so reconnecting tabs survive the restart
+
+### 33.5 Account → Rex section & API
+- Section `data-testid="account-rex"`, heading "Rex terminal gateway", "Open all of your workers' terminals in the Rex app through one SSH endpoint."
+  - Loading "Loading Rex access…"; load error `rex-error` with Retry
+  - Unavailable (`REX_GATEWAY=off`, or no Rex API): `rex-unavailable` "Rex gateway is not available on this server" + "An administrator can turn it on with the REX_GATEWAY setting."
+  - Switch `rex-enable` "Enable Rex access" ("Creates your account on the gateway and keeps a Rex session per worker."); toggle errors `role="alert"`
+  - When enabled: status badge `rex-status` (Gateway running / Gateway starting / Gateway error); the section polls every 2 s while the gateway is `starting`
+  - The server's `message` (problems, a missing public key) is shown (`rex-message`); without a saved public key a warning (`rex-no-ssh-key`, "The gateway signs you in with your SSH public key, and you have not saved one yet.") with **Add a public key** → Account → SSH
+  - When enabled: the SSH address `rex-ssh-url` (`ssh://<user>@<host>:<port>`, "Copy SSH address") and the command `rex hosts add agentor <sshUrl>` (`rex-hosts-command`, "Copy Rex command"); copy shows a check mark or a toast on failure
+  - How it works: every worker is one session in worker order (stopped workers show a status tab); every tmux window is one tab kept in sync; a new tab creates a tmux window; closing a tab ends that window (the main window stays)
+- `GET /api/account/rex` (`getAccountRex`) → `{ available, enabled, username, host, port, sshUrl, hasSshKey, gatewayStatus: off | starting | running | error, message? }` (`sshUrl` empty while disabled; `starting` while the account is being set up; `error` when the gateway or the sync failed)
+- `PUT /api/account/rex` (`updateAccountRex`) `{ enabled }` → the same shape (waits, bounded, for the gateway and the first sync); 400 bad body; 409 when `REX_GATEWAY=off`
+- Owner-only; denied to workers; the System Settings modal shows the gateway section (§11.1)
+
+---
+
+## 34. Runtime & Dependencies (user-visible)
+
+- Orchestrator image: Node 26 (Alpine); Nuxt 4, Nuxt UI 4, Vue 3, xterm.js 6, better-auth 1.7, MCP SDK 2, dockerode 5, TypeScript 6
+- Worker image: Ubuntu 24.04, Node 26 LTS (NodeSource), self-updating Claude Code and Antigravity CLIs, Codex CLI, Playwright browsers at `/opt/ms-playwright` (no duplicate Firefox), gh, glab, code-server, VS Code CLI, Docker CE (DinD), Chromium, the Rex binary
+- The daily image refresh smoke-tests the agent CLIs and tools in both images before promoting `latest` — incl. `rex version`, `agentor --help`, the install-hook links, a syntax check of every worker script and a root re-run of `install-hooks`
+- One orchestrator per Docker daemon is assumed for worker discovery, Traefik and the log collector (the Rex gateway is owner-labelled, §33.1)

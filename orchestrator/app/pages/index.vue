@@ -1,39 +1,45 @@
 <script setup lang="ts">
 import type { ComponentPublicInstance } from 'vue';
-import type { ContainerInfo, CreateContainerRequest, UpdateContainerSettingsRequest } from '~/types';
+import type { ContainerInfo } from '~/types';
 
 useHead({ title: 'Agentor' });
 
-const toast = useToast();
-const { gitProviders } = useGitProviders();
-const { containers, refresh: refreshContainers, createContainer, stopContainer, restartContainer, rebuildContainer, removeContainer, updateContainerSettings } = useContainers();
-const { archivedWorkers, refresh: refreshArchived, archiveWorker, unarchiveWorker, deleteArchivedWorker } = useArchivedWorkers();
+// Keep the worker and archived lists polling for the whole dashboard (cards,
+// mapping panels and the placeholder read the same module-level lists).
+const { containers } = useContainers();
+useArchivedWorkers();
+
 const {
   rootNode,
   focusedNodeId,
-  tabs,
-  activeTabId,
-  openTab,
   closeTab,
-  closeTabsForContainer,
-  renameContainerTabs,
   focusGroup,
   moveTab,
   splitWithTab,
   resizeNodes,
   activateTab,
+  renameContainerTabs,
 } = useSplitPanes();
 
-// Shared state: the empty-pane placeholder opens the same modal.
-const showCreateModal = useState<boolean>('create-worker-modal-open', () => false);
-const showImportModal = ref(false);
-const showEnvironmentsModal = ref(false);
-const showCapabilitiesModal = ref(false);
-const showInstructionsModal = ref(false);
-const showInitScriptsModal = ref(false);
-const showSettingsModal = ref(false);
-const showUsersModal = ref(false);
-const showAccountModal = ref(false);
+// Pane tab labels are stored with the (persisted) layout. Keep them in step
+// with the polled list, so a worker renamed elsewhere — by an agent through
+// the agentor CLI or MCP, or in another tab — does not keep its old name in
+// the tab strip. Tabs of workers no longer listed keep their last name.
+watch(containers, (list) => {
+  for (const c of list) renameContainerTabs(c.id, workerLabel(c));
+}, { immediate: true });
+const actions = useWorkerActions();
+const {
+  createWorkerOpen,
+  environmentsOpen,
+  environmentsFocusId,
+  accountOpen,
+  accountSection,
+  systemSettingsOpen,
+  usersOpen,
+  openEnvironments,
+  openAccount,
+} = useDashboardModals();
 
 const {
   sidebarWidth,
@@ -86,14 +92,32 @@ function closeSidebarOnMobile() {
   });
 }
 
+const quickSwitcherOpen = ref(false);
+const { isMac } = useDevice();
+
+/** ⌘K (Ctrl+K elsewhere) toggles the quick switcher. Capture phase, so the
+ * terminal does not see it first. Off Apple keyboards a focused terminal keeps
+ * Ctrl+K — it is the shell's kill-line there. */
+function onShortcutKeydown(event: KeyboardEvent) {
+  if (event.key.toLowerCase() !== 'k' || event.altKey || event.shiftKey) return;
+  if (isMac.value ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return;
+  if (!isMac.value && event.target instanceof Element && event.target.closest('.xterm')) return;
+  // Never on top of another open dialog (e.g. while editing settings).
+  if (!quickSwitcherOpen.value && document.querySelector('[role="dialog"][data-state="open"]')) return;
+  event.preventDefault();
+  event.stopPropagation();
+  quickSwitcherOpen.value = !quickSwitcherOpen.value;
+}
+
 function onDocumentKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape' || event.defaultPrevented) return;
   if (!isMobile.value || isCollapsed.value) return;
-  // A modal opened from the overlay closes first; the overlay stays. Only an
-  // open modal (or a dialog holding focus) counts — a terminal text view in a
-  // hidden pane tab must not swallow Escape.
+  // A modal or menu opened from the overlay closes first; the overlay stays.
+  // Only an open dialog / menu (or one holding focus) counts — a terminal text
+  // view in a hidden pane tab must not swallow Escape.
   const target = event.target instanceof Element ? event.target : null;
-  if (target?.closest('[role="dialog"]') || document.querySelector('[role="dialog"][data-state="open"]')) return;
+  if (target?.closest('[role="dialog"], [role="menu"]')) return;
+  if (document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"]')) return;
   toggleSidebar();
 }
 
@@ -103,185 +127,52 @@ function onSidebarHandleKeydown(event: KeyboardEvent) {
   nudgeWidth(event.key === 'ArrowRight' ? sidebarKeyboardStep : -sidebarKeyboardStep);
 }
 
-onMounted(() => document.addEventListener('keydown', onDocumentKeydown));
-onUnmounted(() => document.removeEventListener('keydown', onDocumentKeydown));
+let stopPaneOpened: (() => void) | null = null;
 
-// Worker ids with a lifecycle action in flight (the card shows a spinner).
-const busyIds = reactive(new Set<string>());
+onMounted(() => {
+  document.addEventListener('keydown', onDocumentKeydown);
+  document.addEventListener('keydown', onShortcutKeydown, true);
+  stopPaneOpened = onWorkerPaneOpened(closeSidebarOnMobile);
+});
+onUnmounted(() => {
+  document.removeEventListener('keydown', onDocumentKeydown);
+  document.removeEventListener('keydown', onShortcutKeydown, true);
+  stopPaneOpened?.();
+});
 
-/** True (and tells the user) when another action for this worker is still running. */
-function isBusy(id: string, label: string): boolean {
-  if (!busyIds.has(id)) return false;
-  toast.add({
-    title: `${label} not started`,
-    description: 'Another action for this worker is still running — try again when it has finished.',
-    color: 'warning',
-    icon: 'i-lucide-loader-circle',
-  });
-  return true;
+/** A worker was created or imported in the New Worker modal: show it and open its terminal. */
+function onWorkerAdded(container: ContainerInfo) {
+  void actions.workerAdded(container);
 }
 
-/** Runs a worker action: ignores repeats while one is in flight for the same
- * worker and reports failures as a toast. `id` null = not tied to a worker. */
-async function runAction(id: string | null, label: string, fn: () => Promise<unknown>) {
-  if (id !== null) {
-    if (isBusy(id, label)) return;
-    busyIds.add(id);
-  }
-  try {
-    await fn();
-  } catch (err) {
-    console.warn(`[agentor] ${label} failed`, err);
-    toast.add({
-      title: `${label} failed`,
-      description: fetchErrorMessage(err, `${label} failed`),
-      color: 'error',
-      icon: 'i-lucide-alert-circle',
-    });
-  } finally {
-    if (id !== null) busyIds.delete(id);
-  }
-}
+// The New Worker modal's "Manage" links (environments, SSH keys) close it and
+// open the next modal once its exit transition finished (`after:leave`) —
+// opening the next dialog earlier would stack their backdrops. A timer covers
+// a modal that does not forward `after:leave`.
+let pendingAfterCreate: { next: () => void; timer: ReturnType<typeof setTimeout> } | null = null;
 
-function handleOpenLogs() {
-  openTab('__logs__', 'Logs', 'logs');
-  closeSidebarOnMobile();
-}
-
-function handleOpenTab(containerId: string, type: 'terminal' | 'desktop' | 'apps' | 'editor') {
-  const container = containers.value.find((c) => c.id === containerId);
-  const name = container?.displayName || shortName(container?.id || containerId.slice(0, 12));
-  openTab(containerId, name, type);
-  closeSidebarOnMobile();
-}
-
-function handleCreate(request: CreateContainerRequest) {
-  return runAction(null, 'Create worker', async () => {
-    const container = await createContainer(request);
-    // Auto-open terminal tab immediately — the container is already starting
-    if (container) handleOpenTab(container.id, 'terminal');
-  });
-}
-
-function handleStop(id: string) {
-  return runAction(id, 'Stop', () => stopContainer(id));
-}
-
-function handleRestart(id: string) {
-  return runAction(id, 'Restart', () => restartContainer(id));
-}
-
-function handleDownloadWorkspace(id: string) {
-  const link = document.createElement('a');
-  link.href = `/api/containers/${id}/workspace`;
-  link.download = '';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-}
-
-function onWorkerImported(container: ContainerInfo) {
-  return runAction(null, 'Refresh workers', async () => {
-    await refreshContainers();
-    if (container) handleOpenTab(container.id, 'terminal');
-  });
-}
-
-// The busy check runs before confirm() so a second click while the action is
-// still running does not ask again for an action that will be ignored.
-function handleRebuild(id: string) {
-  if (isBusy(id, 'Rebuild')) return;
-  if (!confirm('Rebuild this worker? The container will be destroyed and recreated with the latest image. Workspace data is preserved.')) return;
-  return runAction(id, 'Rebuild', async () => {
-    closeTabsForContainer(id);
-    const rebuilt = await rebuildContainer(id);
-    if (rebuilt) handleOpenTab(rebuilt.id, 'terminal');
-  });
-}
-
-function handleRemove(id: string) {
-  if (isBusy(id, 'Remove')) return;
-  if (!confirm('Remove this container and delete all workspace data? This cannot be undone.')) return;
-  return runAction(id, 'Remove', async () => {
-    closeTabsForContainer(id);
-    await removeContainer(id);
-    await refreshArchived();
-  });
-}
-
-function handleArchive(id: string) {
-  if (isBusy(id, 'Archive')) return;
-  if (!confirm('Archive this worker? The container will be removed but workspace data will be preserved.')) return;
-  return runAction(id, 'Archive', async () => {
-    closeTabsForContainer(id);
-    await archiveWorker(id);
-    await refreshContainers();
-  });
-}
-
-function handleUpdate(id: string, patch: UpdateContainerSettingsRequest, rebuild: boolean) {
-  return runAction(id, rebuild ? 'Save & rebuild' : 'Save settings', async () => {
-    const updated = await updateContainerSettings(id, patch);
-    // Open tab labels are captured at open time — refresh them in place when the
-    // display name (a live edit) changed.
-    if (patch.displayName && updated) {
-      renameContainerTabs(id, updated.displayName || patch.displayName);
-    }
-    // Rebuild-requiring edits only take effect after a rebuild. When the user
-    // chose "Save & Rebuild", apply them now (no confirm — the choice is explicit).
-    if (rebuild) {
-      closeTabsForContainer(id);
-      const rebuilt = await rebuildContainer(id);
-      if (rebuilt) handleOpenTab(rebuilt.id, 'terminal');
-    }
-  });
-}
-
-function handleUnarchive(id: string) {
-  return runAction(id, 'Unarchive', async () => {
-    await unarchiveWorker(id);
-    await refreshContainers();
-  });
-}
-
-function handleDeleteArchived(id: string) {
-  if (isBusy(id, 'Delete')) return;
-  if (!confirm('Permanently delete this archived worker? All workspace data will be lost.')) return;
-  return runAction(id, 'Delete', () => deleteArchivedWorker(id));
-}
-
-// Cross-modal navigation: CreateContainerModal's "Manage" buttons close the
-// current modal and queue a follow-up modal to open once the exit transition
-// finishes (UModal emits `after:leave` when that is safe). Setting the next
-// modal before the transition completes would stack their backdrops.
-const pendingModalAfterCreateClose = ref<'environments' | 'initScripts' | null>(null);
-
-function openEnvironmentsFromModal() {
-  pendingModalAfterCreateClose.value = 'environments';
-  showCreateModal.value = false;
-}
-
-function openInitScriptsFromModal() {
-  pendingModalAfterCreateClose.value = 'initScripts';
-  showCreateModal.value = false;
+function openAfterCreateCloses(next: () => void) {
+  createWorkerOpen.value = false;
+  if (pendingAfterCreate) clearTimeout(pendingAfterCreate.timer);
+  pendingAfterCreate = { next, timer: setTimeout(onCreateModalClosed, 400) };
 }
 
 function onCreateModalClosed() {
-  const next = pendingModalAfterCreateClose.value;
-  pendingModalAfterCreateClose.value = null;
-  if (next === 'environments') showEnvironmentsModal.value = true;
-  else if (next === 'initScripts') showInitScriptsModal.value = true;
+  if (!pendingAfterCreate) return;
+  const { next, timer } = pendingAfterCreate;
+  clearTimeout(timer);
+  pendingAfterCreate = null;
+  next();
 }
-
 </script>
 
 <template>
   <!-- `isolate` keeps the shell's z-indexes (overlay, backdrop, expand button)
        below the body-level portals of modals, menus and tooltips. -->
-  <div class="app-shell isolate flex bg-white dark:bg-gray-950 text-gray-800 dark:text-gray-200">
+  <div class="app-shell isolate flex bg-default text-default">
     <a
       href="#main-content"
-      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[60] focus:px-3 focus:py-2 focus:rounded-md focus:bg-white dark:focus:bg-gray-900"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[60] focus:px-3 focus:py-2 focus:rounded-md focus:bg-default focus:ring-2 focus:ring-primary"
     >Skip to panes</a>
 
     <!-- Mobile backdrop -->
@@ -304,34 +195,6 @@ function onCreateModalClosed() {
           'sidebar-dragging': isDragging,
         },
       ]"
-      :containers="containers"
-      :tabs="tabs"
-      :active-tab-id="activeTabId"
-      :archived-workers="archivedWorkers"
-      :busy-ids="busyIds"
-      @new-worker="showCreateModal = true"
-      @import-worker="showImportModal = true"
-      @manage-environments="showEnvironmentsModal = true"
-      @manage-capabilities="showCapabilitiesModal = true"
-      @manage-instructions="showInstructionsModal = true"
-      @manage-init-scripts="showInitScriptsModal = true"
-      @open-terminal="(cid) => handleOpenTab(cid, 'terminal')"
-      @open-desktop="(cid) => handleOpenTab(cid, 'desktop')"
-      @open-apps="(cid) => handleOpenTab(cid, 'apps')"
-      @open-editor="(cid) => handleOpenTab(cid, 'editor')"
-      @stop-container="handleStop"
-      @restart-container="handleRestart"
-      @rebuild-container="handleRebuild"
-      @remove-container="handleRemove"
-      @archive-container="handleArchive"
-      @update-container="handleUpdate"
-      @download-workspace="handleDownloadWorkspace"
-      @unarchive-worker="handleUnarchive"
-      @delete-archived-worker="handleDeleteArchived"
-      @open-settings="showSettingsModal = true"
-      @open-logs="handleOpenLogs"
-      @open-users="showUsersModal = true"
-      @open-account="showAccountModal = true"
       @toggle-collapse="toggleSidebar"
     />
 
@@ -386,28 +249,22 @@ function onCreateModalClosed() {
     </main>
 
     <CreateContainerModal
-      v-model:open="showCreateModal"
-      :git-providers="gitProviders"
-      @create="handleCreate"
-      @manage-environments="openEnvironmentsFromModal"
-      @manage-init-scripts="openInitScriptsFromModal"
+      v-model:open="createWorkerOpen"
+      @created="onWorkerAdded"
+      @imported="onWorkerAdded"
+      @manage-environments="openAfterCreateCloses(() => openEnvironments())"
+      @manage-ssh-keys="openAfterCreateCloses(() => openAccount('ssh'))"
       @after:leave="onCreateModalClosed"
     />
 
-    <ImportWorkerModal
-      v-model:open="showImportModal"
-      @imported="onWorkerImported"
-    />
-
     <EnvironmentsModal
-      v-model:open="showEnvironmentsModal"
+      v-model:open="environmentsOpen"
+      :focus-environment-id="environmentsFocusId"
     />
 
-    <CapabilitiesModal v-model:open="showCapabilitiesModal" />
-    <InstructionsModal v-model:open="showInstructionsModal" />
-    <InitScriptsModal v-model:open="showInitScriptsModal" />
-    <SettingsModal v-model:open="showSettingsModal" />
-    <UsersModal v-model:open="showUsersModal" />
-    <AccountModal v-model:open="showAccountModal" />
+    <QuickSwitcher v-model:open="quickSwitcherOpen" />
+    <SettingsModal v-model:open="systemSettingsOpen" />
+    <UsersModal v-model:open="usersOpen" />
+    <AccountModal v-model:open="accountOpen" :initial-section="accountSection" />
   </div>
 </template>

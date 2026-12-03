@@ -84,7 +84,7 @@ async function handleSubmit() {
     }
     reload();
   } catch (err: any) {
-    error.value = err?.data?.statusMessage || err?.message || 'Setup failed';
+    error.value = fetchErrorMessage(err, 'Setup failed');
   } finally {
     loading.value = false;
   }
@@ -96,21 +96,19 @@ async function handleSubmit() {
     <div class="w-full max-w-md">
       <div class="text-center mb-8">
         <AppLogo class="block h-16 mx-auto mb-4" />
-        <h1 class="text-3xl font-bold text-gray-900 dark:text-gray-100">Welcome to Agentor</h1>
-        <p class="text-gray-500 dark:text-gray-400 mt-1">Create the first admin account to get started</p>
+        <h1 class="text-2xl font-semibold tracking-tight text-highlighted">Welcome to Agentor</h1>
+        <p class="mt-1 text-sm text-muted">Create the first admin account to get started</p>
       </div>
 
-      <div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800 p-6">
-        <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">Initial setup</h2>
+      <div class="rounded-xl border border-default bg-default p-6 shadow-sm">
+        <h2 class="mb-4 text-base font-semibold text-highlighted">Initial setup</h2>
 
         <!-- Method toggle — only shown when passkeys are enabled -->
-        <div v-if="passkeysEnabled" class="flex rounded-md bg-gray-100 dark:bg-gray-800 p-0.5 mb-4 text-sm">
+        <div v-if="passkeysEnabled" class="mb-4 flex rounded-lg bg-elevated p-1 text-sm" role="group" aria-label="Sign-in method">
           <button
             type="button"
-            class="flex-1 px-3 py-1.5 rounded transition-colors"
-            :class="mode === 'password'
-              ? 'bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-sm font-medium'
-              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'"
+            class="flex-1 rounded-md px-3 py-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+            :class="mode === 'password' ? 'bg-default font-medium text-highlighted shadow-xs' : 'text-muted hover:text-default'"
             :aria-pressed="mode === 'password'"
             @click="mode = 'password'"
           >
@@ -118,10 +116,8 @@ async function handleSubmit() {
           </button>
           <button
             type="button"
-            class="flex-1 px-3 py-1.5 rounded transition-colors"
-            :class="mode === 'passkey'
-              ? 'bg-white dark:bg-gray-700 text-gray-900 dark:text-white shadow-sm font-medium'
-              : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200'"
+            class="flex-1 rounded-md px-3 py-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+            :class="mode === 'passkey' ? 'bg-default font-medium text-highlighted shadow-xs' : 'text-muted hover:text-default'"
             :aria-pressed="mode === 'passkey'"
             @click="mode = 'passkey'"
           >
@@ -157,11 +153,11 @@ async function handleSubmit() {
             </UFormField>
           </template>
 
-          <p v-if="mode === 'passkey'" class="text-sm text-gray-600 dark:text-gray-400">
+          <p v-if="mode === 'passkey'" class="text-sm text-muted">
             Your browser will prompt you to register a passkey on this device. You won't need a password.
           </p>
 
-          <p v-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
+          <p v-if="error" role="alert" class="text-sm text-error">{{ error }}</p>
 
           <UButton type="submit" :loading="loading" block color="primary">
             {{ mode === 'passkey' ? 'Create admin with passkey' : 'Create admin & sign in' }}

@@ -1,6 +1,20 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker, uniquePort } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, uniquePort, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 /**
  * Regression tests for the unified Traefik architecture. Port mappings used to
@@ -60,7 +74,7 @@ test.describe('Unified Traefik (merged mapper)', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
       test.skip(!mapperStatus.enabled, 'Requires domain mapping to be enabled');
 
-      const worker = await createWorker(request, { displayName: `traefik-port-${Date.now()}` });
+      const worker = await newWorker(request, { displayName: `traefik-port-${Date.now()}` });
       try {
         // Pick a port unlikely to collide with other parallel tests.
         const port = 50000 + Math.floor(Math.random() * 10000);
@@ -87,7 +101,7 @@ test.describe('Unified Traefik (merged mapper)', () => {
       const { body: mapperStatus } = await api.getDomainMapperStatus();
       test.skip(!mapperStatus.enabled, 'Requires domain mapping to be enabled');
 
-      const worker = await createWorker(request, { displayName: `traefik-mixed-${Date.now()}` });
+      const worker = await newWorker(request, { displayName: `traefik-mixed-${Date.now()}` });
       const port = 50000 + Math.floor(Math.random() * 10000);
       const sub = `mix-${Date.now()}`;
       let createdDomainId: string | undefined;
@@ -151,7 +165,7 @@ test.describe('Unified Traefik (merged mapper)', () => {
   test.describe('Port mapping reconcile / drift recreate path', () => {
     test('a localhost port mapping toggled to external keeps working on the same port', async ({ request }) => {
       const api = new ApiClient(request);
-      const worker = await createWorker(request, { displayName: `traefik-drift-${Date.now()}` });
+      const worker = await newWorker(request, { displayName: `traefik-drift-${Date.now()}` });
       const port = uniquePort();
 
       try {
@@ -196,7 +210,7 @@ test.describe('Unified Traefik (merged mapper)', () => {
 
     test('removing the only port mapping cleanly tears down without wedging later reconciles', async ({ request }) => {
       const api = new ApiClient(request);
-      const worker = await createWorker(request, { displayName: `traefik-teardown-${Date.now()}` });
+      const worker = await newWorker(request, { displayName: `traefik-teardown-${Date.now()}` });
       const portA = uniquePort();
       const portB = uniquePort();
 

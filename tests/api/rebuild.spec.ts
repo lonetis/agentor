@@ -1,236 +1,152 @@
 import { test, expect } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker, waitForWorkerRunning } from '../helpers/worker-lifecycle';
-import { runInFreshWindow } from '../helpers/terminal-ws';
+import {
+  createWorker,
+  cleanupWorker,
+  createTestEnvironment,
+  cleanupEnvironment,
+  uniquePort,
+  waitForWorkerRunning,
+} from '../helpers/worker-lifecycle';
 
-test.describe('POST /api/containers/:id/rebuild', () => {
-  const createdContainerIds: string[] = [];
+/**
+ * Rebuild = destroy + recreate the worker's container with the current image
+ * and environment, keeping the worker (same UUID `id`, `containerName`), its
+ * settings, volumes and mappings. One worker carries every setting so a single
+ * rebuild checks that all of them survive.
+ */
+test.describe.serial('POST /api/containers/:id/rebuild', () => {
+  test.setTimeout(240_000);
 
-  test.afterEach(async ({ request }) => {
-    for (const id of createdContainerIds) {
-      await cleanupWorker(request, id);
-    }
-    createdContainerIds.length = 0;
+  let envId: string | undefined;
+  let worker: { id: string; containerId: string; containerName: string; [k: string]: any };
+  let current: { [k: string]: any };
+  const stamp = Date.now();
+  const displayName = `Rebuild-${stamp}`;
+  const initScript = '#!/bin/bash\necho "rebuild-test"';
+  const setupScript = 'echo "SETUP_RAN=$((40+2))" > /tmp/rebuild-setup';
+  const mountTarget = `/mnt/rebuild-mount-${stamp}`;
+  const port = uniquePort();
+
+  test.beforeAll(async ({ request }) => {
+    envId = (await createTestEnvironment(request, { networkMode: 'full', setupScript: 'echo rebuild-env' })).id;
+    worker = await createWorker(request, {
+      displayName,
+      environmentId: envId,
+      initScript,
+      setupScript,
+      mounts: [{ source: '/tmp', target: mountTarget, readOnly: true }],
+    });
+    current = worker;
+    const { status } = await new ApiClient(request).createPortMapping({
+      externalPort: port, internalPort: 8080, type: 'localhost', workerId: worker.id,
+    });
+    expect(status).toBe(201);
   });
 
-  test('rebuilds a running container and returns the same worker with a new Docker container', async ({ request }) => {
-    const container = await createWorker(request, { displayName: `Rebuild-${Date.now()}` });
+  test.afterAll(async ({ request }) => {
+    await new ApiClient(request).deletePortMapping(port).catch(() => {});
+    if (worker) await cleanupWorker(request, worker.id);
+    await cleanupEnvironment(request, envId);
+  });
+
+  test('rebuilds a running worker: same worker, new Docker container, settings kept', async ({ request }) => {
     const api = new ApiClient(request);
-
-    const { status, body } = await api.rebuildContainer(container.id);
+    const { status, body } = await api.rebuildContainer(worker.id);
     expect(status).toBe(200);
-    createdContainerIds.push(body.id);
 
-    // Worker identity (id) is STABLE across rebuild — it's the same worker.
-    expect(body.id).toBeTruthy();
-    expect(body.id).toBe(container.id);
-
-    // But the underlying Docker container is recreated (new containerId).
+    // Worker identity is STABLE across rebuild — it's the same worker...
+    expect(body.id).toBe(worker.id);
+    expect(body.containerName).toBe(worker.containerName);
+    // ...but the underlying Docker container is recreated.
     expect(body.containerId).toBeTruthy();
-    expect(body.containerId).not.toBe(container.containerId);
-
-    // Preserves metadata
-    expect(body.displayName).toBe(container.displayName);
+    expect(body.containerId).not.toBe(worker.containerId);
     expect(body.status).toBe('running');
-  });
 
-  test('rebuilt container reaches running state', async ({ request }) => {
-    const container = await createWorker(request);
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    await waitForWorkerRunning(request, body.id, 90_000);
-
-    const { body: containers } = await api.listContainers();
-    const found = containers.find((c: { id: string }) => c.id === body.id);
-    expect(found).toBeTruthy();
-    expect(found.status).toBe('running');
-  });
-
-  test('worker stays under the same id but the Docker container is replaced', async ({ request }) => {
-    const container = await createWorker(request);
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    // The worker is still present under the same stable id...
-    const { body: containers } = await api.listContainers();
-    const found = containers.find((c: { id: string }) => c.id === container.id);
-    expect(found).toBeTruthy();
-    // ...but the Docker container behind it was recreated.
-    expect(found.containerId).toBe(body.containerId);
-    expect(found.containerId).not.toBe(container.containerId);
-  });
-
-  test('preserves worker id and container name across rebuild', async ({ request }) => {
-    const container = await createWorker(request);
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    expect(body.id).toBe(container.id);
-    expect(body.containerName).toBe(container.containerName);
-  });
-
-  test('preserves displayName across rebuild', async ({ request }) => {
-    const displayName = `RebuildName-${Date.now()}`;
-    const container = await createWorker(request, { displayName });
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    expect(body.displayName).toBe(displayName);
-  });
-
-  test('preserves createdAt timestamp across rebuild', async ({ request }) => {
-    const container = await createWorker(request);
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    expect(body.createdAt).toBe(container.createdAt);
-  });
-
-  test('preserves initScript across rebuild', async ({ request }) => {
-    const initScript = '#!/bin/bash\necho "rebuild-test"';
-    const container = await createWorker(request, { initScript });
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    expect(body.initScript).toBe(initScript);
-  });
-
-  test('preserves host bind mounts across rebuild', async ({ request }) => {
-    test.setTimeout(240_000);
-    // Regression: rebuild() and unarchive() previously did not re-pass `mounts`
-    // to createWorkerContainer, silently dropping host bind mounts. The response
-    // metadata alone did NOT catch this (it was always set) — so we also verify
-    // the bind is actually LIVE in the rebuilt container via /proc/mounts.
-    const target = `/mnt/rebuild-mount-${Date.now()}`;
-    const container = await createWorker(request, {
-      mounts: [{ source: '/tmp', target, readOnly: true }],
+    // Metadata and settings survive.
+    expect(body).toMatchObject({
+      displayName,
+      createdAt: worker.createdAt,
+      environmentId: envId,
+      initScript,
+      setupScript,
+      sortOrder: worker.sortOrder,
     });
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    expect(Array.isArray(body.mounts)).toBe(true);
-    expect(body.mounts).toHaveLength(1);
-    expect(body.mounts[0].target).toBe(target);
-    expect(body.mounts[0].source).toBe('/tmp');
-
-    // The bind must be live in the rebuilt container (count computed at runtime
-    // so it cannot leak from the echoed command).
-    await waitForWorkerRunning(request, body.id, 120_000);
-    const out = await runInFreshWindow(
-      request,
-      body.id,
-      `echo "MNT=$(grep -ca '${target}' /proc/mounts)"`,
-      /MNT=\d/,
-      60_000,
-    );
-    const m = out.match(/MNT=(\d)/);
-    expect(m, `no computed mount line in:\n${out.slice(-300)}`).toBeTruthy();
-    expect(m![1]).toBe('1'); // bind mount active after rebuild
-  });
-
-  test('preserves the environment FK across rebuild', async ({ request }) => {
-    const api = new ApiClient(request);
-    const { body: env } = await api.createEnvironment({
-      name: `RebuildEnv-${Date.now()}`,
-      networkMode: 'block',
-      setupScript: 'echo rebuild-env',
-    });
-
-    try {
-      const container = await createWorker(request, { environmentId: env.id });
-      const { body } = await api.rebuildContainer(container.id);
-      createdContainerIds.push(body.id);
-
-      // The worker keeps its environmentId FK; the env config (networkMode etc.)
-      // is re-resolved live at rebuild time and not snapshotted onto the worker.
-      expect(body.environmentId).toBe(env.id);
-      expect(body.networkMode).toBeUndefined();
-    } finally {
-      await api.deleteEnvironment(env.id);
-    }
-  });
-
-  test('rebuilds a stopped container', async ({ request }) => {
-    const container = await createWorker(request);
-    const api = new ApiClient(request);
-
-    await api.stopContainer(container.id);
-    await new Promise(r => setTimeout(r, 1000));
-
-    const { status, body } = await api.rebuildContainer(container.id);
-    expect(status).toBe(200);
-    createdContainerIds.push(body.id);
-
-    expect(body.id).toBe(container.id);
-    expect(body.containerId).not.toBe(container.containerId);
-    expect(body.status).toBe('running');
-  });
-
-  test('rebuilding non-existent container returns error', async ({ request }) => {
-    const api = new ApiClient(request);
-    const { status } = await api.rebuildContainer('non-existent-id');
-    expect(status).toBeGreaterThanOrEqual(400);
-  });
-
-  test('preserves port mappings across rebuild (keyed by containerName)', async ({ request }) => {
-    const container = await createWorker(request);
-    const api = new ApiClient(request);
-
-    // Create a port mapping with a unique port to avoid parallel collisions
-    const port = 10000 + Math.floor(Math.random() * 50000);
-    await api.createPortMapping({
-      externalPort: port,
-      internalPort: 8080,
-      type: 'localhost',
-      workerId: container.id,
-    });
-
-    try {
-      const { body } = await api.rebuildContainer(container.id);
-      createdContainerIds.push(body.id);
-
-      // Mapping should still exist; containerName is the stable routing key so
-      // it does not change across rebuild, while the Docker container id does.
-      const { body: mappings } = await api.listPortMappings();
-      const found = mappings.find((m: { externalPort: number }) => m.externalPort === port);
-      expect(found).toBeTruthy();
-      expect(found.workerId).toBe(container.id);
-      expect(found.containerName).toBe(container.containerName);
-      expect(found.internalPort).toBe(8080);
-    } finally {
-      await api.deletePortMapping(port);
-    }
-  });
-
-  test('response includes all expected ContainerInfo fields', async ({ request }) => {
-    const container = await createWorker(request, { displayName: `Fields-${Date.now()}` });
-    const api = new ApiClient(request);
-
-    const { body } = await api.rebuildContainer(container.id);
-    createdContainerIds.push(body.id);
-
-    expect(typeof body.id).toBe('string');
-    expect(typeof body.containerId).toBe('string');
-    expect(typeof body.status).toBe('string');
-    expect(typeof body.createdAt).toBe('string');
-    expect(typeof body.imageName).toBe('string');
-    // Env config is not snapshotted onto the worker — only the FK is present.
+    expect(body.mounts).toEqual([{ source: '/tmp', target: mountTarget, readOnly: true }]);
+    expect(body.pendingRebuild).toBeFalsy();
+    // The environment config is re-resolved live, never snapshotted onto the worker.
     expect(body.networkMode).toBeUndefined();
     expect(body.exposeApis).toBeUndefined();
+    expect(typeof body.imageName).toBe('string');
+    expect(typeof body.imageId).toBe('string');
+
+    // The list agrees.
+    const { body: list } = await api.listContainers();
+    const found = list.find((c: { id: string }) => c.id === worker.id);
+    expect(found.containerId).toBe(body.containerId);
+    current = body;
+  });
+
+  test('the rebuilt container runs with the bind mount live and its scripts applied', async ({ request }) => {
+    // Regression: rebuild() once dropped host bind mounts while the metadata
+    // still listed them — check the mount inside the new container.
+    await waitForWorkerRunning(request, worker.id, 120_000);
+    const api = new ApiClient(request);
+    const { body } = await api.execCommand(worker.id, { command: `echo "MNT=$(grep -c '${mountTarget}' /proc/mounts)"` });
+    expect(body.stdout).toBe('MNT=1\n');
+    // The worker setup script ran again in the fresh container (computed value).
+    await expect.poll(async () => (await api.execCommand(worker.id, { command: 'cat /tmp/rebuild-setup 2>/dev/null' })).body.stdout, {
+      timeout: 90_000,
+    }).toBe('SETUP_RAN=42\n');
+  });
+
+  test('port mappings survive the rebuild (keyed by containerName)', async ({ request }) => {
+    const { body: mappings } = await new ApiClient(request).listPortMappings();
+    const found = mappings.find((m: { externalPort: number }) => m.externalPort === port);
+    expect(found).toBeTruthy();
+    expect(found.workerId).toBe(worker.id);
+    expect(found.containerName).toBe(worker.containerName);
+    expect(found.internalPort).toBe(8080);
+  });
+
+  test('rebuilds a stopped worker into a running one', async ({ request }) => {
+    const api = new ApiClient(request);
+    expect((await api.stopContainer(worker.id)).status).toBe(200);
+    const { status, body } = await api.rebuildContainer(worker.id);
+    expect(status).toBe(200);
+    expect(body.id).toBe(worker.id);
+    expect(body.containerId).not.toBe(current.containerId);
+    expect(body.status).toBe('running');
+    current = body;
+    await waitForWorkerRunning(request, worker.id);
+  });
+
+  test('async rebuild answers 202 at once and refuses a concurrent rebuild with 409', async ({ request }) => {
+    const api = new ApiClient(request);
+    const before = current.containerId;
+    const { status, body } = await api.rebuildContainerAsync(worker.id);
+    expect(status).toBe(202);
+    expect(body).toEqual({ accepted: true, id: worker.id });
+
+    // While it runs, another rebuild (async or not) is refused.
+    const second = await api.rebuildContainerAsync(worker.id);
+    expect(second.status).toBe(409);
+
+    // Poll the list until the new container runs.
+    await expect.poll(async () => {
+      const { body: list } = await api.listContainers();
+      const found = list.find((c: { id: string }) => c.id === worker.id);
+      return found && found.status === 'running' && found.containerId && found.containerId !== before;
+    }, { timeout: 120_000, intervals: [1000, 2000] }).toBe(true);
+
+    const { body: list } = await api.listContainers();
+    current = list.find((c: { id: string }) => c.id === worker.id);
+    expect(current.displayName).toBe(displayName);
+  });
+
+  test('rebuilding a non-existent worker returns 404', async ({ request }) => {
+    const api = new ApiClient(request);
+    expect((await api.rebuildContainer('non-existent-id')).status).toBe(404);
+    expect((await api.rebuildContainerAsync('00000000-0000-4000-8000-000000000000')).status).toBe(404);
   });
 });

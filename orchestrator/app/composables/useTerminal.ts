@@ -86,6 +86,11 @@ const DARK_THEME: ITheme = {
   cursor: '#58a6ff',
   selectionBackground: '#264f78',
   selectionInactiveBackground: '#264f7899',
+  // xterm 6 draws its own scrollbar (no native one to style with CSS); these
+  // match the --scrollbar-thumb colours in main.css.
+  scrollbarSliderBackground: '#30363d',
+  scrollbarSliderHoverBackground: '#484f58',
+  scrollbarSliderActiveBackground: '#484f58',
   black: '#0d1117',
   red: '#ff7b72',
   green: '#3fb950',
@@ -102,6 +107,9 @@ const LIGHT_THEME: ITheme = {
   cursor: '#0969da',
   selectionBackground: '#add6ff',
   selectionInactiveBackground: '#add6ff99',
+  scrollbarSliderBackground: '#d0d7de',
+  scrollbarSliderHoverBackground: '#afb8c1',
+  scrollbarSliderActiveBackground: '#afb8c1',
   black: '#24292f',
   red: '#cf222e',
   green: '#116329',
@@ -453,8 +461,8 @@ export function useTerminal() {
       fontSize: prefs.fontSize.value,
       cursorBlink: true,
       allowProposedApi: true,
+      // Alt+wheel fast-scrolls (xterm 6 hard-wires Alt as the modifier).
       scrollback: 10000,
-      fastScrollModifier: 'alt',
       altClickMovesCursor: false,
     });
     const fitAddon = new classes.FitAddon();

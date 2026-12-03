@@ -14,7 +14,7 @@ defineRouteMeta({
   },
 });
 
-import { useConfig, useInitScriptStore } from '../utils/services';
+import { useConfig, useRexGatewayManager } from '../utils/services';
 import { listGitProviders } from '../utils/git-providers';
 import { listAppTypes } from '../utils/apps';
 import { requireAdmin } from '../utils/auth-helpers';
@@ -69,6 +69,9 @@ export default defineEventHandler(async (event) => {
     items: [
       { key: 'DEFAULT_CPU_LIMIT', label: 'Default CPU Limit', value: config.defaultCpuLimit || 'unlimited', type: config.defaultCpuLimit ? 'number' : 'string' },
       { key: 'DEFAULT_MEMORY_LIMIT', label: 'Default Memory Limit', value: config.defaultMemoryLimit || 'unlimited', type: 'string' },
+      // Both hand a worker the host; off = admins only (see worker-privileges.ts).
+      { key: 'ALLOW_USER_DOCKER', label: 'Users may enable Docker-in-Docker', value: config.allowUserDocker, type: 'boolean' },
+      { key: 'ALLOW_USER_HOST_MOUNTS', label: 'Users may set host bind mounts', value: config.allowUserHostMounts, type: 'boolean' },
     ],
   });
 
@@ -142,6 +145,15 @@ export default defineEventHandler(async (event) => {
         label: 'Dashboard Auth',
         value: statusValue(!!config.dashboardAuthUser && !!config.dashboardAuthPassword),
         type: 'status',
+      });
+    }
+
+    if (config.reservedHosts.length > 0) {
+      domainItems.push({
+        key: 'domain.reservedHosts',
+        label: 'Reserved for the dashboard (no mappings)',
+        value: config.reservedHosts,
+        type: 'list',
       });
     }
 
@@ -247,20 +259,30 @@ export default defineEventHandler(async (event) => {
     ],
   });
 
-  // --- Init Scripts ---
-  const scriptItems: SettingItem[] = [];
-  for (const script of useInitScriptStore().list()) {
-    scriptItems.push({
-      key: `init-script.${script.id}`,
-      label: `${script.name}${script.builtIn ? '' : ' (custom)'}`,
-      value: script.content.replace('#!/bin/bash\n', ''),
-      type: 'string',
-    });
-  }
+  // --- Rex Gateway ---
+  const rex = useRexGatewayManager();
+  const rexStatus = rex.getStatus();
   sections.push({
-    id: 'init-scripts',
-    label: 'Init Scripts',
-    items: scriptItems,
+    id: 'rex-gateway',
+    label: 'Rex Gateway',
+    items: [
+      { key: 'REX_GATEWAY', label: 'Mode', value: config.rexGatewayMode, type: 'string' },
+      { key: 'REX_GATEWAY_PORT', label: 'SSH Port', value: config.rexGatewayPort, type: 'number' },
+      {
+        key: 'REX_GATEWAY_HOST',
+        label: 'Host shown to users',
+        value: process.env.REX_GATEWAY_HOST?.trim() ? config.rexGatewayHost : `${config.rexGatewayHost} (auto)`,
+        type: 'string',
+      },
+      { key: 'REX_GATEWAY_EGRESS', label: 'Account Egress', value: config.rexGatewayEgress, type: 'string' },
+      {
+        key: 'rex.status',
+        label: 'Gateway Status',
+        value: rexStatus.message ? `${rexStatus.status} — ${rexStatus.message}` : rexStatus.status,
+        type: 'string',
+      },
+      { key: 'rex.enabledUsers', label: 'Users with Rex enabled', value: rex.enabledUserCount(), type: 'number' },
+    ],
   });
 
   // --- App Types ---

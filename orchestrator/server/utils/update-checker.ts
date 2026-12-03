@@ -1,6 +1,7 @@
 import Docker from 'dockerode';
 import { orchestratorImageRef, type Config } from './config';
 import { basicAuthHeader, pullOptionsFor, registryCredential, type RegistryCredential } from './registry-auth';
+import { REX_NETWORK } from './rex-gateway';
 import type { ImageUpdateInfo, UpdateStatus, ApplyResult, UpdatableImage, PruneResult } from '../../shared/types';
 
 interface ImageRef {
@@ -409,16 +410,30 @@ export class UpdateChecker {
       HostConfig: info.HostConfig,
     };
 
-    // Reconstruct network config
-    const networks = info.NetworkSettings?.Networks;
-    if (networks && Object.keys(networks).length > 0) {
-      const endpointsConfig: Record<string, { Aliases?: string[] }> = {};
-      for (const [netName, netConfig] of Object.entries(networks)) {
-        endpointsConfig[netName] = {
-          Aliases: (netConfig as { Aliases?: string[] }).Aliases,
-        };
-      }
-      createOpts.NetworkingConfig = { EndpointsConfig: endpointsConfig };
+    // Reconstruct network config. Docker before 25 (API < 1.44) refuses a
+    // create with more than one endpoint, and the orchestrator can be on
+    // several networks (e.g. agentor-rex-net, joined at runtime for the Rex
+    // gateway). So the replacement is created on its primary network only and
+    // joined to the others before the swapper starts it.
+    const networks = Object.entries(info.NetworkSettings?.Networks ?? {});
+    // Docker < 26 lists the container's own short id among its aliases; it
+    // would point at the old container.
+    const ownAliases = new Set([info.Id.slice(0, 12), info.Config.Hostname].filter(Boolean));
+    const aliasesOf = (netConfig: unknown) => {
+      const aliases = ((netConfig as { Aliases?: string[] | null }).Aliases ?? []).filter((a) => !ownAliases.has(a));
+      return aliases.length > 0 ? aliases : undefined;
+    };
+    const mode = info.HostConfig.NetworkMode === 'default' ? 'bridge' : (info.HostConfig.NetworkMode ?? '');
+    // `host` / `none` / `container:<id>` take no other networks: keep as is.
+    const sharedStack = mode === 'host' || mode === 'none' || mode.startsWith('container:');
+    const primaryName = networks.some(([name]) => name === mode)
+      ? mode
+      : networks.find(([name]) => name !== REX_NETWORK)?.[0] ?? networks[0]?.[0];
+    const primary = sharedStack ? undefined : networks.find(([name]) => name === primaryName);
+    const extraNetworks = primary ? networks.filter(([name]) => name !== primaryName) : [];
+    if (primary) {
+      createOpts.HostConfig = { ...info.HostConfig, NetworkMode: primary[0] };
+      createOpts.NetworkingConfig = { EndpointsConfig: { [primary[0]]: { Aliases: aliasesOf(primary[1]) } } };
     }
 
     useLogger().info(`[update-checker] recreating orchestrator: ${containerName} with image ${newImage}`);
@@ -429,6 +444,19 @@ export class UpdateChecker {
 
     // Create replacement container (not started — host port bindings would conflict)
     const newContainer = await this.docker.createContainer(createOpts);
+    try {
+      // A created (not yet started) container can be connected; the endpoints
+      // come up when the swapper starts it.
+      for (const [netName, netConfig] of extraNetworks) {
+        await this.docker.getNetwork(netName).connect({
+          Container: newContainer.id,
+          EndpointConfig: { Aliases: aliasesOf(netConfig) },
+        });
+      }
+    } catch (err) {
+      await newContainer.remove({ force: true }).catch(() => {});
+      throw new Error(`could not attach the new orchestrator container to its networks: ${err instanceof Error ? err.message : String(err)}`);
+    }
 
     // Delegate the stop→remove→rename→start sequence to a one-shot swapper container.
     // We can't do this in-process because stopping our own container kills this process.

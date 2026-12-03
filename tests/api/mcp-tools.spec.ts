@@ -10,7 +10,7 @@ const CORE_TOOLS = [
   // workers + lifecycle
   'list_containers', 'create_container', 'update_container_settings', 'stop_container', 'restart_container',
   'rebuild_container', 'archive_container', 'delete_container', 'get_container_logs', 'suggest_display_name',
-  'list_archived_workers', 'unarchive_worker', 'delete_archived_worker',
+  'reorder_containers', 'list_archived_workers', 'unarchive_worker', 'delete_archived_worker',
   // interaction
   'exec_command', 'list_tmux_windows', 'create_tmux_window', 'rename_tmux_window', 'delete_tmux_window',
   'send_tmux_keys', 'capture_tmux_window', 'get_desktop_screenshot', 'send_desktop_input',
@@ -22,24 +22,37 @@ const CORE_TOOLS = [
   'get_domain_mapper_status',
   // configuration resources
   'list_environments', 'get_environment', 'create_environment', 'update_environment', 'delete_environment',
-  'list_capabilities', 'get_capability', 'create_capability', 'update_capability', 'delete_capability',
-  'list_instructions', 'get_instruction', 'create_instruction', 'update_instruction', 'delete_instruction',
-  'list_init_scripts', 'get_init_script', 'create_init_script', 'update_init_script', 'delete_init_script',
   // account, usage, metrics, git providers
   'get_current_user', 'update_account_profile', 'get_account_env_vars', 'put_account_env_vars',
   'get_account_ssh_key', 'put_account_ssh_key', 'get_account_agent_credentials', 'list_authorized_apps',
+  'list_account_ssh_keys', 'create_account_ssh_key', 'rename_account_ssh_key', 'delete_account_ssh_key',
+  'get_account_rex', 'update_account_rex',
   'get_usage', 'refresh_usage', 'list_worker_metrics', 'get_worker_metrics',
   'list_git_providers', 'list_git_repos', 'list_git_branches', 'create_git_repo',
 ];
 
 const ADMIN_TOOLS = [
-  'list_users', 'create_user', 'update_user', 'set_user_password', 'delete_user',
+  'list_users', 'create_user', 'update_user', 'set_user_password', 'delete_user', 'reset_environment',
   'get_logs', 'clear_logs', 'get_log_sources', 'get_settings', 'apply_updates', 'trigger_update_check', 'prune_images',
+];
+
+/** Capability, instruction and init-script resources were removed from the
+ * platform (one platform-guide skill + per-worker/environment scripts replace
+ * them) — their tools must be gone too. */
+const REMOVED_TOOLS = [
+  'list_capabilities', 'get_capability', 'create_capability', 'update_capability', 'delete_capability',
+  'list_instructions', 'get_instruction', 'create_instruction', 'update_instruction', 'delete_instruction',
+  'list_init_scripts', 'get_init_script', 'create_init_script', 'update_init_script', 'delete_init_script',
 ];
 
 const NEVER_EXPOSED = [
   // worker-internal (source-IP auth), first-run setup, health probe
-  'worker_self_info', 'worker_self_create_port_mapping', 'create_initial_admin', 'get_setup_status', 'health_check',
+  'worker_self_info', 'worker_self_create_port_mapping', 'worker_self_get_settings', 'worker_self_update_settings',
+  'worker_self_rebuild', 'worker_self_restart', 'worker_self_ssh_keys', 'worker_self_platform_guide',
+  'worker_self_platform_proxy', 'worker_self_mcp', 'worker_self_not_found',
+  'create_initial_admin', 'get_setup_status', 'health_check',
+  // Rex gateway internals (gateway-only auth) and WebSocket relays
+  'rex_gateway_create_window', 'ws_rex_attach', 'ws_terminal_default', 'ws_terminal_named', 'ws_logs',
   // credential management and multi-GB bundles stay out of MCP
   'set_own_password', 'remove_own_password', 'export_worker', 'import_worker',
 ];
@@ -73,6 +86,15 @@ test.describe('MCP tool catalog', () => {
     }
   });
 
+  test('has no tools for the removed capability / instruction / init-script resources', () => {
+    for (const name of REMOVED_TOOLS) {
+      expect(adminTools.has(name), name).toBe(false);
+    }
+    for (const name of adminTools.keys()) {
+      expect(name, name).not.toMatch(/capabilit|instruction|init_script/);
+    }
+  });
+
   test('every tool has a valid name, a description and an object input schema', () => {
     for (const tool of adminTools.values()) {
       expect(tool.name).toMatch(/^[a-z0-9_]{1,64}$/);
@@ -88,8 +110,18 @@ test.describe('MCP tool catalog', () => {
 
     const create = adminTools.get('create_container')!;
     expect(Object.keys(create.inputSchema.properties ?? {})).toEqual(
-      expect.arrayContaining(['displayName', 'environmentId', 'repos', 'mounts', 'initScript']),
+      expect.arrayContaining(['displayName', 'environmentId', 'repos', 'mounts', 'setupScript', 'initScript', 'sshKeyIds', 'gitSigningKeyId']),
     );
+
+    const reorder = adminTools.get('reorder_containers')!;
+    expect(reorder.inputSchema.required).toEqual(expect.arrayContaining(['ids']));
+
+    // update_environment's body is the plain EnvironmentInput schema (create wraps it in allOf).
+    const env = adminTools.get('update_environment')!;
+    const envProps = Object.keys(env.inputSchema.properties ?? {});
+    expect(envProps).toEqual(expect.arrayContaining(['id', 'name', 'setupScript', 'initScript', 'platformAccess', 'exposeApis']));
+    expect(envProps).not.toContain('enabledCapabilityIds');
+    expect(envProps).not.toContain('enabledInstructionIds');
 
     const input = adminTools.get('send_desktop_input')!;
     const action = (input.inputSchema.properties as Record<string, { enum?: string[] }>).action;
@@ -106,11 +138,11 @@ test.describe('MCP tool catalog', () => {
   test('the server explains Agentor to the agent', async () => {
     const instructions = admin.client.getInstructions() ?? '';
     expect(instructions).toContain('Agentor');
-    for (const concept of ['Worker', 'Environment', 'Capability', 'Instruction', 'Init script', 'Port mapping', 'Domain mapping']) {
+    for (const concept of ['Worker', 'Environment', 'Setup script', 'Init script', 'Platform access', 'SSH keys', 'Port mapping', 'Domain mapping']) {
       expect(instructions, concept).toContain(concept);
     }
     // The workflows reference real tool names.
-    for (const tool of ['create_container', 'send_tmux_keys', 'capture_tmux_window', 'exec_command', 'get_desktop_screenshot']) {
+    for (const tool of ['create_container', 'send_tmux_keys', 'capture_tmux_window', 'exec_command', 'get_desktop_screenshot', 'reorder_containers', 'reset_environment']) {
       expect(instructions).toContain(tool);
       expect(adminTools.has(tool), tool).toBe(true);
     }
@@ -132,6 +164,7 @@ test.describe('MCP tool catalog', () => {
       const tools = byName((await mcp.client.listTools()).tools);
       for (const name of CORE_TOOLS) expect(tools.has(name), name).toBe(true);
       for (const name of ADMIN_TOOLS) expect(tools.has(name), name).toBe(false);
+      for (const name of REMOVED_TOOLS) expect(tools.has(name), name).toBe(false);
     } finally {
       await mcp.close();
       await session.dispose();

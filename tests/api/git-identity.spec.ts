@@ -1,156 +1,92 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker, waitForWorkerRunning } from '../helpers/worker-lifecycle';
-import { TerminalWsClient } from '../helpers/terminal-ws';
+import {
+  createWorker,
+  cleanupWorker,
+  createTestEnvironment,
+  cleanupEnvironment,
+  waitForWorkerRunning,
+  waitForWorkerBooted,
+} from '../helpers/worker-lifecycle';
 
-/**
- * Helper: connect to terminal, run a command, return output.
- */
-async function execInWorker(containerId: string, command: string, timeoutMs = 30_000): Promise<string> {
-  const ws = new TerminalWsClient(containerId);
-  try {
-    await ws.connect();
-    await ws.waitForOutput(/[\$#>]\s*$/, 30_000);
-    ws.clearBuffer();
+// The admin created by global-setup.ts (the project-level session).
+const TEST_ADMIN_NAME = 'Test Admin';
+const TEST_ADMIN_EMAIL = 'admin@agentor.test';
 
-    const marker = `END_${Date.now()}_MK`;
-    ws.sendLine(`${command}; echo ${marker}`);
-    await ws.waitForOutput(new RegExp(`\\n${marker}\\n`), timeoutMs);
-
-    return ws.getBuffer();
-  } finally {
-    ws.close();
-  }
+/** exec as the agent user (no tmux echo) → stdout. */
+async function sh(request: APIRequestContext, id: string, command: string): Promise<string> {
+  const { status, body } = await new ApiClient(request).execCommand(id, { command, timeoutSeconds: 30 });
+  expect(status, JSON.stringify(body)).toBe(200);
+  return String(body.stdout);
 }
 
-test.describe.serial('Git identity — user-based config', () => {
-  let containerId: string;
+/** `git config --global user.name` / `user.email`, one per line. */
+const IDENTITY_CMD = 'git config --global user.name; git config --global user.email';
+
+/**
+ * A worker's git identity is the OWNER's profile (name + email), resolved live
+ * at create / rebuild / unarchive and passed in the `WORKER` env JSON — never
+ * stored on the worker. One worker goes through rebuild and archive/unarchive.
+ */
+test.describe.serial('Git identity — owner profile, resolved live', () => {
+  test.setTimeout(240_000);
+
+  let worker: { id: string; [k: string]: unknown };
+  let envId: string | undefined;
 
   test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request, { displayName: `GitId-${Date.now()}` });
-    containerId = container.id;
+    envId = (await createTestEnvironment(request)).id;
+    worker = await createWorker(request, { environmentId: envId, displayName: `GitId-${Date.now()}` });
+    // The git phase of the boot writes ~/.gitconfig.
+    await waitForWorkerBooted(request, worker.id);
   });
 
   test.afterAll(async ({ request }) => {
-    await cleanupWorker(request, containerId);
+    if (worker) await cleanupWorker(request, worker.id);
+    await cleanupEnvironment(request, envId);
   });
 
-  test('git user.name is set from creating user profile', async () => {
-    const output = await execInWorker(containerId, 'git config --global user.name');
-    expect(output).toContain('Test Admin');
+  test('git user.name / user.email are the creating user\'s profile', async ({ request }) => {
+    expect(await sh(request, worker.id, IDENTITY_CMD)).toBe(`${TEST_ADMIN_NAME}\n${TEST_ADMIN_EMAIL}\n`);
   });
 
-  test('git user.email is set from creating user profile', async () => {
-    const output = await execInWorker(containerId, 'git config --global user.email');
-    expect(output).toContain('admin@agentor.test');
+  test('the WORKER env var carries gitName and gitEmail', async ({ request }) => {
+    const out = await sh(request, worker.id, `tr '\\0' '\\n' < /proc/1/environ | sed -n 's/^WORKER=//p' | jq -r '.gitName, .gitEmail'`);
+    expect(out).toBe(`${TEST_ADMIN_NAME}\n${TEST_ADMIN_EMAIL}\n`);
   });
 
-  test('no git wrapper installed at /usr/local/bin/git', async () => {
-    const output = await execInWorker(containerId, 'test -f /usr/local/bin/git && echo EXISTS || echo ABSENT');
-    expect(output).toContain('ABSENT');
+  test('no git wrapper installed at /usr/local/bin/git', async ({ request }) => {
+    expect(await sh(request, worker.id, 'test -e /usr/local/bin/git && echo EXISTS || echo ABSENT; command -v git')).toBe('ABSENT\n/usr/bin/git\n');
   });
 
-  test('WORKER env var contains gitName and gitEmail', async () => {
-    const output = await execInWorker(containerId, 'echo "$WORKER" | jq -r ".gitName"');
-    expect(output).toContain('Test Admin');
-    const output2 = await execInWorker(containerId, 'echo "$WORKER" | jq -r ".gitEmail"');
-    expect(output2).toContain('admin@agentor.test');
-  });
-});
-
-test.describe.serial('Git identity — persists across rebuild', () => {
-  let containerId: string;
-
-  test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request, { displayName: `GitRebuild-${Date.now()}` });
-    containerId = container.id;
+  test('ContainerInfo does not expose gitName/gitEmail', async ({ request }) => {
+    // Resolved at build time, NOT snapshotted onto the worker record / API response.
+    expect(worker.gitName).toBeUndefined();
+    expect(worker.gitEmail).toBeUndefined();
+    const { body } = await new ApiClient(request).listContainers();
+    const found = body.find((c: { id: string }) => c.id === worker.id);
+    expect(found).toBeTruthy();
+    expect(found.gitName).toBeUndefined();
+    expect(found.gitEmail).toBeUndefined();
   });
 
-  test.afterAll(async ({ request }) => {
-    await cleanupWorker(request, containerId);
-  });
-
-  test('git identity set before rebuild', async () => {
-    const output = await execInWorker(containerId, 'git config --global user.name');
-    expect(output).toContain('Test Admin');
-  });
-
-  test('git identity persists after rebuild', async ({ request }) => {
-    const api = new ApiClient(request);
-    const { status, body } = await api.rebuildContainer(containerId);
+  test('git identity persists after a rebuild', async ({ request }) => {
+    const { status, body } = await new ApiClient(request).rebuildContainer(worker.id);
     expect(status).toBe(200);
-    containerId = body.id;
-    await waitForWorkerRunning(request, containerId, 90_000);
-
-    const nameOutput = await execInWorker(containerId, 'git config --global user.name');
-    expect(nameOutput).toContain('Test Admin');
-
-    const emailOutput = await execInWorker(containerId, 'git config --global user.email');
-    expect(emailOutput).toContain('admin@agentor.test');
-  });
-});
-
-test.describe.serial('Git identity — persists across archive/unarchive', () => {
-  let containerId: string;
-  let workerId: string;
-
-  test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request, { displayName: `GitArchive-${Date.now()}` });
-    containerId = container.id;
-    workerId = container.id;
-  });
-
-  test.afterAll(async ({ request }) => {
-    await cleanupWorker(request, containerId);
-  });
-
-  test('git identity set before archive', async () => {
-    const output = await execInWorker(containerId, 'git config --global user.email');
-    expect(output).toContain('admin@agentor.test');
+    expect(body.id).toBe(worker.id);
+    await waitForWorkerRunning(request, worker.id, 120_000);
+    await waitForWorkerBooted(request, worker.id);
+    expect(await sh(request, worker.id, IDENTITY_CMD)).toBe(`${TEST_ADMIN_NAME}\n${TEST_ADMIN_EMAIL}\n`);
   });
 
   test('git identity persists after archive and unarchive', async ({ request }) => {
     const api = new ApiClient(request);
-    await api.archiveContainer(containerId);
-
-    const { status, body } = await api.unarchiveWorker(workerId);
+    expect((await api.archiveContainer(worker.id)).status).toBe(200);
+    const { status, body } = await api.unarchiveWorker(worker.id);
     expect(status).toBe(200);
-    containerId = body.id;
-    await waitForWorkerRunning(request, containerId, 90_000);
-
-    const nameOutput = await execInWorker(containerId, 'git config --global user.name');
-    expect(nameOutput).toContain('Test Admin');
-
-    const emailOutput = await execInWorker(containerId, 'git config --global user.email');
-    expect(emailOutput).toContain('admin@agentor.test');
-  });
-});
-
-test.describe('Git identity — container API response', () => {
-  const createdContainerIds: string[] = [];
-
-  test.afterEach(async ({ request }) => {
-    for (const id of createdContainerIds) {
-      await cleanupWorker(request, id);
-    }
-    createdContainerIds.length = 0;
-  });
-
-  test('ContainerInfo does not expose gitName/gitEmail — resolved live from the owner', async ({ request }) => {
-    const container = await createWorker(request, { displayName: `GitFields-${Date.now()}` });
-    createdContainerIds.push(container.id);
-
-    // Git identity is the owner's profile, resolved at build time and passed to
-    // the worker via the WORKER env var (verified above) — it is NOT snapshotted
-    // onto the worker record / API response.
-    expect(container.gitName).toBeUndefined();
-    expect(container.gitEmail).toBeUndefined();
-
-    const api = new ApiClient(request);
-    const { body } = await api.listContainers();
-    const found = body.find((c: { id: string }) => c.id === container.id);
-    expect(found).toBeTruthy();
-    expect(found.gitName).toBeUndefined();
-    expect(found.gitEmail).toBeUndefined();
+    expect(body.id).toBe(worker.id);
+    await waitForWorkerRunning(request, worker.id, 120_000);
+    await waitForWorkerBooted(request, worker.id);
+    expect(await sh(request, worker.id, IDENTITY_CMD)).toBe(`${TEST_ADMIN_NAME}\n${TEST_ADMIN_EMAIL}\n`);
   });
 });

@@ -20,6 +20,8 @@ export interface AttachOptions {
   // logs since container start are captured. Use sinceNow=true on orchestrator
   // startup to avoid re-ingesting historical entries already on disk.
   sinceNow?: boolean;
+  // Capture logs from this Unix time (seconds) on; takes precedence over sinceNow.
+  sinceSeconds?: number;
 }
 
 export class LogCollector {
@@ -39,13 +41,17 @@ export class LogCollector {
   // Attach to the orchestrator's own container so framework/runtime stdout
   // (Nuxt, Nitro, Vite, console.warn outside useLogger, unhandled errors) is
   // captured alongside intentional useLogger() output. Source is 'orchestrator'.
+  // Reads from the start of this server process (`performance.timeOrigin`;
+  // in dev the server worker, which restarts on code changes), so lines printed
+  // before this plugin ran (e.g. Nitro's "Listening on") are kept, while output
+  // of an earlier lifetime — already on disk — is not replayed.
   async attachSelf(): Promise<void> {
     try {
       const id = hostname();
       const container = this.docker.getContainer(id);
       const info = await container.inspect();
       const name = (info.Name || '').replace(/^\//, '') || id;
-      await this.attach(name, info.Id, 'orchestrator', undefined, { sinceNow: true });
+      await this.attach(name, info.Id, 'orchestrator', undefined, { sinceSeconds: Math.floor(performance.timeOrigin / 1000) });
     } catch {
       // Not running in Docker or container not visible — skip silently.
     }
@@ -65,6 +71,7 @@ export class LogCollector {
 
       let source: LogSource;
       if (labelValue === 'traefik') source = 'traefik';
+      else if (labelValue === 'rex') source = 'rex';
       else source = 'worker';
 
       // Workers carry no `agentor.display-name` label (labels are deliberately
@@ -96,7 +103,9 @@ export class LogCollector {
         stderr: true,
         timestamps: true,
       };
-      if (options.sinceNow) {
+      if (options.sinceSeconds !== undefined) {
+        logsOpts.since = options.sinceSeconds;
+      } else if (options.sinceNow) {
         logsOpts.since = Math.floor(Date.now() / 1000);
       }
       const stream = await container.logs(logsOpts);

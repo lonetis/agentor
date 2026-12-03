@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /**
@@ -16,11 +16,16 @@ export class UserScopedJsonStore<K, V> {
   protected filename: string;
   protected keyFn: (item: V) => K;
   private saveQueues = new Map<string, Promise<void>>();
+  /** File mode for the per-user files; unset = the process default (umask).
+   * Stores holding secrets that are never bind-mounted into a worker (e.g. SSH
+   * private keys) pass 0o600. */
+  private readonly fileMode?: number;
 
-  constructor(dataDir: string, filename: string, keyFn: (item: V) => K) {
+  constructor(dataDir: string, filename: string, keyFn: (item: V) => K, opts: { fileMode?: number } = {}) {
     this.dataDir = dataDir;
     this.filename = filename;
     this.keyFn = keyFn;
+    this.fileMode = opts.fileMode;
   }
 
   async init(): Promise<void> {
@@ -192,7 +197,10 @@ export class UserScopedJsonStore<K, V> {
       // swap) can then only leave a stray `.tmp` file, never a truncated store
       // that crashes the next boot's parse.
       const tmpPath = `${filePath}.tmp.${process.pid}`;
-      await writeFile(tmpPath, JSON.stringify(items, null, 2));
+      await writeFile(tmpPath, JSON.stringify(items, null, 2), this.fileMode !== undefined ? { mode: this.fileMode } : undefined);
+      // `mode` only applies when the file is created; a temp file left behind
+      // by a crash keeps its old mode otherwise.
+      if (this.fileMode !== undefined) await chmod(tmpPath, this.fileMode);
       await rename(tmpPath, filePath);
     } catch (err) {
       useLogger().error(`[user-scoped-store] failed to save ${filePath}: ${err instanceof Error ? err.message : err}`);

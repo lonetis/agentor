@@ -1,7 +1,8 @@
 import Docker from 'dockerode';
-import { mkdir, rm, chown, stat, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, rm, chown, stat, writeFile, readFile, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { Config } from './config';
+import { AGENT_CREDENTIAL_MAPPINGS } from './agent-config';
 
 type StorageMode = 'volume' | 'directory';
 
@@ -19,16 +20,21 @@ function assertSafeUserId(userId: string): void {
   }
 }
 
+/** The agent-data volume inside a worker (the worker's agents directory). */
+const WORKER_AGENT_DATA_DIR = '/home/agent/.agent-data';
+
 /** Relative paths inside a worker's agents directory where the orchestrator
  * pre-creates empty mountpoint files. Docker Desktop's virtiofs refuses to
  * nest a file bind mount inside a directory bind mount unless the target
  * already exists on the host, so we touch these files before starting the
- * container and then bind the per-user credential file on top. */
-const CREDENTIAL_MOUNT_POINTS = [
-  '.claude/.credentials.json',
-  '.codex/auth.json',
-  '.gemini/antigravity-cli/antigravity-oauth-token',
-];
+ * container and then bind the per-user credential file on top. Derived from
+ * the agent registry, so a new agent's credential file is covered too. */
+const CREDENTIAL_MOUNT_POINTS = AGENT_CREDENTIAL_MAPPINGS
+  .filter((m) => m.containerPath.startsWith(`${WORKER_AGENT_DATA_DIR}/`))
+  .map((m) => m.containerPath.slice(WORKER_AGENT_DATA_DIR.length + 1));
+
+/** Scratch space of worker exports and imports (`<DATA_DIR>/tmp`). */
+const TEMP_DIR_NAME = 'tmp';
 
 export class StorageManager {
   private docker: Docker;
@@ -52,6 +58,35 @@ export class StorageManager {
   }
 
   async init(): Promise<void> {
+    await this.clearTempDir();
+    await this.detectMode();
+  }
+
+  /** `<DATA_DIR>/tmp` — where worker exports are materialised and import
+   * uploads are unpacked before they are streamed / restored. */
+  getTempDir(): string {
+    return join(this.dataDir, TEMP_DIR_NAME);
+  }
+
+  /** Empty `<DATA_DIR>/tmp` at startup. Every export / import removes its own
+   * directory when it finishes, so anything left there belongs to an operation
+   * the previous process did not finish (crash, self-update, restart) — often a
+   * multi-GB `rootfs.tar.gz` that would otherwise fill the data volume over
+   * time. Nothing can be in flight yet: this runs before the server answers. */
+  private async clearTempDir(): Promise<void> {
+    const dir = this.getTempDir();
+    try {
+      const leftovers = await readdir(dir);
+      if (leftovers.length === 0) return;
+      await Promise.all(leftovers.map((name) => rm(join(dir, name), { recursive: true, force: true })));
+      useLogger().info(`[storage] removed ${leftovers.length} leftover export/import temp entr${leftovers.length === 1 ? 'y' : 'ies'} from ${dir}`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+      useLogger().warn(`[storage] could not clean ${dir}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  private async detectMode(): Promise<void> {
     const hostname = process.env.HOSTNAME;
     if (!hostname) {
       useLogger().info('[storage] HOSTNAME not set — falling back to volume mode');
@@ -94,12 +129,6 @@ export class StorageManager {
       this.mode = 'volume';
       this.dataRef = this.config.dataVolume;
     }
-  }
-
-  /** Bind string for mounting the data directory (used by Traefik) */
-  getDataBind(readOnly = false): string {
-    const suffix = readOnly ? ':ro' : '';
-    return `${this.dataRef}:/data${suffix}`;
   }
 
   /** Bind string for a worker's workspace. Directory mode nests the path inside
@@ -296,15 +325,9 @@ export class StorageManager {
     await mkdir(join(this.dataDir, 'traefik-certs'), { recursive: true });
   }
 
-  /** Ensure self-signed cert directory exists (directory mode only) */
-  async ensureSelfSignedCertDir(): Promise<void> {
-    if (this.mode !== 'directory') return;
-    await mkdir(join(this.dataDir, 'selfsigned-certs'), { recursive: true });
-  }
-
   /** In-container path of the built-in defaults directory
-   * (`/data/defaults/`) — holds seeded capabilities, instructions, init scripts,
-   * and environments that ship with the platform. */
+   * (`/data/defaults/`) — holds the built-in default environment (seeded once,
+   * then edited by admins). */
   getDefaultsDir(): string {
     return join(this.dataDir, 'defaults');
   }

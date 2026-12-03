@@ -7,7 +7,7 @@ defineRouteMeta({
     operationId: 'getLogs',
     'x-admin-only': true,
     parameters: [
-      { name: 'sources', in: 'query', schema: { type: 'string' }, description: 'Comma-separated log sources (orchestrator,worker,traefik)' },
+      { name: 'sources', in: 'query', schema: { type: 'string' }, description: 'Comma-separated log sources (orchestrator,worker,traefik,rex)' },
       { name: 'sourceIds', in: 'query', schema: { type: 'string' }, description: 'Comma-separated container names' },
       { name: 'levels', in: 'query', schema: { type: 'string' }, description: 'Comma-separated log levels (debug,info,warn,error)' },
       { name: 'since', in: 'query', schema: { type: 'string' }, description: 'ISO 8601 timestamp — entries with timestamp >= since (inclusive)' },

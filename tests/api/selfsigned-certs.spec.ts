@@ -1,6 +1,20 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+
+// Test workers run in a lightweight environment (no Docker-in-Docker → not
+// privileged, no -docker volume): one per Playwright worker process.
+let lightEnvId: string | undefined;
+const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+  createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+test.beforeAll(async ({ request }) => {
+  lightEnvId = (await createTestEnvironment(request)).id;
+});
+
+test.afterAll(async ({ request }) => {
+  await cleanupEnvironment(request, lightEnvId);
+});
 
 test.describe('Self-Signed Certificates', () => {
   test.describe('GET /api/domain-mapper/status', () => {
@@ -90,7 +104,7 @@ test.describe('Self-Signed Certificates', () => {
 
       if (!selfSignedDomain) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `ss-https-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -122,7 +136,7 @@ test.describe('Self-Signed Certificates', () => {
 
       if (!selfSignedDomain) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `ss-tcp-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -153,7 +167,7 @@ test.describe('Self-Signed Certificates', () => {
 
       if (!selfSignedDomain) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `ss-http-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -189,7 +203,7 @@ test.describe('Self-Signed Certificates', () => {
 
       if (!selfSignedDomain) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `ss-wc-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -227,13 +241,16 @@ test.describe('Self-Signed Certificates', () => {
 
       if (!mapperStatus.enabled) return;
 
+      // Not the dashboard's base domain: a bare-domain wildcard there would also
+      // match the reserved dashboard host (dashboard-host-reservation.spec.ts).
+      const dashHost = mapperStatus.dashboardUrl ? new URL(mapperStatus.dashboardUrl).hostname : '';
       const selfSignedDomain = mapperStatus.baseDomainConfigs?.find(
-        (c: { challengeType: string }) => c.challengeType === 'selfsigned'
+        (c: { domain: string; challengeType: string }) => c.challengeType === 'selfsigned' && !dashHost.endsWith(`.${c.domain}`)
       );
 
       if (!selfSignedDomain) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const { status, body } = await api.createDomainMapping({
           subdomain: '',
@@ -267,7 +284,7 @@ test.describe('Self-Signed Certificates', () => {
 
       if (!selfSignedDomain) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `ss-auth-${Date.now()}`;
         const { status, body } = await api.createDomainMapping({
@@ -333,7 +350,7 @@ test.describe('Self-Signed Certificates', () => {
 
       if (!selfSignedDomain) return;
 
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       try {
         const uniqueSub = `ss-batch-${Date.now()}`;
         const { status, body } = await api.createDomainMappingsBatch({

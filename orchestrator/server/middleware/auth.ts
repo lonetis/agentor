@@ -1,6 +1,7 @@
 import { createError, getHeader, getRequestURL } from 'h3';
 import { resolveAuthFromEvent } from '../utils/auth-helpers';
 import { useAuth } from '../utils/auth';
+import { workerMayCall } from '../utils/worker-policy';
 
 /**
  * Public API prefixes that bypass session auth:
@@ -11,6 +12,9 @@ import { useAuth } from '../utils/auth';
  * - /api/worker-self/** — endpoints called by workers inside agentor-net.
  *   These authenticate the caller by source IP via `requireWorkerSelf()`
  *   instead of session cookies, since worker containers have no session.
+ *   Their platform proxy and MCP endpoint re-dispatch to non-public `/api/**`
+ *   routes over loopback, which this middleware then authenticates (internal
+ *   capability) and checks against the worker policy below.
  */
 const PUBLIC_API_PREFIXES = [
   '/api/auth/',
@@ -18,6 +22,9 @@ const PUBLIC_API_PREFIXES = [
   '/api/setup/',
   '/api/docs',
   '/api/worker-self/',
+  // Called by the Rex gateway container; each route authenticates the caller
+  // itself (gateway token + source address on agentor-rex-net).
+  '/api/rex-gateway/',
 ];
 
 function isPublicApi(path: string): boolean {
@@ -48,6 +55,13 @@ export default defineEventHandler(async (event) => {
     if (!origin || !(await useAuth().$context).isTrustedOrigin(origin)) {
       throw createError({ statusCode: 403, statusMessage: 'Forbidden: untrusted request origin' });
     }
+  }
+  // Worker-originated calls (platform proxy, worker MCP tools) act as the
+  // worker's owner with role `user`; the worker policy additionally keeps them
+  // away from the owner's account secrets, user management, auth endpoints and
+  // the worker-self routes themselves. One check covers both entry points.
+  if (ctx.worker && !workerMayCall(event.method, path, ctx.worker.access)) {
+    throw createError({ statusCode: 403, statusMessage: `Forbidden: ${event.method} ${path} is not available to workers` });
   }
   (event.context as any).auth = ctx;
 });

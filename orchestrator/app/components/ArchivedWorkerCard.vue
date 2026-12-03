@@ -1,36 +1,73 @@
 <script setup lang="ts">
 import type { ArchivedWorker } from '~/types';
+import { workerLabel } from '~/utils/worker';
 
 const props = defineProps<{
   worker: ArchivedWorker;
+  /** Name of the worker's environment, when it still exists. */
+  environmentName?: string;
 }>();
 
-const emit = defineEmits<{
-  unarchive: [name: string];
-  delete: [name: string];
-}>();
+const actions = useWorkerActions();
 
-const formattedDate = computed(() => {
-  const d = new Date(props.worker.archivedAt || props.worker.createdAt);
-  return d.toLocaleDateString();
-});
+const label = computed(() => workerLabel(props.worker));
+const busy = computed(() => actions.busyIds.has(props.worker.id));
+
+const archivedAt = computed(() => new Date(props.worker.archivedAt || props.worker.updatedAt || props.worker.createdAt));
+const formattedDate = computed(() =>
+  archivedAt.value.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }),
+);
 </script>
 
 <template>
-  <div class="rounded-lg px-2.5 py-1.5 bg-gray-100/40 dark:bg-gray-800/30 border border-gray-200/50 dark:border-gray-700/30 flex items-center gap-2">
+  <div
+    class="archived-card flex items-center gap-2 rounded-lg border border-default px-2.5 py-2"
+    :aria-label="`Archived worker ${label}`"
+    role="group"
+  >
     <div class="min-w-0 flex-1">
-      <h3 class="text-xs font-medium text-gray-500 dark:text-gray-400 truncate" :title="worker.displayName || shortName(worker.id)">
-        {{ worker.displayName || shortName(worker.id) }}
-      </h3>
-      <p class="text-[10px] text-gray-500 dark:text-gray-400 leading-tight">{{ formattedDate }}</p>
+      <h3 class="truncate text-sm font-medium text-toned" :title="label">{{ label }}</h3>
+      <p class="flex min-w-0 items-center gap-1 text-xs text-muted">
+        <time :datetime="archivedAt.toISOString()" :title="archivedAt.toLocaleString()" class="shrink-0">Archived {{ formattedDate }}</time>
+        <template v-if="environmentName">
+          <span aria-hidden="true">·</span>
+          <span class="inline-flex min-w-0 items-center gap-1" :title="`Environment: ${environmentName}`">
+            <UIcon name="i-lucide-layers" class="size-3 shrink-0" />
+            <span class="truncate">{{ environmentName }}</span>
+          </span>
+        </template>
+      </p>
     </div>
-    <div class="flex items-center gap-1 shrink-0">
+    <div class="flex shrink-0 items-center gap-1">
+      <UIcon v-if="busy" name="i-lucide-loader-circle" class="size-3.5 animate-spin text-muted" role="img" aria-label="Working" />
       <UTooltip text="Unarchive">
-        <UButton size="xs" color="primary" variant="subtle" icon="i-lucide-archive-restore" aria-label="Unarchive" class="pointer-coarse:p-2" @click="emit('unarchive', worker.id)" />
+        <UButton
+          size="sm"
+          color="primary"
+          variant="soft"
+          icon="i-lucide-archive-restore"
+          aria-label="Unarchive"
+          class="pointer-coarse:p-2"
+          @click="actions.unarchive(worker.id)"
+        />
       </UTooltip>
       <UTooltip text="Delete">
-        <UButton size="xs" color="error" variant="subtle" icon="i-lucide-trash-2" aria-label="Delete" class="pointer-coarse:p-2" @click="emit('delete', worker.id)" />
+        <UButton
+          size="sm"
+          color="error"
+          variant="ghost"
+          icon="i-lucide-trash-2"
+          aria-label="Delete"
+          class="pointer-coarse:p-2"
+          @click="actions.deleteArchived(worker.id)"
+        />
       </UTooltip>
     </div>
   </div>
 </template>
+
+<style scoped>
+.archived-card {
+  background: var(--app-card-bg-muted);
+}
+</style>

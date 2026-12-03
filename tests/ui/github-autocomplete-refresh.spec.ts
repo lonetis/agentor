@@ -27,10 +27,12 @@ test.describe('GitHub provider refresh after saving env vars', () => {
 
     await goToDashboard(page);
 
-    // Open the Account modal from the sidebar footer.
-    await page.click('button[aria-label="Account settings"]');
-    const dialog = page.locator('[role="dialog"]');
+    // Open the Account modal from the sidebar footer, on its env-var section.
+    await page.getByRole('button', { name: 'Account settings' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Account settings' });
     await expect(dialog).toBeVisible({ timeout: 10_000 });
+    await dialog.getByRole('tab', { name: 'Environment variables', exact: true }).click();
+    await expect(dialog.locator('[data-testid="env-save"]')).toBeVisible({ timeout: 10_000 });
 
     // Arm a watcher for the provider refetch BEFORE clicking save (the initial
     // page-load fetch already happened, so this captures the refresh).
@@ -41,5 +43,6 @@ test.describe('GitHub provider refresh after saving env vars', () => {
 
     await dialog.locator('[data-testid="env-save"]').click();
     await providersRefetch; // throws if the refresh never fires
+    await expect(dialog.locator('[data-testid="env-success"]')).toBeVisible();
   });
 });

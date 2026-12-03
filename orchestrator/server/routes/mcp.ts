@@ -2,9 +2,10 @@ import { getMcpAuthConfig } from '../utils/auth';
 import { useMcpRequestHandler } from '../utils/mcp-server';
 
 /**
- * MCP endpoint (Streamable HTTP). Authenticated with OAuth access tokens —
- * see `utils/mcp-server.ts`. Lives outside `/api/`, so the session auth
- * middleware does not apply.
+ * MCP endpoint (Streamable HTTP) for clients outside Agentor. Authenticated
+ * with OAuth access tokens — see `utils/mcp-server.ts`. Lives outside `/api/`,
+ * so the session auth middleware does not apply. Agents inside workers use
+ * `/api/worker-self/mcp` instead (no OAuth, independent of `MCP_ENABLED`).
  */
 export default defineEventHandler(async (event) => {
   const mcpConfig = getMcpAuthConfig();

@@ -1,249 +1,217 @@
 # Key Files
 
 ## Root
-- `.env.example` - All orchestrator-wide environment variables (logging, Traefik, dashboard auth, ACME). Also `GITLAB_INSTANCES` (self-managed GitLab servers as extra git providers). User-scoped secrets (agent API keys, git provider tokens, custom env vars) live in the dashboard's Account modal, not here.
+- `.env.example` - All orchestrator-wide environment variables (logging, Traefik, dashboard auth, ACME, `GITLAB_INSTANCES`, MCP, the Rex gateway `REX_GATEWAY*`). User-scoped secrets (agent API keys, git provider tokens, custom env vars, SSH keys) live in the dashboard's Account modal, not here.
 - `docker-compose.prod.yml` - Production Docker Compose configuration (GHCR images)
 - `docker-compose.dev.yml` - Development Docker Compose (hot reload via mounted source)
+- `docker-compose.tests.yml` - The dockerized test runner (privileged DinD container, see @docs/testing.md)
 - `.github/workflows/docker-image.yml` - CI: reusable single-image build (per-arch build pushed by digest + multi-arch manifest merge). Inputs: `image`, `context`, `push`, `refresh` (no-cache + re-pull base image), `tags`.
 - `.github/workflows/docker-build.yml` - CI: source-change builds (push/PR) — paths-filter + two calls into `docker-image.yml`
 - `.github/workflows/docker-refresh.yml` - CI: daily (04:00 UTC) + manual dependency refresh — cache-free rebuild of both images, smoke-tested on amd64 + arm64, then promoted to `latest`/`main`
 - `docs/assets/` - README artwork: `agentor-logo-light.png` / `agentor-logo-dark.png` (wordmark + tagline for GitHub's light / dark theme via `<picture>`). Not part of the app bundle.
 
 ## Orchestrator — Config
-- `orchestrator/app/app.config.ts` - Nuxt UI app config: `primary: 'blue'`, `neutral: 'gray'`, toaster viewport clear of the safe-area insets. Must stay in `app/` (a root-level one is ignored under `compatibilityVersion: 4`)
-- `orchestrator/public/` - Static files served at the site root: the favicon set (`favicon.ico`, `favicon-16x16/32x32/48x48.png`, `apple-touch-icon.png`, `android-chrome-192x192/512x512.png`), the maskable PWA icons (`maskable-icon-192x192.png` / `maskable-icon-512x512.png`) + `site.webmanifest` (installable standalone app); linked from `nuxt.config.ts` → `app.head.link`
-- `orchestrator/public/sw.js` - Service worker: offline / server-unreachable fallback for top-level same-origin navigations only (network-first, `offline.html` on a network error or 502/503/504); `BYPASS` prefixes (API, assets, icons, WebSockets, editor/desktop proxies, MCP, OAuth discovery) never touched (+ Chromium static routes); caches only `offline.html` (`CACHE` — bump it when that page changes)
-- `orchestrator/public/offline.html` - Self-contained "Agentor is unreachable" page (inline CSS/JS, follows the colour mode) that polls `/api/health` every 5s (30s after repeated reloads) and reconnects on `online`
+- `orchestrator/package.json` - Nuxt 4, Nuxt UI 4, xterm 6, better-auth 1.7, MCP server SDK 2, dockerode 5; `npm run typecheck` = `nuxt prepare && vue-tsc -b --noEmit`
+- `orchestrator/tsconfig.json` - Project references to the generated `.nuxt/tsconfig.{app,server,shared,node}.json`
+- `orchestrator/Dockerfile` - Multi-stage Node 26 Alpine build (`npm ci --ignore-scripts`, no build toolchain — better-sqlite3 13 ships musl prebuilds; strips the non-musl prebuilds from `.output`)
+- `orchestrator/nuxt.config.ts` - Nuxt configuration (modules, SPA mode, Nitro WebSocket + OpenAPI, server assets `mcp` / `platform` / built-in environments) incl. the PWA head (`lang`, viewport, `apple-mobile-web-app-*` / `mobile-web-app-capable` meta, manifest link with `crossorigin: use-credentials`), `routeRules` (`cache-control: no-cache` for `/sw.js`, `/offline.html`, `/site.webmanifest`) and the local `@nuxt/icon` setup (`provider: 'server'`, `localApiEndpoint: '/_nuxt_icon'`, lucide server bundle, explicit client icon bundle of 56 icons — never `scan`)
+- `orchestrator/app/app.config.ts` - Nuxt UI app config: `primary: 'blue'`, `neutral: 'gray'`, `UBadge` `xs`/`sm` sizes overridden to `text-xs` (12px minimum text size), toaster viewport clear of the safe-area insets. Must stay in `app/` (Nuxt 4 ignores a root-level one)
+- `orchestrator/public/` - Static files served at the site root: the favicon set (`favicon.ico`, `favicon-16x16/32x32/48x48.png`, `apple-touch-icon.png`, `android-chrome-192x192/512x512.png`), the maskable PWA icons (`maskable-icon-192x192.png` / `maskable-icon-512x512.png`) + `site.webmanifest` (installable standalone app, `#0d1117` theme/background); linked from `nuxt.config.ts` → `app.head.link`
+- `orchestrator/public/sw.js` - Service worker: offline / server-unreachable fallback for top-level same-origin navigations only (network-first, `offline.html` on a network error or 502/503/504); `BYPASS` prefixes (API, assets, icons, WebSockets, editor/desktop proxies, MCP, OAuth discovery) never touched (+ Chromium static routes); caches only `offline.html` (`CACHE = 'agentor-offline-v2'` — bump it when that page changes)
+- `orchestrator/public/offline.html` - Self-contained "Agentor is unreachable" page (inline CSS/JS, follows the colour mode: `#0d1117` dark / `#f9fafb` light) that polls `/api/health` every 5s (30s after repeated reloads) and reconnects on `online`
 
 ## Orchestrator — Shared
-- `orchestrator/shared/types.ts` - Shared TypeScript interfaces used by both server and client (RepoConfig, GitProviderType, GitProviderInfo, GitRepoInfo, GitBranchInfo, GitRepoList, GitBranchList, MountConfig, TmuxWindow, AppInstanceInfo, NetworkMode, ServiceStatus, ContainerInfo, ContainerStatus, CreateContainerRequest, ImageUpdateInfo, UpdateStatus, ApplyResult, PruneResult, AgentAuthType, UsageWindow, AgentUsageInfo, AgentUsageStatus, WorkerMetrics, WorkerMetricsStatus, ExposeApis, CapabilityInfo, InstructionInfo, InitScriptInfo, CredentialInfo, UserEnvVar, UserEnvVars, UserEnvVarsInput, UserSshKey, PREDEFINED_ENV_VAR_KEYS, UpdatableImage, LogLevel, LogSource, LogEntry). `UserEnvVars` is `{ userId, createdAt, updatedAt, envVars: UserEnvVar[] }` (`UserEnvVar = { key, value }` — a uniform list, no hardcoded fields); `UserEnvVarsInput = { envVars? }`; `UserSshKey = { sshPublicKey }`; `PREDEFINED_ENV_VAR_KEYS` is the predefined-key UI affordance list (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) — extend it to add a predefined input (git provider token variables are added on top by the Account modal). All user-owned resource types now carry a `userId` field (required for Container/Worker/PortMapping/DomainMapping, nullable for Capability/Instruction/InitScript/Environment where `null` = built-in/global).
+- `orchestrator/shared/types.ts` - Types shared by server and client: `BaseResource` / `UserOwnedResource`, `ContainerInfo` (incl. `setupScript`, `sshKeyIds`, `gitSigningKeyId`, `sortOrder`, `pendingRebuild`, `importedImage`), `ContainerStatus`, `CreateContainerRequest`, `UpdateContainerSettingsRequest`, `ReorderContainersRequest`, `RepoConfig`, `MountConfig`, `TmuxWindow` (with tmux id `@N`), `TmuxKeysInput`, `WorkerExecResult`, `DesktopInputAction(Type)`, `AppInstanceInfo`, `ServiceStatus`, `NetworkMode`, `EnvironmentInfo` (incl. `initScript`, `platformAccess`, `enabledGitProviderIds`), `ExposeApis` + `DEFAULT_EXPOSE_APIS`, `PlatformAccess` + `PLATFORM_ACCESS_LEVELS`, git provider types (`GitProviderType`, `GitProviderInfo`, `GitRepoInfo`, `GitBranchInfo`, `GitRepoList`, `GitBranchList`), `UserEnvVar` / `UserEnvVars` / `UserEnvVarsInput` / `PREDEFINED_ENV_VAR_KEYS`, `UserSshKey` (inbound public key), `SshKeyRecord` / `SshKeyInfo` / `CreateSshKeyRequest` / `UpdateSshKeyRequest` (SSH key library — `SshKeyInfo` never carries the private key), `RexAccountStatus` / `UpdateRexAccountRequest`, `CredentialInfo`, update types (`ImageUpdateInfo`, `UpdatableImage`, `UpdateStatus`, `ApplyResult`, `PruneResult`), usage types (`AgentAuthType`, `UsageWindow`, `AgentUsageInfo`, `AgentUsageStatus`), `WorkerMetrics` / `WorkerMetricsStatus`, `LogLevel` / `LogSource` (`orchestrator` | `worker` | `traefik` | `rex`) / `LogEntry`
 
-## Orchestrator — Server
-- `orchestrator/Dockerfile` - Multi-stage Node 22 Alpine build (includes python3/make/g++ for better-sqlite3 native build; copies `.npmrc` before `npm ci`)
-- `orchestrator/.npmrc` - `legacy-peer-deps=true` (better-auth 1.7's optional framework peers otherwise break npm's resolver)
-- `orchestrator/nuxt.config.ts` - Nuxt configuration (modules, SPA mode, Nitro WebSocket) incl. the PWA head (`lang`, viewport, `apple-mobile-web-app-*` / `mobile-web-app-capable` meta, manifest link with `crossorigin: use-credentials`), `routeRules` (`cache-control: no-cache` for `/sw.js`, `/offline.html`, `/site.webmanifest`) and the local `@nuxt/icon` setup (`provider: 'server'`, `localApiEndpoint: '/_nuxt_icon'`, lucide server bundle, explicit client icon bundle — never `scan`)
-- `orchestrator/server/plugins/services.ts` - Nitro startup: init Auth (better-auth + migrations) + Logger + LogStore + LogBroadcaster + LogCollector + Docker + ContainerManager + PortMappingStore + DomainMappingStore + TraefikManager + EnvironmentStore + CapabilityStore + InstructionStore + InitScriptStore + WorkerStore + UpdateChecker + UsageChecker
-- `orchestrator/server/utils/config.ts` - Environment variable parsing (includes `betterAuthSecret`, the resolved `publicBaseUrl`, `mcpEnabled`, `gitlabInstances` from `GITLAB_INSTANCES` via `parseGitLabInstances`)
-- `orchestrator/server/utils/auth.ts` - better-auth singleton + admin plugin + @better-auth/passkey plugin + jwt / @better-auth/mcp / @better-auth/cimd (OAuth 2.1 provider for MCP clients); exports `useAuth()`, `migrateAuth()`, `hasAnyUsers()`, `setUserRoleDirect()`, `getCredentialSummary()`, `removeUserPassword()`, `getMcpAuthConfig()`, `MCP_PATH`, `MCP_SCOPE`. Implements `resolveUser()` for passkey-first registration via the setup-token store.
-- `orchestrator/server/utils/setup-token-store.ts` - In-memory 5-minute one-shot tokens used as opaque `context` for passkey-first registration when no session exists. Consumed by `/api/setup/create-admin-passkey-token` and the `resolveUser` callback.
-- `orchestrator/server/utils/auth-helpers.ts` - `requireAuth`, `requireAdmin`, `requireContainerAccess`, `requireRunningContainerAccess`, `canAccessResource`, `authenticateWsPeer`; `resolveAuthFromEvent` also redeems MCP internal auth capabilities
-- `orchestrator/server/middleware/auth.ts` - Global Nitro middleware enforcing auth on `/api/*` (skips auth/setup/health/docs/worker-self)
-- `orchestrator/server/utils/worker-auth.ts` - `requireWorkerSelf(event)` — identifies the calling worker by source IP on the agentor-net Docker network (no session needed). Used by every `/api/worker-self/*` route.
-- `orchestrator/server/routes/mcp.ts` - MCP endpoint (Streamable HTTP, OAuth-protected); canonicalizes the request URL to the public resource URL
-- `orchestrator/server/routes/.well-known/[...path].ts` - Root OAuth discovery documents (protected-resource + authorization-server metadata) forwarded to better-auth
-- `orchestrator/server/utils/mcp-server.ts` - `useMcpRequestHandler()`: `requireMcpAuth` + SDK `createMcpHandler`, per-request `McpServer` (instructions, `agentor://guide` resource, tools bound to the user), token → user + consent resolution
-- `orchestrator/server/utils/mcp-tools.ts` - OpenAPI → MCP tool bridge (`mcp-from-openapi`): generation, `x-mcp` / `x-admin-only` handling, execution over loopback HTTP, response → MCP content mapping
-- `orchestrator/server/utils/internal-auth.ts` - Single-use internal auth capabilities (`x-agentor-internal-auth`) for MCP tool calls re-dispatched to REST routes
-- `orchestrator/server/utils/oauth-apps.ts` - A user's authorized OAuth applications (consents), revocation (consent + tokens), consent gate for `/mcp`
+## Orchestrator — Server: startup, config, auth
+- `orchestrator/server/plugins/services.ts` - Nitro startup: log store/collector (self-attach first), Docker, storage, the stores (user env vars, environments — default seeded only when missing — workers, port/domain mappings, SSH keys), container reconcile, Traefik, update/usage checkers, resource monitor, Rex store + gateway manager, orphan sweeper; deletes the legacy `defaults/{capabilities,instructions,init-scripts}.json` and logs leftover per-user copies; stops everything on close
+- `orchestrator/server/utils/config.ts` - Environment variable parsing (`betterAuthSecret`, the resolved `publicBaseUrl`, `mcpEnabled`, `gitlabInstances`, `rexGatewayMode` / `rexGatewayPort` / `rexGatewayHost` / `rexGatewayEgress` — invalid Rex values fail startup)
+- `orchestrator/server/utils/services.ts` - Singleton getters via `singleton()` (`useConfig`, `useDockerService`, `useStorageManager`, `useContainerManager`, `usePortMappingStore`, `useDomainMappingStore`, `useSelfSignedCertManager`, `useTraefikManager`, `useEnvironmentStore`, `useWorkerStore`, `useUpdateChecker`, `useUsageChecker`, `useResourceMonitor`, `useUserCredentialManager`, `useUserEnvStore`, `useSshKeyStore`, `useOrphanSweeper`, `useLogStore`, `useLogBroadcaster`, `useLogger`, `useLogCollector`, `useRexStore`, `useRexGatewayManager`) + `cleanupWorkerMappings()`
+- `orchestrator/server/utils/auth.ts` - better-auth singleton + admin, passkey, jwt, @better-auth/mcp and cimd plugins; `useAuth()`, `migrateAuth()`, `hasAnyUsers()`, `setUserRoleDirect()`, `getCredentialSummary()`, `removeUserPassword()`, `getMcpAuthConfig()`, `MCP_PATH`, `MCP_SCOPE`; `resolveUser()` for passkey-first registration
+- `orchestrator/server/utils/auth-helpers.ts` - `AuthContext` (incl. optional `worker: { workerId, containerName, access }`), `requireAuth`, `requireAdmin`, `canAccessResource`, `requireResourceAccess`, `requireContainerAccess`, `requireRunningContainerAccess`, `resolveAuthFromEvent` (also redeems internal auth capabilities), `resolveOwnedRunningContainer`, `isTrustedRequestOrigin`, `authenticateWsPeer`
+- `orchestrator/server/middleware/auth.ts` - Global `/api/*` middleware: public prefixes (`/api/auth/`, `/api/health`, `/api/setup/`, `/api/docs`, `/api/worker-self/`, `/api/rex-gateway/`), session / internal-capability auth, trusted-`Origin` check for cookie-authenticated mutations, worker policy for worker-originated calls
+- `orchestrator/server/middleware/passkey-guard.ts` - Refuses (409) `POST /api/auth/passkey/delete-passkey` when it would leave the user without credentials
+- `orchestrator/server/utils/internal-auth.ts` - Single-use internal auth capabilities (`x-agentor-internal-auth`) for MCP tool calls and worker platform-proxy calls re-dispatched to REST routes
+- `orchestrator/server/utils/worker-auth.ts` - Worker-self authentication: `requireWorkerSelf(event)` (source IP on `agentor-net` + worker token, IP cache invalidated on container starts, browser check), `getWorkerToken`, `rejectBrowserRequests`, `requirePlatformAccess`, `requireExposedApi`, `resolveWorkerOwnerAuth` (owner re-read, role forced to `user`, `worker` set), `resolveWorkerEnvironment`, `workerPlatformAccess` (fails closed), `workerSelfSettings`
+- `orchestrator/server/utils/worker-token.ts` - Per-container worker token: `mintWorkerToken()`, constant-time `workerTokensMatch()`, the in-memory cache (read back from `docker inspect`), `WORKER_TOKEN_ENV` / `WORKER_TOKEN_HEADER`; dependency-free
+- `orchestrator/server/utils/service-proxy.ts` + `service-proxy-headers.ts` - The editor / desktop proxies into a worker (`proxyWorkerService`, `workerServiceAuthHeaders`): add the worker token, strip the dashboard's session cookies / `authorization` / internal-auth header, drop dashboard `Set-Cookie`s; the header rules are pure functions
+- `orchestrator/server/utils/worker-privileges.ts` - Who may give a worker the host: `callerMayEnableDocker` / `effectiveDockerEnabled` / `presentEnvironment` (`ALLOW_USER_DOCKER`), `callerMayUseHostMounts` / `userMayUseHostMounts` (`ALLOW_USER_HOST_MOUNTS`), `environmentUsableBy` (default or the worker owner's environment)
+- `orchestrator/server/utils/worker-policy.ts` - `workerMayCall(method, path, access)` + `normalizeApiPath`: the deny list for worker-originated calls (worker-self, auth, setup, account, users, rex-gateway, export/import)
+- `orchestrator/server/utils/worker-endpoint.ts` - `ORCHESTRATOR_INTERNAL_HOST` / `WORKER_ORCHESTRATOR_URL` (the baked `ORCHESTRATOR_URL` and the worker-self Host allowlist read the same value) and the worker container start counter
+- `orchestrator/server/utils/loopback.ts` - `loopbackRequest()`: node:http requests to the orchestrator's own listener (no 300 s fetch timeouts, fresh connection per request, abort signal, streamed bodies) — MCP tool calls and the platform proxy
+- `orchestrator/server/utils/setup-token-store.ts` - In-memory 5-minute one-shot tokens for passkey-first admin registration
 - `orchestrator/server/utils/user-admin.ts` - User management on better-auth's server API / internal adapter (`/api/users`, `/api/account/me|profile`)
-- `orchestrator/server/mcp/instructions.md` - Agent-facing Agentor guide: MCP server `instructions` + `agentor://guide` resource (server asset `mcp`)
-- `orchestrator/server/api/users/*.ts` - Admin user management (`index.get`, `index.post`, `[id].patch`, `[id].delete`, `[id]/password.put`)
-- `orchestrator/server/api/account/me.get.ts` + `profile.patch.ts` - Current user; self-service name/email update
-- `orchestrator/server/api/account/oauth-apps/*.ts` - Authorized OAuth applications (`index.get`, `[clientId].delete` revoke)
+- `orchestrator/server/utils/oauth-apps.ts` - A user's authorized OAuth applications (consents), revocation (consent + tokens), consent gate for `/mcp`
+- `orchestrator/server/utils/orphan-sweeper.ts` - Startup + 10-minute sweep: prunes every per-user store (incl. SSH keys and Rex records / gateway accounts) and removes `<DATA_DIR>/users/<userId>/` for users no longer in the auth DB
+- `orchestrator/server/utils/http-errors.ts` - `rethrowAsHttpError()` (keeps 4xx/5xx `createError`s, wraps anything else in a 500)
+- `orchestrator/server/utils/validation.ts` - Shared validation constants (`WINDOW_NAME_RE`)
+
+## Orchestrator — Server: workers & environments
+- `orchestrator/server/utils/container.ts` - `ContainerManager`: worker lifecycle (create / stop / restart / rebuild with `isRebuilding` + 409 on a concurrent rebuild / archive / unarchive / remove / delete), `sync()` + `reconcileWorkers()`, `reorder(auth, ids)` (`sortOrder`), `updateSettings` (tiers), `syncWorkerSshKeys` (`agentor ssh-keys sync` via docker exec), `removeSshKeyReferences`, export / import, tmux windows (window 0 protected), exec, desktop, apps; emits worker events
+- `orchestrator/server/utils/docker.ts` - `DockerService` (dockerode wrapper): worker create (env JSON `ENVIRONMENT` / `WORKER`, `WORKER_ID`, `/run/agentor` tmpfs), tmux exec helpers (`execAttachTmuxWindow`, `execAttachTmuxWindowPinned` for Rex tabs, `execListTmuxWindows`), app `manage.sh` exec under `/opt/agentor/apps/`, `deriveImportedImage` (imported rootfs + current `/opt/agentor` → `agentor-import-<id>:latest`)
+- `orchestrator/server/utils/worker-settings.ts` - `parseWorkerConfigInput()` + `applyWorkerSettingsPatch()`: one validator for create / PATCH / worker-self PATCH (`allowMounts`, `allowEnvironment`, `allowSshKeys`; environment ownership; SSH keys must be the owner's)
+- `orchestrator/server/utils/worker-store.ts` - `WorkerStore` (persistent `WorkerRecord`s per user: settings, `setupScript`, `sshKeyIds`, `gitSigningKeyId`, `sortOrder`, `pendingRebuild`, `importedImage`)
+- `orchestrator/server/utils/worker-events.ts` - In-process worker change notifications (lifecycle, settings, order, tmux windows) — consumed by the Rex gateway sync
+- `orchestrator/server/utils/worker-export.ts` - Worker export/import helpers (manifest type, tar bundle pack/extract, `EXPORT_SECRET_PATHS` — the one list of non-portable secrets left out of `agents.tar.gz` and the rootfs — raw-block tar filters, MCP-URL token redaction)
+- `orchestrator/server/utils/mapping-input.ts` - Port / domain mapping input validation shared with worker import (same rules as the create routes)
+- `orchestrator/server/utils/environments.ts` - `EnvironmentStore` (user environments + the built-in default in `DefaultsStore`; default seeded only when missing, admin-editable, `resetBuiltIn`), `DEFAULT_ENVIRONMENT_ID`, `normalizeEnvironment` (fills `initScript` / `exposeApis` / `platformAccess`, drops removed keys), `withoutEnvVarLines`
+- `orchestrator/server/utils/environment-input.ts` - `parseEnvironmentInput(body, { partial })`: the single parser for environment create / update / import (memory format, hostnames, `exposeApis`, `platformAccess`, git provider ids, reserved env var names, 64 KiB script cap)
+- `orchestrator/server/utils/defaults-store.ts` - `DefaultsStore`: `<DATA_DIR>/defaults/<file>` with queued atomic writes; a corrupt file is moved to `*.corrupt-<ts>`
+- `orchestrator/server/utils/built-in-content.ts` - Loads the shipped default environment (`server/built-in/environments/`) and derives stable built-in ids (`builtInId()`, UUID v5)
+- `orchestrator/server/built-in/environments/default.json` - The shipped default environment (re-applied only by **Reset to defaults**)
+- `orchestrator/server/utils/platform-guide.ts` + `orchestrator/server/platform/agentor-skill.md` - The single platform guide, served as `GET /api/worker-self/platform-guide` with `{{WORKER_ID}}`-style placeholders filled per worker; installed in every agent as the skill `agentor`
+- `orchestrator/server/utils/ssh-key-store.ts` - `SshKeyStore` (per-user SSH key pairs, `users/<id>/ssh-keys.json`, mode 0600, rollback on write failure), `validateSshKeyName`
+- `orchestrator/server/utils/ssh-key-format.ts` - OpenSSH wire format in TypeScript: Ed25519 generation, import of OpenSSH / PEM / PKCS8 keys (passphrase-protected refused), public key lines, SHA256 fingerprints
+- `orchestrator/server/utils/user-scoped-store.ts` - `UserScopedJsonStore<K, V>`: `users/*/<file>` loader, per-user files, optional `fileMode`
+- `orchestrator/server/utils/user-env-store.ts` - `UserEnvVarStore` (`users/<id>/env-vars.json`, uniform `envVars` list) + `renderUserEnvVars` / `getUserEnvVar`; `WORKER_SYSTEM_ENV_VARS` and `WORKER_BOOT_RESERVED_ENV_RE` (reserved names — mirror of the worker's `ENV_RESERVED_RE`)
+- `orchestrator/server/utils/user-credentials.ts` - `UserCredentialManager` (per-user OAuth credential files + bind strings, from `AGENT_CREDENTIAL_MAPPINGS` in `agent-config.ts`)
+- `orchestrator/server/utils/storage.ts` - `StorageManager` (volume vs directory mode, worker bind strings, cleanup, inbound SSH key at `users/<id>/ssh/authorized_keys`, empties `<DATA_DIR>/tmp` at startup)
+- `orchestrator/server/utils/agent-config.ts` - `AGENTS`: the orchestrator's one registry of agent CLIs (firewall API domains, OAuth credential file → mounts, mountpoints, export exclusions)
+- `orchestrator/server/utils/apps.ts` - App type registry (`APP_REGISTRY`, `manageScript` relative to `/opt/agentor/apps/`)
+- `orchestrator/server/utils/git-providers.ts`, `git-hosting-client.ts`, `git-hosting.ts`, `github.ts`, `gitlab.ts` - Git provider registry, provider-neutral hosting API (GitHub, gitlab.com, self-managed GitLab)
+- `orchestrator/server/utils/package-manager-domains.ts` - Package-manager domain allowlist
+- `orchestrator/server/utils/port-mapping-store.ts`, `domain-mapping-store.ts`, `traefik-manager.ts`, `selfsigned-certs.ts` - Port / domain mappings and the Traefik container (`DomainMappingStore.add` / `findReservedHostConflict`: the reserved dashboard / public-URL hosts; Traefik mounts only `<DATA_DIR>/traefik/`, migrated from the old layout at startup)
+- `orchestrator/server/utils/update-checker.ts`, `registry-auth.ts` - Image update checks / pulls / self-update; private registry credentials
+- `orchestrator/server/utils/usage-checker.ts`, `resource-monitor.ts` - Agent usage polling; per-worker metrics via the Docker API
+
+## Orchestrator — Server: Rex gateway
+- `orchestrator/server/utils/rex-gateway.ts` - `RexGatewayManager`: the `agentor-rex` container (worker image, `agentor-rex-net`, `agentor-rex-data`, owner + config-hash labels, recreated on image/port/egress change, removed when no user has Rex enabled), per-user account provisioning (`ensure-user` / `remove-user`), the per-user sync of workers → Rex sessions and tmux windows → tabs, the per-user event stream (tab close / rename / session move → tmux / worker order), window claims, `authenticate(token, remoteAddress)`
+- `orchestrator/server/utils/rex-store.ts` - Per-user `users/<id>/rex.json` (mode 0600: `enabled`, `username`, `token`), username derivation, token lookup
+- `orchestrator/server/utils/rex-attach.ts` - The attach WebSocket handler (token + gateway source address + worker ownership, bans; close codes 4400/4401/4403/4404/1011/1013)
+- `orchestrator/server/routes/ws/rex/attach/[workerId]/[windowId].ts` - `/ws/rex/attach/:workerId/:windowId` (tag Internal, `x-mcp: false`)
+- `orchestrator/server/api/rex-gateway/windows.post.ts` - Creates a tmux window for a tab the user opened in Rex (gateway only)
+- `orchestrator/server/api/account/rex.get.ts` + `rex.put.ts` - The user's Rex access (`getAccountRex` / `updateAccountRex`)
+
+## Orchestrator — Server: MCP
+- `orchestrator/server/routes/mcp.ts` - OAuth-protected MCP endpoint (Streamable HTTP); canonicalizes the request URL to the public resource URL
+- `orchestrator/server/api/worker-self/mcp.ts` - Worker MCP endpoint (`platformAccess: owner`, no OAuth)
+- `orchestrator/server/utils/mcp-server.ts` - Shared server factory + stateless handler for both endpoints: `useMcpRequestHandler()` (OAuth), `handleWorkerMcpRequest()` (worker, instructions prefixed with the worker preamble), `agentor://guide` resource
+- `orchestrator/server/utils/mcp-tools.ts` - OpenAPI → MCP tool bridge (`mcp-from-openapi`): generation, `x-mcp` / `x-admin-only`, `isToolAvailableTo` (admin + worker policy filter), execution over `loopbackRequest`, response → MCP content (16 MiB cap)
+- `orchestrator/server/routes/.well-known/[...path].ts` - Root OAuth discovery forwarded to better-auth; 404 for resources under `/api/worker-self/`
+- `orchestrator/server/mcp/instructions.md` - Agent-facing Agentor guide: MCP `instructions` + `agentor://guide` (server asset `mcp`)
+
+## Orchestrator — Server: routes
+- `orchestrator/server/api/` - REST API routes (file-based, JSON; every route with an `operationId` is documented in OpenAPI and — unless tagged `Worker Self` / `Setup` / `Health` / `Internal` or `x-mcp: false` — an MCP tool)
+- `orchestrator/server/api/containers/index.post.ts` / `[id]/index.patch.ts` - Create / edit a worker (`setupScript`, `sshKeyIds`, `gitSigningKeyId`; environment ownership; callers inside a worker can't set mounts or SSH keys)
+- `orchestrator/server/api/containers/order.put.ts` - `reorderContainers` (`{ ids }` → `sortOrder`)
+- `orchestrator/server/api/containers/[id]/rebuild.post.ts` - Rebuild (`?async=true` → 202)
 - `orchestrator/server/api/containers/[id]/exec.post.ts` - Run a command in a worker (bash as `agent`, timeout, capped stdout/stderr)
-- `orchestrator/server/api/containers/[id]/panes/[windowIndex]/keys.post.ts` + `capture.get.ts` - tmux send-keys / capture-pane
-- `orchestrator/server/api/containers/[id]/desktop/screenshot.get.ts` + `input.post.ts` - Virtual desktop PNG screenshot (maim) and mouse / keyboard input (xdotool)
-- `orchestrator/server/api/worker-self/info.get.ts` - Worker identity diagnostic endpoint
-- `orchestrator/server/api/worker-self/port-mappings/*.ts` - Worker-self port mapping CRUD (`index.get`, `index.post`, `[port].delete`)
-- `orchestrator/server/api/worker-self/port-mapper/status.get.ts` - Worker-self port mapper status
-- `orchestrator/server/api/worker-self/domain-mappings/*.ts` - Worker-self domain mapping CRUD (`index.get`, `index.post`, `batch.post`, `[id].delete`)
-- `orchestrator/server/api/worker-self/domain-mapper/status.get.ts` - Worker-self domain mapper status
-- `orchestrator/server/api/worker-self/usage/*.ts` - Worker-self usage status scoped to the worker's owning user (`index.get`, `refresh.post`)
-- `orchestrator/server/middleware/passkey-guard.ts` - Intercepts `POST /api/auth/passkey/delete-passkey` and refuses with 409 if it would leave the user with zero credentials.
-- `orchestrator/server/api/auth/[...all].ts` - Catch-all handler delegating to `auth.handler()` (handles all built-in better-auth + admin plugin + passkey plugin endpoints)
-- `orchestrator/server/api/setup/status.get.ts` - First-run detection (returns `{ needsSetup: boolean }`, public)
-- `orchestrator/server/api/setup/create-admin.post.ts` - Creates first admin via password (public, only when no users exist)
-- `orchestrator/server/api/setup/create-admin-passkey-token.post.ts` - Issues a one-shot token for first-run passkey-only admin creation
-- `orchestrator/server/api/account/credentials.get.ts` - Returns `{ hasPassword, passkeyCount }` for the current user
-- `orchestrator/server/api/account/set-password.post.ts` - Sets a new password without requiring a current one (wraps better-auth's server-only `setPassword`)
-- `orchestrator/server/api/account/remove-password.post.ts` - Removes the password credential. Refuses if no passkey is registered.
-- `orchestrator/server/api/account/env-vars.get.ts` - Returns the caller's `UserEnvVars` (`{ userId, createdAt, updatedAt, envVars: [{ key, value }] }` — a uniform list keyed by env var name) — owner-only
-- `orchestrator/server/api/account/env-vars.put.ts` - Replaces the caller's `envVars` list. Validates every key (`[A-Z_][A-Z0-9_]*`, no reserved names, no duplicates) and rejects on failure with 400.
-- `orchestrator/server/api/account/ssh-key.get.ts` - Returns the caller's SSH public key `{ sshPublicKey }` (read from `<DATA_DIR>/users/<userId>/ssh/authorized_keys`) — owner-only
-- `orchestrator/server/api/account/ssh-key.put.ts` - Writes the caller's SSH public key to `<DATA_DIR>/users/<userId>/ssh/authorized_keys` (empty string → empty file). The SSH key is NOT an env var.
-- `orchestrator/server/api/account/agent-credentials.get.ts` - Per-user agent OAuth credential file status (`[{ agentId, fileName, configured }]`)
-- `orchestrator/server/api/account/agent-credentials/[agentId].delete.ts` - Resets one agent's per-user OAuth file to `{}` so the next CLI login writes fresh tokens
-- `orchestrator/server/utils/orphan-sweeper.ts` - OrphanSweeper class. Runs at startup and every 10 minutes; reads the auth DB's user table and prunes any per-user env-vars row / credentials directory / usage state whose userId is no longer present. Uses a timer rather than a middleware so nothing touches better-auth's request pipeline.
-- `orchestrator/server/utils/init-script-store.ts` - InitScriptStore class (extends JsonStore, built-in seeding)
-- `orchestrator/server/utils/agent-config.ts` - Static agent configuration registry (API domains, env var mappings per agent)
-- `orchestrator/server/utils/git-providers.ts` - Git provider registry: `listGitProviders()` (GitHub, gitlab.com, configured GitLab instances), `getGitProvider()`, `listWorkerGitProviders()` (the `WORKER.gitProviders` payload), `getAllGitCloneDomains()` (firewall allowlist), `parseRepoConfigs()` (repos validation for create/PATCH)
-- `orchestrator/server/utils/git-hosting-client.ts` - `GitHostingService` interface + `GitHostingClient` base (auth headers, timeouts, 60s response cache, pagination hook, upstream error mapping)
-- `orchestrator/server/utils/git-hosting.ts` - `getGitHostingService(provider, token)` factory with the per-provider+token instance cache; route helpers `resolveGitProviderForUser()` / `requireGitHostingService()`
-- `orchestrator/server/utils/gitlab.ts` - GitLabService (REST API v4 for gitlab.com and self-managed instances; keyset-paged project listing, pagination on its own URL (`Link` query / `X-Next-Page`), nested group paths, project creation via namespace lookup)
-- `orchestrator/server/api/git-providers/index.get.ts` - Provider list with the caller's per-provider `tokenConfigured` (defines the `GitProvider` / `GitRepo` OpenAPI schemas)
-- `orchestrator/server/api/git-providers/[providerId]/repos.get.ts` + `repos.post.ts` + `branches.get.ts` - List / create repositories and list branches on any provider with the caller's token
-- `orchestrator/server/utils/apps.ts` - App type registry (APP_REGISTRY)
-- `orchestrator/server/utils/package-manager-domains.ts` - Package-manager domain allowlist + `getPackageManagerDomains()` (the firewall allowlist for the `package-managers`/`custom` network modes)
-- `orchestrator/server/utils/docker.ts` - DockerService class (dockerode wrapper)
-- `orchestrator/server/utils/container.ts` - ContainerManager class (container lifecycle, archive/unarchive)
-- `orchestrator/server/utils/port-mapping-store.ts` - PortMappingStore class (extends JsonStore)
-- `orchestrator/server/utils/domain-mapping-store.ts` - DomainMappingStore class (persistent domain mappings)
-- `orchestrator/server/utils/traefik-manager.ts` - TraefikManager class (Traefik container lifecycle, dynamic config generation)
-- `orchestrator/server/utils/update-checker.ts` - UpdateChecker class (GHCR digest polling, image pull, orchestrator self-replacement)
-- `orchestrator/server/utils/usage-checker.ts` - UsageChecker class (agent usage API polling for Claude / Codex / Antigravity, OAuth token refresh for Codex)
-- `orchestrator/server/utils/resource-monitor.ts` - ResourceMonitor class (in-memory singleton poller; PER-WORKER ONLY, all via the Docker API — cpu/mem/net from dockerode `container.stats` at 3s, disk = writable layer `SizeRw` + `du` of volumes at 60s; no host metrics, no persistence)
-- `orchestrator/server/utils/worker-export.ts` - Worker export/import helpers (WorkerExportManifest type, tar bundle pack/extract, credential-stripping agents-tar filter)
-- `orchestrator/server/utils/environments.ts` - EnvironmentStore class, network mode types, package manager domains list
-- `orchestrator/server/utils/worker-store.ts` - WorkerStore class (persistent worker metadata for archive/unarchive)
-- `orchestrator/server/utils/user-credentials.ts` - UserCredentialManager class (per-user OAuth credential files at `<DATA_DIR>/users/<userId>/credentials/{claude,codex,antigravity}.json`, ensures dirs/files, generates per-user bind strings, statusList + reset) + AGENT_CREDENTIAL_MAPPINGS registry
-- `orchestrator/server/utils/user-env-store.ts` - UserEnvVarStore class (one file per user at `<DATA_DIR>/users/<userId>/env-vars.json` holding a uniform `envVars: [{ key, value }]` list — no hardcoded fields and no SSH handling; provides the `renderUserEnvVars` helper and a `getUserEnvVar(env, key)` lookup used e.g. for git provider tokens)
-- `orchestrator/server/utils/user-scoped-store.ts` - UserScopedJsonStore<K, V> base class. Loads from `<DATA_DIR>/users/*/<filename>` and keeps `Map<userId, Map<K, V>>` in memory; each user's file is persisted independently. Used by WorkerStore, PortMappingStore, DomainMappingStore, and the user half of the built-in-plus-user stores (Environments, Capabilities, Instructions, InitScripts).
-- `orchestrator/server/utils/defaults-store.ts` - DefaultsStore<V> base class. Single-file JSON store at `<DATA_DIR>/defaults/<filename>` holding built-in, platform-seeded entries. Written by `seedBuiltIns()`; never mutated by user-facing APIs.
-- `orchestrator/server/utils/storage.ts` - StorageManager class (auto-detects volume vs directory storage mode, provides bind string construction and cleanup for worker workspaces, agent config data, DinD, Traefik certs; also reads/writes the per-user SSH key via `readSshAuthorizedKeys`/`writeSshAuthorizedKeys` at `<DATA_DIR>/users/<userId>/ssh/authorized_keys`)
-- `orchestrator/server/utils/selfsigned-certs.ts` - SelfSignedCertManager class (CA + wildcard cert generation using node-forge for selfsigned domains)
-- `orchestrator/server/utils/capability-store.ts` - CapabilityStore class (extends JsonStore, built-in seeding)
-- `orchestrator/server/utils/instruction-store.ts` - InstructionStore class (instruction entries, extends JsonStore, built-in seeding)
-- `orchestrator/server/utils/built-in-content.ts` - Built-in content loader (reads markdown files from server assets via `useStorage()`)
-- `orchestrator/server/built-in/capabilities/` - Built-in capability markdown files (filename = name; id is a stable derived UUID; content = capability markdown with YAML frontmatter)
-- `orchestrator/server/built-in/instructions/` - Built-in instruction files (filename = name; id is a stable derived UUID)
-- `orchestrator/server/built-in/init-scripts/` - Built-in init script files (plain .sh; filename = name; id is a stable derived UUID)
-- `orchestrator/server/built-in/environments/` - Built-in environment JSON files (filename = name; id is a stable derived UUID; contains environment config)
-- `orchestrator/server/utils/logger.ts` - Logger class (replaces console.log/warn/error, buffers during startup, writes to LogStore + LogBroadcaster)
-- `orchestrator/server/utils/log-store.ts` - LogStore class (NDJSON file storage with size-based rotation, query with filters)
-- `orchestrator/server/utils/log-broadcaster.ts` - LogBroadcaster class (manages WebSocket peers for live log streaming)
-- `orchestrator/server/utils/log-collector.ts` - LogCollector class (attaches to Docker containers via dockerode logs, handles TTY/non-TTY streams, heuristic level detection)
-- `orchestrator/server/utils/log-levels.ts` - Log level utility (`shouldLog`)
-- `orchestrator/server/utils/services.ts` - Singleton getters via `singleton()` factory (useDockerService, useContainerManager, useConfig, usePortMappingStore, useDomainMappingStore, useSelfSignedCertManager, useTraefikManager, useEnvironmentStore, useWorkerStore, useStorageManager, useUpdateChecker, useUsageChecker, useResourceMonitor, useUserCredentialManager, useUserEnvStore, useCapabilityStore, useInstructionStore, useInitScriptStore, useLogStore, useLogBroadcaster, useLogger, useLogCollector) + shared `cleanupWorkerMappings()` utility. (Git hosting clients are per provider + token via `getGitHostingService(provider, token)` rather than singletons, since the token comes from each caller's UserEnvVars.)
-- `orchestrator/server/utils/validation.ts` - Shared validation constants (WINDOW_NAME_RE)
-- `orchestrator/server/utils/ws-utils.ts` - Shared WebSocket utilities (getPeerId, toBuffer, createWsRelayHandlers factory for desktop/editor relays)
-- `orchestrator/server/utils/terminal-handler.ts` - Docker stream WebSocket terminal logic (uses ws-utils, exports terminalWsHandler)
-- `orchestrator/server/utils/github.ts` - GitHubService (GitHub REST API on `GitHostingClient`: repos, orgs, branches, repo creation; `Link` pagination)
-- `orchestrator/server/api/logs.get.ts` - Query log entries with filters (sources, levels, search, since, until, limit)
-- `orchestrator/server/api/logs.delete.ts` - Clear all log files
-- `orchestrator/server/api/log-sources.get.ts` - List known container log sources
-- `orchestrator/server/api/worker-metrics/index.get.ts` + `refresh.post.ts` - Per-worker metrics list + forced re-sample (caller-owned; admins see all; defines the WorkerMetrics/WorkerMetricsStatus OpenAPI schemas)
-- `orchestrator/server/api/containers/[id]/metrics.get.ts` - Single worker's metrics (ownership-checked)
-- `orchestrator/server/api/containers/[id]/export.get.ts` - Worker export (streams the `.tar` bundle; `?includeRootfs=`)
-- `orchestrator/server/api/containers/import.post.ts` - Worker import (raw `.tar` body streamed to disk → `importWorker`)
-- `orchestrator/server/api/` - REST API routes (file-based, JSON only)
-- `orchestrator/server/routes/desktop/` - HTTP reverse proxy for noVNC static files (per-container)
-- `orchestrator/server/routes/editor/` - Combined HTTP+WS proxy for code-server (per-container, h3 combined handler + ws-utils relay)
-- `orchestrator/server/routes/ws/desktop/` - WebSocket relay for VNC protocol (per-container, crossws + ws)
-- `orchestrator/server/routes/ws/logs.ts` - WebSocket live log stream (crossws, read-only)
-- `orchestrator/server/routes/ws/terminal/` - WebSocket terminal routes (crossws)
+- `orchestrator/server/api/containers/[id]/panes/*` - tmux windows (list with `@N` ids, create, rename / kill — window 0 refused), `keys.post.ts` + `capture.get.ts`
+- `orchestrator/server/api/containers/[id]/desktop/screenshot.get.ts` + `input.post.ts` - Virtual desktop screenshot (maim) and input (xdotool)
+- `orchestrator/server/api/containers/[id]/export.get.ts` + `containers/import.post.ts` - Worker export / import (`x-mcp: false`)
+- `orchestrator/server/api/environments/*` - Environment CRUD (`index.get`, `index.post`, `[id].get`, `[id].put` — admins only for the default, `[id].delete` — never the default) and `[id]/reset.post.ts` (`resetEnvironment`, admin, default only)
+- `orchestrator/server/api/account/ssh-keys/*` - SSH key library (`index.get` defines the `SshKey` schema, `index.post` generate / import, `[id].patch` rename + re-sync, `[id].delete` detach + delete)
+- `orchestrator/server/api/account/ssh-key.get.ts` + `ssh-key.put.ts` - Inbound public key (`authorized_keys` for the SSH app and Rex; ≤ 64 KiB)
+- `orchestrator/server/api/account/{env-vars,agent-credentials,credentials,me,profile,oauth-apps,set-password,remove-password}*` - Per-user env vars, agent OAuth files, credential summary, profile, authorized OAuth apps, own password (`x-mcp: false`)
+- `orchestrator/server/api/users/*.ts` - Admin user management
+- `orchestrator/server/api/worker-self/` - Routes called from inside workers (see @docs/environments.md) (source-IP auth, browser requests refused, tag `Worker Self`): `info.get`, `settings.get` (defines `WorkerSelfSettings`) / `settings.patch`, `rebuild.post` / `restart.post` (202), `platform-guide.get`, `ssh-keys.get`, `platform/[...path].ts` (platform proxy), `mcp.ts`, `port-mappings/*`, `port-mapper/status.get`, `domain-mappings/*`, `domain-mapper/status.get`, `usage/*`, and `[...path].ts` (JSON 404 for unknown worker-self paths)
+- `orchestrator/server/api/settings.get.ts` - System settings (admin) incl. the Rex Gateway section
+- `orchestrator/server/api/logs.get.ts`, `logs.delete.ts`, `log-sources.get.ts` - Log query / clear / sources (admin)
+- `orchestrator/server/api/worker-metrics/*`, `containers/[id]/metrics.get.ts` - Per-worker metrics
+- `orchestrator/server/api/worker-env-vars.get.ts` - The env vars a worker receives (`ENVIRONMENT`, `WORKER`, `WORKER_ID`, `ORCHESTRATOR_URL`, `WORKER_CONTAINER_NAME`, `AGENTOR_PLATFORM_ACCESS`, `EXPOSE_*`)
+- `orchestrator/server/api/auth/[...all].ts` - better-auth catch-all
+- `orchestrator/server/api/setup/*` - First-run setup (status, create admin, passkey token)
+- `orchestrator/server/routes/desktop/`, `routes/editor/`, `routes/ws/desktop/` - noVNC / code-server proxies and relays (session + ownership + origin checks)
+- `orchestrator/server/routes/ws/terminal/` - Dashboard terminal WebSocket (window index or `@N`; origin check; close codes)
+- `orchestrator/server/routes/ws/logs.ts` - Live log stream (admin, origin check)
+- `orchestrator/server/utils/terminal-handler.ts`, `ws-utils.ts` - Terminal WebSocket logic; `isAllowedWsOrigin`, relay handler factory
+- `orchestrator/server/utils/logger.ts`, `log-store.ts`, `log-broadcaster.ts`, `log-collector.ts`, `log-levels.ts` - Logging (sources `orchestrator`, `worker`, `traefik`, `rex`)
 
 ## Orchestrator — Client (app/)
-- `orchestrator/app/assets/css/main.css` - CSS custom properties for theming (--pane-tab-*, --terminal-*, --scrollbar-*) + dark/light mode overrides; sidebar / phone overlay / expand button styles, touch & focus rules (coarse-pointer targets, `touch-action: manipulation`, iOS 16px inputs, inset focus rings, reduced motion), light-mode `--ui-primary` = primary-600, the `.modal-sheet` / `.modal-sheet-body` / `.modal-sheet-footer` phone-sheet contract, and the `.app-shell` / terminal block
-- `orchestrator/app/assets/img/agentor-symbol.png` - The Agentor mark (transparent PNG) bundled via Vite for `AppLogo.vue`
-- `orchestrator/app/app.vue` - Nuxt app root component; sets the single reactive `theme-color` meta (`#f9fafb` light / `#030712` dark)
-- `orchestrator/app/spa-loading-template.html` - Launch screen until the SPA mounts (`#030712` / `#f9fafb` under `html.light`, 192px app icon) — bridges the installed app's splash screen
-- `orchestrator/app/pages/index.vue` - Dashboard page (sidebar + split pane layout + modals): `.app-shell isolate` root, phone overlay sidebar (closes on Escape / backdrop / when a pane opens, `inert` sidebar & main, focus handoff, skip link), `--pane-leading-inset` for the expand button, lifecycle actions through `runAction` (`busyIds` + error toasts), New Worker modal state shared via `useState('create-worker-modal-open')`
-- `orchestrator/app/pages/login.vue` - Sign-in form (email/password + passkey; redirects to `/`, or continues an OAuth authorization)
-- `orchestrator/app/pages/oauth/consent.vue` - OAuth consent screen for MCP clients
-- `orchestrator/app/pages/setup.vue` - First-run admin creation form (redirects to `/login` when setup is complete)
-- `orchestrator/app/middleware/auth.global.ts` - Global client route guard (redirects to `/setup` or `/login` as needed)
-- `orchestrator/app/composables/useAuth.ts` - better-auth Vue client wrapper (session, user, isAdmin, signIn, signOut, admin + passkey + oauth-provider client plugins; `isOAuthAuthorizationPage()`, `followOAuthRedirect()`)
-- `orchestrator/app/plugins/devtools-overlays.client.ts` - Dev server only: keeps Reka UI modals / overlays open while Nuxt DevTools and the Component Inspector are used
-- `orchestrator/app/plugins/pwa.client.ts` - PWA bootstrap: `initPwa()`, then registers `/sw.js` (scope `/`, `updateViaCache: 'none'`) after load in production + secure contexts only; unregisters our worker in dev; reports `<html data-pwa-sw="unsupported|dev|insecure|registered|failed">`
-- `orchestrator/app/plugins/viewport.client.ts` - Mirrors `window.visualViewport` into `--app-height` / `--app-offset-top` (the `.app-shell` follows the visible area above a soft keyboard; ignored while pinch-zoomed)
-- `orchestrator/app/components/AppLogo.vue` - The Agentor mark as an `<img>` (`data-testid="agentor-logo"`, decorative `alt` by default, sized by the caller) — sidebar header + login / setup / consent pages
-- `orchestrator/app/components/AppSidebar.vue` - Left sidebar (container list, archived workers, port mappings, domain mappings, usage panel, update notification, **signed-in user card + PWA install button + sign out + Users modal trigger for admins**); `<aside>` / `<nav>` landmarks, `aria-current` tabs, More-tabs dropdown (closes on outside pointerdown / Escape); passes `busyIds` to the worker cards
-- `orchestrator/app/components/UsersModal.vue` - Admin-only user management (list, create, change role, reset password, delete) via `/api/users`
-- `orchestrator/app/components/McpAccessSection.vue` - Account modal section: MCP server URL + setup command, authorized OAuth applications with Revoke
-- `orchestrator/app/components/AccountModal.vue` - Self-service account modal: profile (name + email), password (change/set/remove with two-step confirm), passkeys (list/add/remove with two-step confirm). Backed by `client.passkey.*`, `client.changePassword`, `client.changeEmail`, `client.updateUser` and Agentor's custom `/api/account/*` endpoints.
-- `orchestrator/app/components/AppInstanceRow.vue` - Single app row in AppsPane
-- `orchestrator/app/components/PwaInstallButton.vue` - Sidebar-footer install affordance: icon-only **Install app** (browser prompt) or, on iOS, an **Add to Home Screen** hint popover with Dismiss; renders nothing when installed
-- `orchestrator/app/components/AppsPane.vue` - App instances for a container
-- `orchestrator/app/components/ArchivedWorkerCard.vue` - Archived worker card in sidebar
-- `orchestrator/app/components/ContainerCard.vue` - Worker card (controls, upload/download, archive, detail modal): truncating name with the status badge kept visible, `busy` spinner, `aria-label` = tooltip on every icon button, action row that wraps on touch screens; Worker Settings / Upload modals mounted on first open
-- `orchestrator/app/components/ContainerDetailModal.vue` - Worker Settings modal (identity, editable settings with live / rebuild tiers, port / domain mapping + app info reloaded on every open; phone sheet)
-- `orchestrator/app/components/CreateContainerModal.vue` - New worker modal (environment selector, init preset, repos)
-- `orchestrator/app/components/ServicePane.vue` - Unified iframe pane for desktop (noVNC) and editor (code-server): titled iframe (fullscreen allowed), "Open in tab" hidden in iOS home-screen apps
-- `orchestrator/app/components/DomainMappingsPanel.vue` - Domain mapping CRUD panel (subdomain, protocol, basic auth; CA cert downloaded in place via `<a download>`)
-- `orchestrator/app/components/EnvironmentEditor.vue` - Environment form (resources, network, Docker, expose APIs, capabilities, instructions, scripts)
-- `orchestrator/app/components/EnvironmentsModal.vue` - Environment list + editor (CRUD)
-- `orchestrator/app/components/CapabilitiesModal.vue` - Capabilities management modal (list, view built-in, create/edit/delete custom)
-- `orchestrator/app/components/InstructionsModal.vue` - Instructions management modal (same pattern as CapabilitiesModal)
-- `orchestrator/app/components/InitScriptsModal.vue` - Init scripts management modal (list, view built-in, create/edit/delete custom)
-- `orchestrator/app/components/SettingsModal.vue` - System settings viewer (auto-renders categorized sections from `/api/settings`, fetched each time the modal opens; load errors shown)
-- `orchestrator/app/components/FileDropZone.vue` - Drag-and-drop file zone for uploads (click / tap opens a multi-file picker; separate **Choose a folder** button where `webkitdirectory` is supported; keyboard-operable)
-- `orchestrator/app/components/MountInput.vue` - Form input for a single host bind-mount config
-- `orchestrator/app/components/LogPane.vue` - Log viewer pane (filter bar, color-coded entries with light/dark `--log-*` colours, wrapping messages, 640px container-query layout, auto-scroll, WebSocket live stream)
-- `orchestrator/app/components/PaneContent.vue` - Renders active tab content (Terminal/Desktop/Editor/Apps/Logs/Placeholder); tabs mount on first activation and stay alive in a `PaneTabHost`
-- `orchestrator/app/components/PaneTabHost.vue` - `v-show` host for one pane tab; provides `PANE_ACTIVE_KEY` so the tab's pollers pause while another tab of the group is shown
-- `orchestrator/app/components/PaneDropOverlay.vue` - 5-zone drop overlay during tab drag (left/right/top/bottom/center)
-- `orchestrator/app/components/PaneGroupTabBar.vue` - Per-leaf tab bar (HTML5 draggable tabs, drop target; ARIA `tablist` / `tab` with keyboard navigation, named close buttons, `--pane-leading-inset` padding)
-- `orchestrator/app/components/PaneSeparator.vue` - Resizable separator between pane nodes (horizontal or vertical): Pointer Events + capture, rAF-coalesced resize, keyboard-operable `role="separator"`, hairline divider
-- `orchestrator/app/components/PaneSplitNode.vue` - Recursive component rendering PaneNode tree (leaf → tab bar + content, container → flex children + separators); focuses a leaf on `pointerdown`, passes `atLeadingEdge` to the top-left leaf
-- `orchestrator/app/components/PortMappingsPanel.vue` - Port mappings management
-- `orchestrator/app/components/RepoInput.vue` - Self-contained repo row (provider select + searchable repo picker with create + branch picker for any provider the user has a token for; plain inputs otherwise)
-- `orchestrator/app/components/SplitPaneLayout.vue` - Thin wrapper rendering PaneSplitNode at rootNode
-- `orchestrator/app/components/TerminalPane.vue` - Multi-terminal host with inner tmux tab bar (TmuxTabBar); wires the active window's terminal to the touch toolbar, composer, text view, desktop context menu (`UContextMenu`), touch-selection actions and the disconnected pill
-- `orchestrator/app/components/TerminalToolbar.vue` - Touch key toolbar (Esc/Tab/latching Ctrl+Alt/arrows with repeat/⇧↵/^C/Home/End/PgUp/PgDn/symbols/font size + Compose/Paste/Select text); buttons never take focus
-- `orchestrator/app/components/TerminalComposer.vue` - Native text field for the terminal (autocorrect, dictation, paste) with Send (paste + Enter) / Insert
-- `orchestrator/app/components/TerminalTextView.vue` - Natively selectable plain-text view of a tmux window incl. 3000 lines of scrollback (capture API), Copy / Reload / Close
-- `orchestrator/app/components/TerminalPlaceholder.vue` - Empty state when no worker is open, with a **Create worker** button (shared `useState('create-worker-modal-open')`)
-- `orchestrator/app/components/ThemeToggle.vue` - Three-way color mode toggle (Default/White/Dark; lucide icons, `aria-pressed`, named `<Mode> theme`)
-- `orchestrator/app/components/TmuxTabBar.vue` - Inner tmux window tab bar
-- `orchestrator/app/components/UpdateNotification.vue` - Sidebar update notification (image digests, one-click update)
-- `orchestrator/app/components/VsCodeAppRow.vue` - Apps-pane row for the `vscode` app type (auth flow, machine name, Stop button)
-- `orchestrator/app/components/SshAppRow.vue` - Apps-pane row for the `ssh` app type (ssh command with external port, missing-public-key warning, Stop button)
-- `orchestrator/app/components/UsagePanel.vue` - Agent usage monitoring panel (`role="progressbar"` bars, auth badges, reset times; "Couldn't load usage" + Retry when the first load fails)
-- `orchestrator/app/components/ImportWorkerModal.vue` - Import a worker from an export bundle (file picker + optional display name)
-- `orchestrator/app/components/UploadModal.vue` - Modal for workspace file uploads
-- `orchestrator/app/composables/useApps.ts` - App CRUD + polling (app types fetched once per page load; instance polling paused while the Apps tab is hidden)
-- `orchestrator/app/composables/useArchivedWorkers.ts` - Archived workers list + polling
-- `orchestrator/app/composables/useContainers.ts` - Container CRUD + polling (module-level list on one shared 10s poller; `refresh()` applies only the newest response)
-- `orchestrator/app/composables/useContainerServiceStatus.ts` - Service status polling (5s, pane-scoped) for desktop/editor; reports not running only after 3 consecutive failures
-- `orchestrator/app/composables/useDomainMappings.ts` - Domain mapping CRUD + shared polling; `status` (domain mapper status) fetched once
-- `orchestrator/app/composables/useInitScriptSync.ts` - Bidirectional sync between init script dropdown and init script textarea
-- `orchestrator/app/composables/useDragTab.ts` - Tab drag-and-drop (HTML5 DnD)
-- `orchestrator/app/composables/useEnvironments.ts` - Environment CRUD
-- `orchestrator/app/composables/useCapabilities.ts` - Capability CRUD
-- `orchestrator/app/composables/useInstructions.ts` - Instruction entry CRUD
-- `orchestrator/app/composables/useGitRepos.ts` - Module-level per-provider repo store (60s staleness, `invalidate()`), branch fetch, repo creation
-- `orchestrator/app/composables/useGitProviders.ts` - Git provider list singleton (`refresh()`, `ready()`)
-- `orchestrator/app/composables/useInitScripts.ts` - Init script CRUD
-- `orchestrator/app/composables/usePolling.ts` - Polling primitives: `createPoller` (self-rescheduling, no overlap, `trigger()`, immediate refresh of stale data when re-enabled), `usePolling` (component-scoped; pauses while the page is hidden / offline or its pane tab is hidden), `createSharedPoller` (one module-level poll per data set), `PANE_ACTIVE_KEY`, `pageVisible`, `isPageActive()`
-- `orchestrator/app/composables/usePortMappings.ts` - Port mapping CRUD + shared polling
-- `orchestrator/app/composables/useSidebarResize.ts` - Sidebar resize (Pointer Events drag, `nudgeWidth()` for arrow keys) + collapse; mobile mode from `matchMedia('(max-width: 767px), (pointer: coarse) and (max-height: 500px)')` (starts collapsed, not persisted)
-- `orchestrator/app/composables/useSplitPanes.ts` - Pane state manager (tab CRUD, split/merge, resize, persisted)
-- `orchestrator/app/composables/useUiState.ts` - Unified UI state persistence (single localStorage key, debounced writes flushed on `pagehide` / when the page is hidden)
-- `orchestrator/app/composables/useTerminal.ts` - xterm.js lifecycle + WebSocket (manually managed with `destroy()`); `loadTerminalClasses()` imports xterm.js + addons lazily on the first terminal pane (not in the entry chunk); mouse-mode interception (xterm never reports the mouse; wheel reports sent itself), wheel + touch scrolling, touch selection, clipboard key bindings, latched toolbar modifiers, auto-reconnect, font size; exposes status / selection / focus state and actions for the pane
-- `orchestrator/app/composables/useTerminalPrefs.ts` - Terminal font size + touch toolbar mode (persisted in `useUiState().terminal`, device defaults)
-- `orchestrator/app/composables/useDevice.ts` - Shared media-query facts: `isTouch` (`pointer: coarse`), `isStandalone` (installed PWA), `isMac`
-- `orchestrator/app/composables/useTmuxTabs.ts` - Tmux window management (fetch, poll — paused while the terminal tab or page is hidden, create, close, activate, rename; restores the saved active window)
-- `orchestrator/app/composables/useLogs.ts` - Log entry state (stamped `_k` / `_t`), WebSocket connection (open only while a Logs pane is mounted; closes after 60s hidden), rAF-batched live ingest, history fetch, shared client-side filtering
-- `orchestrator/app/composables/useUpdates.ts` - Update status polling + apply (production mode only); after an orchestrator update waits for the new server, then reloads the page
-- `orchestrator/app/composables/useUsage.ts` - Agent usage status (shared 5 min poller; `error` + `retry()`, last status kept on failure)
-- `orchestrator/app/composables/useWorkerMetrics.ts` - Per-worker metrics polling (10s shared poller; sidebar feeds each card a `metric` prop)
-- `orchestrator/app/composables/usePwa.ts` - Install prompt + launch handling: `initPwa()` (captures `beforeinstallprompt`, `appinstalled`, `launchQueue` deep links) and `usePwa()` → `canInstall`, `showIosHint`, `install()`, `dismissIosHint()`
-- `orchestrator/app/composables/useDialogLabel.ts` - `{ titleId, content }` that names a `UModal` after the `<h2>` it renders itself
-- `orchestrator/app/utils/container-name.ts` - Utility for container name display (shortName helper)
-- `orchestrator/app/utils/format.ts` - `formatBytes` / `formatRate` helpers (metrics panels + worker cards)
-- `orchestrator/app/utils/assign-if-changed.ts` - `assignIfChanged(ref, next)`: assign only when the JSON differs (no re-render for unchanged poll results)
-- `orchestrator/app/utils/terminal-mouse.ts` - Mouse-mode state (DECSET/DECRST bookkeeping), wheel report encoding (SGR / SGR-pixels / urxvt / UTF-8 / default), wheel delta accumulation
-- `orchestrator/app/utils/terminal-keys.ts` - Escape sequences for special keys with xterm modifier encoding, Ctrl-character mapping, latch application
-- `orchestrator/app/utils/terminal-touch.ts` - Touch gestures on the terminal (swipe scroll + momentum, long-press selection, pinch font size)
-- `orchestrator/app/utils/clipboard.ts` - `copyText` / `readText` with an `execCommand('copy')` fallback for insecure contexts
-- `orchestrator/app/types/index.ts` - Client-side TypeScript types: re-exports shared types (including GitProviderInfo, GitRepoInfo, GitBranchInfo, AgentAuthType, UsageWindow, AgentUsageInfo, AgentUsageStatus, ExposeApis, CapabilityInfo, InstructionInfo, InitScriptInfo, CredentialInfo, LogLevel, LogSource, LogEntry) + defines AppTypeInfo, PortMapping, DomainMapping, DomainMapperStatus, EnvironmentInfo, WorkerSystemEnvVar, ArchivedWorker, TabType, Tab, SplitDirection, PaneLeafNode, PaneContainerNode, PaneNode, DragPayload, DropZone, ChallengeType, BaseDomainConfig
+- `orchestrator/app/app.vue` - App root: `<NuxtPage />`, the single `<ConfirmDialog />`, the reactive `theme-color` meta (`#f9fafb` / `#0d1117`)
+- `orchestrator/app/spa-loading-template.html` - Launch screen until the SPA mounts (`#0d1117`, `#f9fafb` under `html.light`)
+- `orchestrator/app/assets/css/main.css` - Colour tokens (dark `--ui-*` tuned to `#0d1117`; `--app-*`, `--pane-tab-*`, `--terminal-*`, `--scrollbar-*` aliases), sidebar / overlay / expand button, touch & focus rules, the `.modal-sheet*` phone-sheet contract, `.app-shell`, terminal block
+- `orchestrator/app/assets/img/agentor-symbol.png` - The Agentor mark
+- `orchestrator/app/pages/index.vue` - Dashboard: sidebar + split panes + the dashboard modals (New Worker, Environments, Quick switcher, System Settings, Users, Account), phone overlay handling, skip link, ⌘K / Ctrl+K shortcut
+- `orchestrator/app/pages/login.vue`, `setup.vue`, `oauth/consent.vue` - Sign-in (continues OAuth authorizations), first-run admin creation, OAuth consent
+- `orchestrator/app/middleware/auth.global.ts` - Route guard (`/setup`, `/login`, offline page when the server is unreachable)
+- `orchestrator/app/plugins/pwa.client.ts`, `viewport.client.ts`, `devtools-overlays.client.ts` - PWA registration, visual-viewport mirroring, dev-only DevTools/Reka UI fix
 
-## Worker
-- `worker/Dockerfile` - Unified worker image (Node.js 22, all agent CLIs, code-server, display stack, Chromium, Playwright, Firefox, microsocks, maim + xdotool for the desktop screenshot / input API, gh + glab, utility packages, agent user, entrypoint)
-- `worker/entrypoint.sh` - Entrypoint (tmux, env var export, agent setups, docker daemon + git provider registry logins, display stack, code-server, per-provider git auth + glab config from `WORKER.gitProviders`, repo clone, firewall, setup script, launch)
-- `worker/loading-screen.sh` - Animated startup display (braille spinner, progress bar, per-step timing)
-- `worker/memfd-exec.py` - Script executor via memfd_create (no temp files on disk, supports any shebang)
-- `worker/setup.sh` - Runs ENVIRONMENT.setupScript via memfd (called by entrypoint Phase 7)
-- `worker/init.sh` - Runs WORKER.initScript via memfd or falls back to bash (tmux pane command)
-- `worker/apps/chromium/manage.sh` - Chromium app manager (start/stop/list via docker exec)
-- `worker/apps/socks5/manage.sh` - SOCKS5 proxy app manager
-- `worker/apps/vscode-tunnel/manage.sh` - VS Code tunnel app manager (start/stop/list via docker exec; NDJSON)
-- `worker/apps/ssh/manage.sh` - SSH server app manager (start/stop/list via docker exec; NDJSON; sshd on port 22 with public-key auth from bind-mounted authorized_keys)
-- `worker/agents/claude/setup.sh` - Claude auth + config + capabilities/instructions writing (reads CAPABILITIES/INSTRUCTIONS JSON env vars)
-- `worker/agents/codex/setup.sh` - Codex auth + config + capabilities/instructions writing
-- `worker/agents/antigravity/setup.sh` - Antigravity CLI (`agy`) settings (workspace trust, API-key mode) + MCP config + capabilities/instructions writing
+**Components**
+- `AppSidebar.vue` - Sidebar: header (New Worker + Environments), tabs Workers / Mappings / Usage / System, worker filter, reorderable worker list, Archived section, footer (account, install, sign out), reorder live region
+- `ContainerCard.vue` - Worker card: name button, badges, metrics, view buttons / Start / Restart, Settings, More actions menu; Alt+↑/↓; mounts Worker Settings + Upload modals on first open
+- `ArchivedWorkerCard.vue` - Archived worker row (date, environment, Unarchive / Delete)
+- `ConfirmDialog.vue` - The app-wide confirmation dialog (renders `useConfirm` requests)
+- `QuickSwitcher.vue` - ⌘K command palette (workers and their actions, dashboard actions)
+- `CreateContainerModal.vue` - New Worker: Create (`WorkerConfigForm`) and Import from bundle tabs
+- `WorkerConfigForm.vue` - Shared worker configuration form (general, repos, scripts, SSH keys, mounts; tier badges)
+- `ContainerDetailModal.vue` - Worker Settings (tabs General / Scripts / Repos & mounts / SSH keys / Info, per-tier dirty tracking, Save / Save & Rebuild, discard confirm)
+- `SshKeyPicker.vue` - Attach SSH keys to a worker + git signing key select
+- `RepoInput.vue`, `MountInput.vue` - Repository row (provider + searchable repo + branch picker) and bind-mount row
+- `EnvironmentsModal.vue`, `EnvironmentEditor.vue` - Environment list (admin-editable default, Reset to defaults, owner badges) and editor (resources, Docker, network, git providers, platform access, expose APIs, env vars, setup / init script)
+- `AccountModal.vue` - Account settings in section tabs (Profile & security, Environment variables, SSH, Agent logins, Rex, MCP access); exports `AccountSection`
+- `SshKeysSection.vue` - SSH key library (generate / import / rename / delete / copy public key)
+- `RexAccessSection.vue` - Rex gateway access (enable switch, ssh URL, `rex hosts add` command, status)
+- `McpAccessSection.vue` - MCP server URL + authorized applications with Revoke
+- `UsersModal.vue`, `SettingsModal.vue` - Admin user management; system settings viewer (filter, expand / collapse, Rex section)
+- `PortMappingsPanel.vue`, `DomainMappingsPanel.vue` - Mapping panels (grouped by worker, Add forms with `USelect`)
+- `UsagePanel.vue`, `UpdateNotification.vue` - Usage panel (header refresh, empty state); image updates
+- `UploadModal.vue`, `FileDropZone.vue` - Workspace upload with progress / cancel; drop zone (multi-file or single-file mode)
+- `TerminalPlaceholder.vue` - Empty pane area (worker list with Open terminal / Start, or Create worker)
+- `SplitPaneLayout.vue`, `PaneSplitNode.vue`, `PaneGroupTabBar.vue`, `PaneContent.vue`, `PaneTabHost.vue`, `PaneSeparator.vue`, `PaneDropOverlay.vue` - Split pane layout
+- `TerminalPane.vue`, `TmuxTabBar.vue`, `TerminalToolbar.vue`, `TerminalComposer.vue`, `TerminalTextView.vue` - Terminal pane, tmux tabs (close confirm), touch toolbar, composer, text view
+- `ServicePane.vue` - Desktop / editor iframe pane
+- `AppsPane.vue`, `AppInstanceRow.vue`, `VsCodeAppRow.vue`, `SshAppRow.vue` - Apps pane and row types
+- `LogPane.vue` - Log viewer
+- `AppLogo.vue`, `ThemeToggle.vue`, `PwaInstallButton.vue` - Mark, theme toggle, install affordance
+
+**Composables**
+- `useWorkerActions.ts` - Worker lifecycle / pane / file / order actions (`runAction`, `busyIds`, `exportingIds`, confirmations, toasts, `onWorkerPaneOpened`)
+- `useDashboardModals.ts` - Dashboard modal open state + `openCreateWorker` / `openEnvironments` / `openAccount`
+- `useConfirm.ts` - `confirm(options)` + internal `useConfirmState()`
+- `useListReorder.ts` - Pointer-event drag-to-reorder for vertical lists
+- `useContainers.ts` - Worker list (shared 10s poller, `holdUpdates` / `releaseUpdates`, optimistic `reorderContainers`, CRUD)
+- `useArchivedWorkers.ts` - Archived list (shared 10s poller, newest first)
+- `useEnvironments.ts` - Shared environment list (`defaultEnvironment`, `environmentsForOwner`, `findEnvironment`, `resetEnvironment`, `environmentSummary()`)
+- `useSshKeys.ts`, `useRex.ts`, `useUserEnvVars.ts` - SSH key library, Rex access, account env vars + agent credentials
+- `useGitProviders.ts`, `useGitRepos.ts` - Git provider list; per-provider repo store
+- `useSplitPanes.ts`, `useDragTab.ts`, `useSidebarResize.ts`, `useUiState.ts` - Pane tree, tab drag, sidebar resize / mobile mode, persisted UI state (`sidebar.workerFilter`, `sidebar.archivedCollapsed`, …)
+- `useTerminal.ts`, `useTerminalPrefs.ts`, `useTmuxTabs.ts` - xterm.js 6 terminals, terminal preferences, tmux window list
+- `usePolling.ts`, `useLogs.ts`, `useUpdates.ts`, `useUsage.ts`, `useWorkerMetrics.ts`, `usePortMappings.ts`, `useDomainMappings.ts`, `useApps.ts`, `useContainerServiceStatus.ts` - Polling primitives and the data composables
+- `useAuth.ts`, `usePwa.ts`, `useDevice.ts`, `useDialogLabel.ts` - better-auth client, PWA install / launches, device facts, modal names
+
+**Utils & types**
+- `utils/worker.ts` - `workerLabel`, `workerStatusColor`, `isTransitionalStatus`, `workerErrorHint`, `BadgeColor`
+- `utils/xhr-upload.ts` - `uploadWithProgress()` / `UploadError`
+- `utils/fetch-error.ts` - `fetchErrorMessage()`
+- `utils/container-name.ts`, `format.ts`, `assign-if-changed.ts`, `clipboard.ts` - `shortName`, byte / rate formatting, change-only assignment, clipboard with insecure-context fallback
+- `utils/terminal-mouse.ts`, `terminal-keys.ts`, `terminal-touch.ts` - Terminal mouse-mode bookkeeping, key sequences, touch gestures
+- `types/index.ts` - Re-exports the shared types + client types (`WorkerConfigDraft`, `WorkerConfigSection`, `WorkerSettingTier`, `AppTypeInfo`, `PortMapping`, `DomainMapping`, `DomainMapperStatus`, `ChallengeType`, `BaseDomainConfig`, `WorkerSystemEnvVar`, `ArchivedWorker`, pane / tab / drag types)
+
+**Removed in the overhaul**: `CapabilitiesModal.vue`, `InstructionsModal.vue`, `InitScriptsModal.vue`, `ListEditorModal.vue`, `ImportWorkerModal.vue`, `useCapabilities.ts`, `useInstructions.ts`, `useInitScripts.ts`, `useInitScriptSync.ts`, `useCrudResource.ts`; server `capability-store.ts`, `instruction-store.ts`, `init-script-store.ts`, `built-in-and-user-store.ts`, the `api/{capabilities,instructions,init-scripts}/**` routes, `server/built-in/{capabilities,instructions,init-scripts}/`; `orchestrator/.npmrc`.
+
+## Worker (`worker/` → `/opt/agentor` in the image)
+- `worker/Dockerfile` - Ubuntu 24.04 worker image: system packages (Node 26, display stack, Chromium, Playwright browsers in `/opt/ms-playwright`, Docker CE, code-server, VS Code CLI, gh, glab, `iproute2`, …), the Rex binary, one layer per agent CLI (`RUN --mount=type=bind` of `agentor/agents/<id>/install.sh`), then ONE late `COPY agentor/ /opt/agentor/` + `install-agents --missing` + `install-hooks`; `HEALTHCHECK tmux has-session -t main`; `ENTRYPOINT /opt/agentor/bin/boot`
+- `worker/.dockerignore` - `**/.DS_Store`, `__pycache__/`, `*.pyc`
+- `worker/agentor/bin/boot` - Entrypoint: runs `boot.d/NN-*.sh` phases (own process, timeout, `warn` on failure, abort only for critical phases), writes `/run/agentor/boot.events` + `boot-status.json` and `/var/log/agentor/boot.log`
+- `worker/agentor/bin/agentor` - The in-worker CLI over `/api/worker-self/*` (`info`, `status`, `guide`, `settings`, `setup`, `init`, `env`, `rebuild`, `restart`, `ssh-keys`, `ports`, `domains`, `usage`, `api`, `mcp-url`; symlinked into `/usr/local/bin`)
+- `worker/agentor/bin/run-script` - Runs a script from a memfd (timeout, own session, log file + prefix, `/dev/tty` stdin for init windows)
+- `worker/agentor/bin/init-window` - tmux pane command of an init window (`environment` | `worker` | `shell`)
+- `worker/agentor/bin/install-agents` - Installs agent CLIs from `agents/<id>/install.sh` (`--missing`, `--clean-home`)
+- `worker/agentor/bin/install-hooks` - Links `/opt/agentor` into the system (CLI symlink, `/etc/profile.d` + `/etc/bash.bashrc` env loader, Playwright path fallback); also run on imported root filesystems
+- `worker/agentor/bin/agentor-attach` - Node client of `/ws/rex/attach/…` used by Rex tabs in the gateway (exits only on 4404; slow retry on 4400/4401/4403, fast reconnect on 1011/1013)
+- `worker/agentor/bin/service-gate` - Dependency-free Node token gate: `service-gate <listen-port> <target-port>` forwards HTTP + WebSocket to a loopback service only with the container's `X-Agentor-Worker-Token` (code-server 8443 → 8444, noVNC 6080 → 6081)
+- `worker/agentor/boot.d/` - Boot phases: `00-tmux`, `05-agent-data`, `10-env`, `15-config` (live settings, baked fallback), `20-ssh-keys`, `25-agents`, `30-docker`, `40-display`, `45-editor`, `50-git`, `60-repos`, `70-firewall`, `80-setup`, `90-launch`
+- `worker/agentor/lib/` - Shared bash: `common.sh` (logging, events, `svc_start` daemons, worker-self API helpers), `env-loader.sh` (`/run/agentor/env.sh` for every shell), `settings.sh`, `git.sh`, `ssh-keys.sh`, `init.sh` (init windows, respawn hook), `setup.sh` (setup scripts → `/var/log/agentor/setup-<kind>.log`)
+- `worker/agentor/agents/<id>/{agent.json,install.sh,setup.sh}` + `agents/lib.sh` - Modular agents (claude, codex, antigravity): manifest (command, persisted paths, `skillsDir`, env, setup timeout), installer, merge-only setup (incl. the `agentor` MCP server and skill)
+- `worker/agentor/apps/<id>/manage.sh` + `apps/lib.sh` - App managers (chromium, socks5, ssh, vscode-tunnel), NDJSON contract
+- `worker/agentor/rex-gateway/` - Gateway mode of the image: `entrypoint.sh` (sshd + Rex server supervision + egress rules), `egress` (root script: allow only DNS + the orchestrator's address/port, `iptables-restore`), `sshd_config`, `ensure-user` (owner-keyed accounts), `remove-user`, `rex-as`, `agentor-rex-shell` (account shell; turns a user-opened tab into a tmux window, waits for a starting orchestrator), `placeholder` (state-dependent text), `healthcheck`, `lib.sh` (`rexgw_delete_account`)
+- `worker/agentor/tmux.conf`, `worker/agentor/loading-screen.sh` - tmux config (truecolor, wheel → copy-mode, `base-index 0` / `renumber-windows off` forced after `~/.tmux.conf`); animated boot screen in window 0
+- **Removed**: `worker/entrypoint.sh`, `init.sh`, `setup.sh`, `memfd-exec.py`, `loading-screen.sh` (moved), `agents/common.sh` + `agents/*/setup.sh` (moved), `apps/**` (moved)
 
 ## Tests
-- `tests/playwright.config.ts` - Playwright config (two projects: api + ui, parallel workers, timeouts; the ui project blocks service workers)
-- `tests/helpers/api-client.ts` - Typed API wrapper for all endpoints (returns `{ status, body }`)
-- `tests/helpers/worker-lifecycle.ts` - Container create/cleanup helpers with timeouts
-- `tests/helpers/terminal-ws.ts` - WebSocket terminal client with ANSI stripping
-- `tests/helpers/ui-helpers.ts` - Page navigation and interaction helpers
-- `tests/helpers/test-users.ts` - Create/sign-in/delete test users via the admin API (used by passkey + authorization tests)
-- `tests/helpers/webauthn.ts` - Install/dispose Chrome DevTools virtual WebAuthn authenticator for end-to-end passkey tests (`installVirtualAuthenticator(page)`)
-- `tests/helpers/mcp.ts` - MCP test client: full OAuth flow through the MCP SDK (`connectMcp`), hand-driven OAuth steps (`registerPublicClient`, `authorizationRequest`, `approveAuthorization`, `obtainTokens`, `requestTokens`), tool-call helpers (`callJson`, `callError`)
-- `tests/api/*.spec.ts` - API integration tests (70 files; incl. worker-metrics, worker-export-import, git-repos, gitlab, gitlab-worker, git-provider-access, mcp-oauth, mcp-tools, mcp-platform, worker-exec, tmux-io, desktop-control, users)
-- `tests/ui/*.spec.ts` - UI integration tests (54 files; incl. worker-card-actions, import-worker-modal, github-autocomplete-refresh, gitlab-repo-input, mcp-oauth, branding, terminal-interaction, terminal-touch, pwa (the only spec that allows service workers), mobile-layout + mobile-modals (390x844 touch context), polling, component-inspector (dev server only))
-- `tests/docker/gitlab-mock/server.mjs` - Self-managed GitLab stand-in for the dockerized stack (REST API v4 subset + git smart HTTP via `git http-backend`, anonymous fetch of public projects; 2-item pages, bogus `Link` hosts, keyset project listing, 500 for deep offset membership pages); configured as `GITLAB_INSTANCES=mock=http://gitlab-mock:8080`
+- `tests/playwright.config.ts` - Playwright config (projects `api` + `ui`, parallel workers via `TEST_WORKERS`, timeouts, retries; the ui project blocks service workers)
+- `tests/global-setup.ts` - Creates / signs in the admin and saves `tests/.auth/admin-{api,ui}.json`
+- `tests/helpers/api-client.ts` - Typed API wrapper (returns `{ status, body }`), incl. reorder, async rebuild, environment reset, SSH key library, Rex access and a worker-self request helper
+- `tests/helpers/worker-lifecycle.ts` - `createWorker()` / `waitForWorkerRunning()` / `waitForWorkerBooted()` (boot finished inside the container) / `cleanupWorker()` / `uniquePort()`, plus `createTestEnvironment()` / `cleanupEnvironment()` (a light environment without Docker-in-Docker)
+- `tests/helpers/worker-exec.ts` - Acting from INSIDE a worker through the exec route: `execInWorker()` / `execOk()`, `workerCurl()` / `workerSelf()` (curl from the worker's own address with its worker token — what the worker-self routes authenticate; `workerToken: false | <token>` to test without / with another token), boot status helpers (`readBootStatus()`, `waitForWorkerReady()`, `bootPhase()`), `shq()`
+- `tests/helpers/terminal-ws.ts` - WebSocket terminal client with ANSI stripping, `runInFreshWindow`, credential checks
+- `tests/helpers/ui-helpers.ts` - Page helpers for the current markup: sidebar tabs by id (legacy labels mapped), worker filter, worker cards and their More actions menu, archived section, the confirm dialog, New Worker / Environments modals, stubbed worker lists
+- `tests/helpers/test-users.ts` - Create / sign in / delete regular test users (via `/api/users`)
+- `tests/helpers/webauthn.ts` - Virtual WebAuthn authenticator for passkey tests
+- `tests/helpers/mcp.ts` - MCP test client (OAuth flow through the MCP SDK, hand-driven OAuth steps, tool-call helpers)
+- `tests/helpers/tar.ts` - Minimal tar reading / writing for specs that build or inspect worker export bundles
+- `tests/api/*.spec.ts`, `tests/ui/*.spec.ts` - API and UI specs (per-file counts in `tests/TESTS.md`)
+- `tests/docker/` - Dockerized runner: `Dockerfile` (Playwright base image — keep its tag in sync with `@playwright/test`), `test-entrypoint.sh`, `stack.yml` (inner stack), `daemon.json`, `variants/` (stack variants), `gitlab-mock/server.mjs` (self-managed GitLab stand-in)
 - `tests/FEATURES.md` - Feature inventory driving test coverage
 - `tests/TESTS.md` - Test suite documentation with counts per file

@@ -1,0 +1,14 @@
+{
+  "id": "claude",
+  "displayName": "Claude Code",
+  "command": "claude",
+  "versionCommand": "claude --version",
+  "persist": [
+    ".claude",
+    { "path": ".claude.json", "type": "file", "storeAt": ".claude/.claude.json", "default": "{}" }
+  ],
+  "skillsDir": "~/.claude/skills",
+  "legacyInstructionFiles": ["~/.claude/CLAUDE.md"],
+  "env": { "CLAUDE_CONFIG_DIR": "~/.claude" },
+  "setupTimeout": 90
+}

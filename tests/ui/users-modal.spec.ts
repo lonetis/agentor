@@ -5,7 +5,7 @@ import { createTestUser, deleteTestUser, type CreatedUser } from '../helpers/tes
  * Admin-only Users modal. Runs with the global admin storage state (default).
  */
 test.describe('Users modal (admin)', () => {
-  test('admin opens Users modal from the System tab', async ({ page }) => {
+  test('admin opens Users modal from the System tab and sees their own row', async ({ page }) => {
     await page.goto('/');
     await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
 
@@ -14,9 +14,17 @@ test.describe('Users modal (admin)', () => {
     // Click the Users quick link
     await page.getByRole('button', { name: 'Users', exact: true }).click();
 
-    await expect(page.getByRole('heading', { name: 'Users' })).toBeVisible();
+    const dialog = page.getByRole('dialog', { name: 'Users' });
+    await expect(dialog).toBeVisible();
     // Scope to the modal dialog so we don't also match the sidebar account card.
-    await expect(page.getByRole('dialog').getByText('admin@agentor.test')).toBeVisible();
+    const self = dialog.locator('[data-user-row="admin@agentor.test"]');
+    await expect(self).toBeVisible();
+    // Your own row is marked and has no actions on yourself.
+    await expect(self.getByText('you', { exact: true })).toBeVisible();
+    await expect(self.getByRole('button', { name: 'Delete' })).toHaveCount(0);
+
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
   });
 
   test('admin can create a new user via the modal', async ({ page }) => {
@@ -25,7 +33,7 @@ test.describe('Users modal (admin)', () => {
     await page.getByRole('button', { name: 'System', exact: true }).click();
     await page.getByRole('button', { name: 'Users', exact: true }).click();
 
-    await page.getByRole('button', { name: 'New', exact: true }).click();
+    await page.getByRole('button', { name: 'New user', exact: true }).click();
 
     const stamp = Date.now();
     const email = `modal-${stamp}@test.example`;
@@ -36,7 +44,37 @@ test.describe('Users modal (admin)', () => {
     await page.getByRole('button', { name: 'Create', exact: true }).click();
 
     // New user should appear in the list (data-user-row selector is stable)
-    await expect(page.locator(`[data-user-row="${email}"]`)).toBeVisible({ timeout: 10_000 });
+    const row = page.locator(`[data-user-row="${email}"]`);
+    try {
+      await expect(row).toBeVisible({ timeout: 10_000 });
+      await expect(page.getByRole('dialog', { name: 'Users' }).getByRole('status')).toContainText(`Created ${email}`);
+      await expect(row.getByText('user', { exact: true })).toBeVisible();
+    } finally {
+      const users = await (await page.request.get('/api/users')).json();
+      const created = users.find((u: { email: string }) => u.email === email);
+      if (created) await deleteTestUser(created.id);
+    }
+  });
+
+  test('the create form validates before submitting', async ({ page }) => {
+    await page.goto('/');
+    await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+    await page.getByRole('button', { name: 'System', exact: true }).click();
+    await page.getByRole('button', { name: 'Users', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Users' });
+
+    await dialog.getByRole('button', { name: 'New user', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('Name, email and password are required');
+
+    await dialog.getByLabel('Name', { exact: true }).fill('Too Short');
+    await dialog.getByLabel('Email', { exact: true }).fill(`short-${Date.now()}@test.example`);
+    await dialog.getByLabel('Password', { exact: true }).fill('short');
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('at least 8 characters');
+
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog.getByRole('button', { name: 'New user', exact: true })).toBeVisible();
   });
 
   test('admin can make a user admin and demote them back', async ({ page }) => {
@@ -74,8 +112,16 @@ test.describe('Users modal (admin)', () => {
       const row = page.locator(`[data-user-row="${user.email}"]`);
       await expect(row).toBeVisible({ timeout: 10_000 });
 
-      page.once('dialog', (d) => d.accept());
+      // Delete asks in the confirm dialog; Cancel keeps the user.
+      const confirm = page.getByTestId('confirm-dialog');
       await row.getByRole('button', { name: 'Delete' }).click();
+      await expect(confirm).toContainText(`Delete ${user.email}?`);
+      await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(confirm).toBeHidden();
+      await expect(row).toBeVisible();
+
+      await row.getByRole('button', { name: 'Delete' }).click();
+      await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
 
       // Row should disappear from the list
       await expect(row).toHaveCount(0, { timeout: 10_000 });
@@ -98,22 +144,31 @@ test.describe('Users modal (admin)', () => {
       const row = page.locator(`[data-user-row="${user.email}"]`);
       await expect(row).toBeVisible({ timeout: 10_000 });
 
-      // The reset-password action uses window.prompt — override it before clicking.
+      // "Reset password" opens an inline form in the row.
       const newPassword = 'reset-via-modal-12345';
-      await page.evaluate((pw) => {
-        (window as any).prompt = () => pw;
-      }, newPassword);
+      await row.getByRole('button', { name: 'Reset password' }).click();
+      await expect(row.getByRole('button', { name: 'Reset password' })).toHaveAttribute('aria-expanded', 'true');
+      const field = row.getByLabel('New password');
+      await expect(field).toBeFocused();
+
+      // Too short is refused inline.
+      await field.fill('short');
+      await row.getByRole('button', { name: 'Set password', exact: true }).click();
+      await expect(row.getByRole('alert')).toContainText('at least 8 characters');
 
       // Wait for the set-password request (`PUT /api/users/:id/password`) to
       // finish before we try to sign in with the new password.
+      await field.fill(newPassword);
       const [setPasswordResponse] = await Promise.all([
         page.waitForResponse(
           (res) => res.url().includes(`/api/users/${user.id}/password`) && res.request().method() === 'PUT',
           { timeout: 10_000 },
         ),
-        row.getByRole('button', { name: 'Reset password' }).click(),
+        row.getByRole('button', { name: 'Set password', exact: true }).click(),
       ]);
       expect(setPasswordResponse.ok()).toBe(true);
+      await expect(page.getByRole('dialog', { name: 'Users' }).getByRole('status')).toHaveText(`Password updated for ${user.email}`);
+      await expect(row.getByLabel('New password')).toHaveCount(0);
 
       // Verify via a fresh request context — the `request` fixture has admin
       // cookies which would prevent a clean sign-in attempt.

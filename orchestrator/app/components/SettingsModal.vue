@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { useDialogLabel } from '~/composables/useDialogLabel';
 
+/** Read-only view of the orchestrator configuration (`GET /api/settings`,
+ * admin only). Sections and item types are rendered generically, so new server
+ * sections (e.g. the Rex gateway) show up without client changes. */
 const open = defineModel<boolean>('open', { default: false });
 
 const { titleId, content: dialogContent } = useDialogLabel();
@@ -8,8 +11,9 @@ const { titleId, content: dialogContent } = useDialogLabel();
 interface SettingItem {
   key: string;
   label: string;
-  value: string | number | boolean | string[] | null;
-  type: 'string' | 'number' | 'boolean' | 'list' | 'status';
+  value: unknown;
+  type: string;
+  sensitive?: boolean;
 }
 
 interface SettingSection {
@@ -18,8 +22,8 @@ interface SettingSection {
   items: SettingItem[];
 }
 
-// The modal is mounted with the dashboard, but /api/settings is admin-only and
-// only needed while the modal is open — fetch on open, never at page load.
+// /api/settings is admin-only and only needed while the modal is open — fetch
+// on open, never at page load.
 const { data: sections, status, error, execute } = useFetch<SettingSection[]>('/api/settings', {
   default: () => [],
   immediate: false,
@@ -27,27 +31,55 @@ const { data: sections, status, error, execute } = useFetch<SettingSection[]>('/
 });
 
 watch(open, (isOpen) => {
-  if (isOpen) execute();
+  if (isOpen) {
+    filter.value = '';
+    execute();
+  }
 }, { immediate: true });
 
 function close() {
   open.value = false;
 }
 
+// --- Filter -----------------------------------------------------------------
+
+const filter = ref('');
+
+function valueText(item: SettingItem): string {
+  const v = item.value;
+  if (v === null || v === undefined) return '';
+  if (Array.isArray(v)) return v.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(' ');
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+const visibleSections = computed<SettingSection[]>(() => {
+  const q = filter.value.trim().toLowerCase();
+  if (!q) return sections.value;
+  return sections.value
+    .map((s) => ({
+      ...s,
+      items: s.label.toLowerCase().includes(q)
+        ? s.items
+        : s.items.filter((i) => `${i.label} ${i.key} ${valueText(i)}`.toLowerCase().includes(q)),
+    }))
+    .filter((s) => s.items.length > 0);
+});
+
+// --- Collapsible sections -----------------------------------------------------
+
 const expandedSections = ref<Set<string>>(new Set());
 
 function toggleSection(id: string) {
   const s = new Set(expandedSections.value);
-  if (s.has(id)) {
-    s.delete(id);
-  } else {
-    s.add(id);
-  }
+  if (s.has(id)) s.delete(id);
+  else s.add(id);
   expandedSections.value = s;
 }
 
 function isSectionExpanded(id: string): boolean {
-  return expandedSections.value.has(id);
+  // While filtering every matching section is shown open.
+  return filter.value.trim() !== '' || expandedSections.value.has(id);
 }
 
 // Expand all sections by default once loaded
@@ -65,145 +97,186 @@ function collapseAll() {
   expandedSections.value = new Set();
 }
 
-type BadgeColor = 'primary' | 'secondary' | 'success' | 'info' | 'warning' | 'error' | 'neutral';
+// --- Presentation -----------------------------------------------------------
 
-function statusColor(value: string): BadgeColor {
-  return value === 'configured' ? 'success' : 'neutral';
+const SECTION_ICONS: Record<string, string> = {
+  'docker': 'i-lucide-container',
+  'worker-defaults': 'i-lucide-cpu',
+  'git-providers': 'i-lucide-git-branch',
+  'domain-mapping': 'i-lucide-globe',
+  'network': 'i-lucide-network',
+  'logging': 'i-lucide-scroll-text',
+  'authentication': 'i-lucide-lock',
+  'app-types': 'i-lucide-layout-grid',
+  'rex': 'i-lucide-square-terminal',
+  'rex-gateway': 'i-lucide-square-terminal',
+};
+
+function sectionIcon(id: string): string {
+  return SECTION_ICONS[id] ?? 'i-lucide-sliders-horizontal';
+}
+
+type BadgeColor = 'success' | 'warning' | 'error' | 'neutral';
+
+function statusColor(value: unknown): BadgeColor {
+  const v = String(value).toLowerCase();
+  if (['configured', 'enabled', 'running', 'ok', 'active', 'on'].includes(v)) return 'success';
+  if (['starting', 'pending', 'degraded'].includes(v)) return 'warning';
+  if (['error', 'failed', 'unhealthy'].includes(v)) return 'error';
+  return 'neutral';
+}
+
+/** List values may hold objects (e.g. app-type definitions) — show them compactly. */
+function listEntry(v: unknown): string {
+  if (v && typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+function isList(item: SettingItem): item is SettingItem & { value: unknown[] } {
+  return Array.isArray(item.value);
 }
 </script>
 
 <template>
   <UModal v-model:open="open" :ui="{ content: 'sm:max-w-3xl modal-sheet' }" :content="dialogContent">
     <template #content>
-      <div class="p-6 space-y-4 max-h-[90vh] overflow-y-auto modal-sheet-body">
-        <!-- Header -->
-        <div class="flex items-center justify-between">
-          <h2 :id="titleId" class="text-lg font-semibold text-gray-900 dark:text-white">System Settings</h2>
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              class="text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
-              @click="expandAll"
-            >
-              Expand all
-            </button>
-            <span class="text-gray-300 dark:text-gray-600" aria-hidden="true">|</span>
-            <button
-              type="button"
-              class="text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
-              @click="collapseAll"
-            >
-              Collapse all
-            </button>
-          </div>
-        </div>
-
-        <p class="text-xs text-gray-500 dark:text-gray-400">
-          Read-only view of all system configuration. Values are set via environment variables in
-          <code class="text-xs bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">.env</code>.
-        </p>
-
-        <!-- Loading -->
-        <div v-if="status === 'pending'" class="text-center py-8 text-gray-500 dark:text-gray-400">
-          Loading settings...
-        </div>
-
-        <p v-else-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">
-          {{ fetchErrorMessage(error, 'Failed to load settings') }}
-        </p>
-
-        <!-- Sections -->
-        <div v-else class="space-y-2">
-          <div
-            v-for="section in sections"
-            :key="section.id"
-            class="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden"
-          >
-            <!-- Section header -->
-            <button
-              type="button"
-              class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-800/50 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors text-left"
-              :aria-expanded="isSectionExpanded(section.id)"
-              @click="toggleSection(section.id)"
-            >
-              <div class="flex items-center gap-2">
-                <span class="text-sm font-medium text-gray-900 dark:text-white">{{ section.label }}</span>
-                <span class="text-xs text-gray-500 dark:text-gray-400">{{ section.items.length }} items</span>
-              </div>
-              <UIcon name="i-lucide-chevron-down" class="size-4 text-gray-400 transition-transform" :class="isSectionExpanded(section.id) ? '' : '-rotate-90'" />
-            </button>
-
-            <!-- Section items -->
-            <div v-if="isSectionExpanded(section.id)" class="divide-y divide-gray-100 dark:divide-gray-800">
-              <div
-                v-for="item in section.items"
-                :key="item.key"
-                class="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-1 sm:gap-4"
-              >
-                <!-- Label -->
-                <div class="flex-shrink-0 sm:w-48 min-w-0">
-                  <span class="text-xs font-medium text-gray-600 dark:text-gray-300 break-words">{{ item.label }}</span>
-                  <div class="text-[10px] text-gray-500 font-mono truncate" :title="item.key">
-                    {{ item.key }}
-                  </div>
-                </div>
-
-                <!-- Value -->
-                <div class="flex-1 min-w-0">
-                  <!-- Status badge -->
-                  <template v-if="item.type === 'status'">
-                    <UBadge
-                      :color="statusColor(String(item.value))"
-                      variant="subtle"
-                      size="xs"
-                    >
-                      {{ item.value }}
-                    </UBadge>
-                  </template>
-
-                  <!-- Boolean -->
-                  <template v-else-if="item.type === 'boolean'">
-                    <UBadge
-                      :color="item.value ? 'success' : 'neutral'"
-                      variant="subtle"
-                      size="xs"
-                    >
-                      {{ item.value ? 'enabled' : 'disabled' }}
-                    </UBadge>
-                  </template>
-
-                  <!-- List -->
-                  <template v-else-if="item.type === 'list' && Array.isArray(item.value)">
-                    <div class="flex flex-wrap gap-1">
-                      <span
-                        v-for="(v, i) in item.value"
-                        :key="i"
-                        class="inline-block text-xs bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 px-1.5 py-0.5 rounded font-mono"
-                      >
-                        {{ v }}
-                      </span>
-                    </div>
-                  </template>
-
-                  <!-- String / Number -->
-                  <template v-else>
-                    <span class="text-xs text-gray-700 dark:text-gray-200 font-mono break-all">
-                      {{ item.value ?? '—' }}
-                    </span>
-                  </template>
-                </div>
-              </div>
+      <div class="flex min-h-0 flex-1 flex-col">
+        <header class="shrink-0 space-y-3 border-b border-default px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-6">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0">
+              <h2 :id="titleId" class="text-base font-semibold text-highlighted">System Settings</h2>
+              <p class="text-xs text-muted">
+                Read-only view of all system configuration. Values are set via environment variables in
+                <code class="font-mono">.env</code>.
+              </p>
+            </div>
+            <div class="flex items-center gap-1">
+              <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-chevrons-up-down" @click="expandAll">
+                Expand all
+              </UButton>
+              <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-chevrons-down-up" @click="collapseAll">
+                Collapse all
+              </UButton>
             </div>
           </div>
+          <UInput
+            v-model="filter"
+            icon="i-lucide-search"
+            placeholder="Filter settings"
+            aria-label="Filter settings"
+            size="sm"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            class="w-full"
+          />
+        </header>
+
+        <div class="modal-sheet-body settings-body min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
+          <div v-if="(status === 'pending' || status === 'idle') && sections.length === 0" class="flex items-center justify-center gap-2 py-8 text-sm text-muted">
+            <UIcon name="i-lucide-loader-circle" class="size-4 animate-spin motion-reduce:animate-none" />
+            Loading settings...
+          </div>
+
+          <div
+            v-else-if="error"
+            role="alert"
+            class="flex flex-wrap items-center gap-3 rounded-lg border border-error/40 bg-error/5 p-3 text-sm text-error"
+          >
+            <UIcon name="i-lucide-circle-alert" class="size-4 shrink-0" />
+            <span class="min-w-0 flex-1">{{ fetchErrorMessage(error, 'Failed to load settings') }}</span>
+            <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-refresh-cw" @click="execute()">Retry</UButton>
+          </div>
+
+          <p v-else-if="filter && visibleSections.length === 0" class="py-8 text-center text-sm text-muted">
+            No settings match "{{ filter }}".
+          </p>
+
+          <div v-else class="space-y-3">
+            <section
+              v-for="section in visibleSections"
+              :key="section.id"
+              class="overflow-hidden rounded-lg border border-default"
+              :data-settings-section="section.id"
+            >
+              <button
+                type="button"
+                class="flex w-full items-center justify-between gap-3 bg-elevated/50 px-4 py-2.5 text-left transition-colors hover:bg-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40"
+                :aria-expanded="isSectionExpanded(section.id)"
+                @click="toggleSection(section.id)"
+              >
+                <span class="flex min-w-0 items-center gap-2">
+                  <UIcon :name="sectionIcon(section.id)" class="size-4 shrink-0 text-muted" />
+                  <span class="truncate text-sm font-medium text-highlighted">{{ section.label }}</span>
+                  <UBadge color="neutral" variant="subtle" class="shrink-0">
+                    {{ section.items.length }} {{ section.items.length === 1 ? 'item' : 'items' }}
+                  </UBadge>
+                </span>
+                <UIcon
+                  name="i-lucide-chevron-down"
+                  class="size-4 shrink-0 text-muted transition-transform motion-reduce:transition-none"
+                  :class="isSectionExpanded(section.id) ? '' : '-rotate-90'"
+                />
+              </button>
+
+              <dl v-if="isSectionExpanded(section.id)" class="divide-y divide-default">
+                <!-- Phones: label stacked above its value. -->
+                <div
+                  v-for="item in section.items"
+                  :key="item.key"
+                  class="flex flex-col gap-1 px-4 py-2.5 sm:flex-row sm:items-start sm:gap-4"
+                >
+                  <dt class="min-w-0 shrink-0 sm:w-52">
+                    <span class="block break-words text-xs font-medium text-default">{{ item.label }}</span>
+                    <span class="block truncate font-mono text-xs text-dimmed" :title="item.key">{{ item.key }}</span>
+                  </dt>
+                  <dd class="min-w-0 flex-1">
+                    <UBadge v-if="item.type === 'status'" :color="statusColor(item.value)" variant="subtle">
+                      {{ item.value }}
+                    </UBadge>
+                    <UBadge v-else-if="item.type === 'boolean'" :color="item.value ? 'success' : 'neutral'" variant="subtle">
+                      {{ item.value ? 'enabled' : 'disabled' }}
+                    </UBadge>
+                    <div v-else-if="isList(item)" class="flex flex-wrap gap-1">
+                      <span v-if="item.value.length === 0" class="text-xs text-muted">none</span>
+                      <UBadge
+                        v-for="(v, i) in item.value"
+                        :key="i"
+                        color="neutral"
+                        variant="outline"
+                        class="max-w-full break-all font-mono"
+                      >
+                        {{ listEntry(v) }}
+                      </UBadge>
+                    </div>
+                    <span v-else-if="item.value !== null && item.value !== undefined && typeof item.value === 'object'" class="break-all font-mono text-xs text-default">
+                      {{ JSON.stringify(item.value) }}
+                    </span>
+                    <span v-else class="break-all font-mono text-xs text-default">
+                      {{ item.value === null || item.value === undefined || item.value === '' ? '—' : item.value }}
+                    </span>
+                  </dd>
+                </div>
+              </dl>
+            </section>
+          </div>
         </div>
 
-        <!-- Footer -->
-        <div class="flex justify-end pt-2 modal-sheet-footer">
-          <UButton color="neutral" variant="outline" size="sm" @click="close">
-            Close
-          </UButton>
-        </div>
+        <footer class="flex shrink-0 justify-end border-t border-default px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
+          <UButton color="neutral" variant="outline" size="sm" @click="close">Close</UButton>
+        </footer>
       </div>
     </template>
   </UModal>
 </template>
+
+<style scoped>
+/* Phone sheet: the header clears the notch and the footer the home indicator. */
+@media (max-width: 639px) {
+  .settings-body.modal-sheet-body {
+    padding-top: 1rem;
+    padding-bottom: 1rem;
+  }
+}
+</style>

@@ -1,0 +1,54 @@
+#!/bin/bash
+# Hooks that tie the system to /opt/agentor: the `agentor` CLI on PATH and the
+# loaders of the boot's environment (/run/agentor/env.sh) for every kind of
+# shell. Run as root, after /opt/agentor was put in place, by:
+#   - worker/Dockerfile, right after its COPY of worker/agentor;
+#   - the orchestrator, when it derives the image of an IMPORTED worker: the
+#     source worker's `docker export` (possibly from an older worker image,
+#     without /opt/agentor or with an older copy) gets the current worker
+#     image's /opt/agentor plus these hooks, so it boots with today's scripts.
+# Idempotent — the orchestrator re-runs it on the same rootfs whenever the
+# worker image changes. What is image config rather than a file (ENV BASH_ENV
+# and PLAYWRIGHT_BROWSERS_PATH, USER, WORKDIR, ENTRYPOINT, HEALTHCHECK) is copied
+# from the worker image's config by the orchestrator, not set here.
+set -euo pipefail
+
+AGENTOR_HOME=/opt/agentor
+LOADER="$AGENTOR_HOME/lib/env-loader.sh"
+LOADER_LINE="[ -r $LOADER ] && . $LOADER"
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "install-hooks: must run as root" >&2
+    exit 1
+fi
+for f in "$AGENTOR_HOME/bin/agentor" "$LOADER"; do
+    [ -f "$f" ] || { echo "install-hooks: $f is missing" >&2; exit 1; }
+done
+
+# The worker CLI.
+ln -sfn "$AGENTOR_HOME/bin/agentor" /usr/local/bin/agentor
+
+# Login shells (ssh logins, `sh -l`) read /etc/profile.d.
+mkdir -p /etc/profile.d
+ln -sfn "$LOADER" /etc/profile.d/agentor.sh
+
+# Interactive non-login bash (`docker exec -it … bash`) and commands run over
+# ssh (bash reads /etc/bash.bashrc instead of BASH_ENV when sshd starts it)
+# read /etc/bash.bashrc. The loader must be its FIRST line, ahead of the
+# "not interactive → return" check. Moved to the top if it is elsewhere.
+if [ ! -f /etc/bash.bashrc ]; then
+    printf '%s\n' "$LOADER_LINE" > /etc/bash.bashrc
+    chmod 0644 /etc/bash.bashrc
+elif [ "$(head -n 1 /etc/bash.bashrc)" != "$LOADER_LINE" ]; then
+    tmp=$(mktemp)
+    { printf '%s\n' "$LOADER_LINE"; grep -vxF "$LOADER_LINE" /etc/bash.bashrc || true; } > "$tmp"
+    cat "$tmp" > /etc/bash.bashrc # in place: keeps owner and mode
+    rm -f "$tmp"
+fi
+
+# The worker image sets PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright. A rootfs
+# from an image that predates that location may have browsers the agent
+# installed into its own cache — point the shared path there.
+if [ ! -e /opt/ms-playwright ] && [ -d /home/agent/.cache/ms-playwright ]; then
+    ln -s /home/agent/.cache/ms-playwright /opt/ms-playwright
+fi

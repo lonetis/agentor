@@ -21,17 +21,25 @@ export interface WorkerRecord extends UserOwnedResource {
   status: 'active' | 'archived';
   archivedAt?: string;
   /** Foreign key to the assigned environment — the only environment data stored
-   * on the worker. The environment's config (CPU/memory/network/docker/setup
-   * script/env vars/exposed APIs/capabilities/instructions) lives in the
-   * EnvironmentStore and is resolved live at build time. Git identity is resolved
-   * live from `userId`. */
+   * on the worker. The environment's config (CPU/memory/network/docker/scripts/
+   * env vars/exposed APIs/platform access) lives in the EnvironmentStore and is
+   * resolved live at build time. Git identity is resolved live from `userId`. */
   environmentId?: string;
   repos?: RepoConfig[];
   mounts?: MountConfig[];
+  /** Worker-level setup / init scripts — served live to the worker at boot. */
+  setupScript?: string;
   initScript?: string;
-  /** True when rebuild-requiring settings (environment, repos, mounts, init
-   * script) were edited after the container was last (re)created and have not
-   * yet been applied. Cleared on create/rebuild/unarchive. */
+  /** Ids of the owner's SSH keys attached to the worker. */
+  sshKeyIds?: string[];
+  /** One of `sshKeyIds` used for git signing, or null/absent. */
+  gitSigningKeyId?: string | null;
+  /** User-defined position in the worker list (lower first) — one number
+   * space across all users (see `ContainerManager.reorder`). */
+  sortOrder?: number;
+  /** True while the rebuild-requiring settings (environment, repos, mounts)
+   * differ from what the container was last (re)created with. Cleared on
+   * create/rebuild/unarchive, and when an edit is reverted. */
   pendingRebuild?: boolean;
   /** Set on workers restored via import that captured the source container's
    * filesystem (`docker import`). The per-worker image reference the worker runs

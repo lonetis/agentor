@@ -138,7 +138,7 @@ onMounted(load);
 }
 
 .term-text-view-sub {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 400;
   color: var(--terminal-text-muted);
   white-space: nowrap;

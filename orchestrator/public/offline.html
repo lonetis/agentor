@@ -32,7 +32,7 @@
     }
     @media (prefers-color-scheme: dark) {
       :root:not([data-theme="light"]) {
-        --bg: #030712;
+        --bg: #0d1117;
         --card: #111827;
         --text: #f3f4f6;
         --muted: #9ca3af;
@@ -43,7 +43,7 @@
       }
     }
     :root[data-theme="dark"] {
-      --bg: #030712;
+      --bg: #0d1117;
       --card: #111827;
       --text: #f3f4f6;
       --muted: #9ca3af;
@@ -149,26 +149,49 @@
         else location.reload();
       }
 
+      let timer = null;
+      let checking = false;
+      let checkAgain = false;
+
       async function check() {
+        clearTimeout(timer);
+        timer = null;
+        if (reloading) return;
+        // One check at a time. Asked again while one runs (the network just
+        // came back), repeat it right away if the running one fails.
+        if (checking) {
+          checkAgain = true;
+          return;
+        }
+        checking = true;
+        let healthy = false;
         try {
           const res = await fetch('/api/health', { cache: 'no-store' });
-          if (res.ok) {
-            reconnect();
-            return;
-          }
+          healthy = res.ok;
         } catch (err) {
-          // Still unreachable: try again after the interval.
+          // Still unreachable.
         }
-        scheduleCheck();
+        checking = false;
+        if (healthy) {
+          reconnect();
+        } else if (checkAgain) {
+          checkAgain = false;
+          check();
+        } else {
+          scheduleCheck();
+        }
       }
 
       function scheduleCheck() {
         status.textContent = `Checking again in ${interval / 1000} s.`;
-        setTimeout(check, interval);
+        timer = setTimeout(check, interval);
       }
 
       document.getElementById('retry').addEventListener('click', reloadApp);
-      window.addEventListener('online', reconnect);
+      // Browsers report a network as soon as one is joined, often before it
+      // carries traffic (DHCP, VPN, captive portal). Check the server at once
+      // instead of reloading straight back into this page.
+      window.addEventListener('online', check);
       scheduleCheck();
     })();
   </script>

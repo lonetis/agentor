@@ -132,6 +132,20 @@ export class ApiClient {
     return { status: res.status(), body: await res.json() };
   }
 
+  /** `POST /api/containers/:id/rebuild?async=true` — answers 202 `{ accepted, id }`
+   * at once and rebuilds in the background (poll the list until running). */
+  async rebuildContainerAsync(id: string) {
+    const res = await this.request.post(`${BASE_URL}/api/containers/${id}/rebuild?async=true`);
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
+  /** `PUT /api/containers/order` — set the caller's worker order. Returns the
+   * worker list in the new order. */
+  async reorderContainers(ids: unknown) {
+    const res = await this.request.put(`${BASE_URL}/api/containers/order`, { data: { ids } });
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
   async archiveContainer(id: string) {
     const res = await this.request.post(`${BASE_URL}/api/containers/${id}/archive`);
     return { status: res.status(), body: await res.json() };
@@ -146,7 +160,10 @@ export class ApiClient {
 
   /**
    * Partial worker-settings update via `PATCH /api/containers/:id`. Accepts any
-   * subset of `{ displayName, environmentId, initScript, repos, mounts }`.
+   * subset of `{ displayName, environmentId, setupScript, initScript, repos,
+   * mounts, sshKeyIds, gitSigningKeyId }`. Tiers: displayName / sshKeyIds /
+   * gitSigningKeyId live; setupScript / initScript on the next start;
+   * environmentId / repos / mounts set `pendingRebuild`.
    */
   async updateContainerSettings(id: string, patch: Record<string, unknown>) {
     const res = await this.request.patch(`${BASE_URL}/api/containers/${id}`, {
@@ -179,6 +196,45 @@ export class ApiClient {
   async execCommand(id: string, data: { command?: unknown; cwd?: unknown; timeoutSeconds?: unknown }) {
     const res = await this.request.post(`${BASE_URL}/api/containers/${id}/exec`, { data });
     return { status: res.status(), body: await res.json() };
+  }
+
+  /**
+   * Calls a worker-self route FROM INSIDE the worker (curl via `exec`, so the
+   * request comes from the worker's source IP, like the worker's own CLI).
+   * `path` is relative to `/api/worker-self` (e.g. `/settings`). Returns the
+   * HTTP status and the parsed JSON body (raw text when it is not JSON).
+   * `headers` adds request headers (e.g. `Origin` to exercise the browser check).
+   */
+  async workerSelfRequest(
+    workerId: string,
+    method: string,
+    path: string,
+    data?: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; body: any; raw: string }> {
+    const sq = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+    const url = `"$ORCHESTRATOR_URL"/api/worker-self${sq(path.startsWith('/') ? path : `/${path}`)}`;
+    // The worker token is read inside the worker (worker-self routes require it).
+    const headerArgs = [...Object.entries(headers).map(([k, v]) => `-H ${sq(`${k}: ${v}`)}`), '-H "X-Agentor-Worker-Token: $AGENTOR_WORKER_TOKEN"'].join(' ');
+    const bodyArgs = data === undefined
+      ? ''
+      : `-H 'Content-Type: application/json' --data-binary @- `;
+    const curl = `curl -sS -X ${sq(method.toUpperCase())} ${headerArgs} ${bodyArgs}-o "$out" -w '%{http_code}' ${url}`;
+    const feed = data === undefined
+      ? `${curl} </dev/null`
+      : `printf %s ${sq(Buffer.from(JSON.stringify(data)).toString('base64'))} | base64 -d | ${curl}`;
+    const command = `out=$(mktemp); code=$(${feed}); printf '%s\\n' "$code"; cat "$out"; rm -f "$out"`;
+    const res = await this.execCommand(workerId, { command, timeoutSeconds: 120 });
+    if (res.status !== 200) {
+      throw new Error(`exec in worker ${workerId} failed: ${res.status} ${JSON.stringify(res.body)}`);
+    }
+    const stdout = String(res.body.stdout ?? '');
+    const nl = stdout.indexOf('\n');
+    const status = Number(nl >= 0 ? stdout.slice(0, nl) : stdout) || 0;
+    const raw = nl >= 0 ? stdout.slice(nl + 1) : '';
+    let body: any = raw;
+    try { body = JSON.parse(raw); } catch { /* not JSON */ }
+    return { status, body, raw };
   }
 
   async sendTmuxKeys(id: string, windowIndex: number | string, data: { keys?: unknown; text?: unknown; enter?: unknown }) {
@@ -229,14 +285,14 @@ export class ApiClient {
     return { status: res.status(), body: await res.json() };
   }
 
-  async renamePane(containerId: string, windowIndex: number, newName: string) {
+  async renamePane(containerId: string, windowIndex: number | string, newName: string) {
     const res = await this.request.put(`${BASE_URL}/api/containers/${containerId}/panes/${windowIndex}`, {
       data: { newName },
     });
     return { status: res.status(), body: await res.json() };
   }
 
-  async deletePane(containerId: string, windowIndex: number) {
+  async deletePane(containerId: string, windowIndex: number | string) {
     const res = await this.request.delete(`${BASE_URL}/api/containers/${containerId}/panes/${windowIndex}`);
     return { status: res.status(), body: await res.json() };
   }
@@ -347,9 +403,17 @@ export class ApiClient {
     return { status: res.status(), body: await res.json() };
   }
 
-  async deleteEnvironment(id: string) {
-    const res = await this.request.delete(`${BASE_URL}/api/environments/${id}`);
+  /** `force` deletes an environment that workers still use, moving them to the
+   * default environment (pendingRebuild); without it that is a 409. */
+  async deleteEnvironment(id: string, force = false) {
+    const res = await this.request.delete(`${BASE_URL}/api/environments/${id}${force ? '?force=true' : ''}`);
     return { status: res.status(), body: await res.json() };
+  }
+
+  /** Admin only: restore the built-in default environment's shipped values. */
+  async resetEnvironment(id: string) {
+    const res = await this.request.post(`${BASE_URL}/api/environments/${id}/reset`);
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
   }
 
   // ─── Archived Workers ─────────────────────────────────────────
@@ -358,13 +422,13 @@ export class ApiClient {
     return { status: res.status(), body: await res.json() };
   }
 
-  async unarchiveWorker(name: string) {
-    const res = await this.request.post(`${BASE_URL}/api/archived/${name}/unarchive`);
+  async unarchiveWorker(id: string) {
+    const res = await this.request.post(`${BASE_URL}/api/archived/${id}/unarchive`);
     return { status: res.status(), body: await res.json() };
   }
 
-  async deleteArchivedWorker(name: string) {
-    const res = await this.request.delete(`${BASE_URL}/api/archived/${name}`);
+  async deleteArchivedWorker(id: string) {
+    const res = await this.request.delete(`${BASE_URL}/api/archived/${id}`);
     return { status: res.status(), body: await res.json() };
   }
 
@@ -431,84 +495,6 @@ export class ApiClient {
     return { status: res.status(), body: await res.json() };
   }
 
-  // ─── Capabilities ──────────────────────────────────────────────
-  async listCapabilities() {
-    const res = await this.request.get(`${BASE_URL}/api/capabilities`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async createCapability(data: Record<string, unknown>) {
-    const res = await this.request.post(`${BASE_URL}/api/capabilities`, { data });
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async getCapability(id: string) {
-    const res = await this.request.get(`${BASE_URL}/api/capabilities/${id}`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async updateCapability(id: string, data: Record<string, unknown>) {
-    const res = await this.request.put(`${BASE_URL}/api/capabilities/${id}`, { data });
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async deleteCapability(id: string) {
-    const res = await this.request.delete(`${BASE_URL}/api/capabilities/${id}`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  // ─── Instructions ──────────────────────────────────────────────
-  async listInstructions() {
-    const res = await this.request.get(`${BASE_URL}/api/instructions`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async createInstruction(data: Record<string, unknown>) {
-    const res = await this.request.post(`${BASE_URL}/api/instructions`, { data });
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async getInstruction(id: string) {
-    const res = await this.request.get(`${BASE_URL}/api/instructions/${id}`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async updateInstruction(id: string, data: Record<string, unknown>) {
-    const res = await this.request.put(`${BASE_URL}/api/instructions/${id}`, { data });
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async deleteInstruction(id: string) {
-    const res = await this.request.delete(`${BASE_URL}/api/instructions/${id}`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  // ─── Init Scripts ──────────────────────────────────────────────
-  async listInitScripts() {
-    const res = await this.request.get(`${BASE_URL}/api/init-scripts`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async createInitScript(data: Record<string, unknown>) {
-    const res = await this.request.post(`${BASE_URL}/api/init-scripts`, { data });
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async getInitScript(id: string) {
-    const res = await this.request.get(`${BASE_URL}/api/init-scripts/${id}`);
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async updateInitScript(id: string, data: Record<string, unknown>) {
-    const res = await this.request.put(`${BASE_URL}/api/init-scripts/${id}`, { data });
-    return { status: res.status(), body: await res.json() };
-  }
-
-  async deleteInitScript(id: string) {
-    const res = await this.request.delete(`${BASE_URL}/api/init-scripts/${id}`);
-    return { status: res.status(), body: await res.json() };
-  }
-
   // ─── Settings ──────────────────────────────────────────────────
   async getSettings() {
     const res = await this.request.get(`${BASE_URL}/api/settings`);
@@ -534,6 +520,39 @@ export class ApiClient {
 
   async putAccountSshKey(data: Record<string, unknown>) {
     const res = await this.request.put(`${BASE_URL}/api/account/ssh-key`, { data });
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
+  // ─── Account SSH key pairs (outbound keys attached to workers) ───
+  async listAccountSshKeys() {
+    const res = await this.request.get(`${BASE_URL}/api/account/ssh-keys`);
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
+  /** Without `privateKey` an Ed25519 key is generated; with it the key is imported. */
+  async createAccountSshKey(data: Record<string, unknown>) {
+    const res = await this.request.post(`${BASE_URL}/api/account/ssh-keys`, { data });
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
+  async renameAccountSshKey(id: string, name: unknown) {
+    const res = await this.request.patch(`${BASE_URL}/api/account/ssh-keys/${encodeURIComponent(id)}`, { data: { name } });
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
+  async deleteAccountSshKey(id: string) {
+    const res = await this.request.delete(`${BASE_URL}/api/account/ssh-keys/${encodeURIComponent(id)}`);
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
+  // ─── Account Rex terminal gateway ──────────────────────────────
+  async getAccountRex() {
+    const res = await this.request.get(`${BASE_URL}/api/account/rex`);
+    return { status: res.status(), body: await res.json().catch(() => ({})) };
+  }
+
+  async putAccountRex(data: unknown) {
+    const res = await this.request.put(`${BASE_URL}/api/account/rex`, { data });
     return { status: res.status(), body: await res.json().catch(() => ({})) };
   }
 

@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Archived Workers'],
     summary: 'List archived workers',
-    description: 'Returns all archived workers with their metadata.',
+    description: 'Returns the caller\'s archived workers (admins: every user\'s), most recently archived first. Archived workers have no container; their workspace, agent data and mappings are kept until unarchive_worker restores them or delete_archived_worker erases them.',
     operationId: 'listArchivedWorkers',
     responses: {
       200: {
@@ -34,8 +34,14 @@ defineRouteMeta({
               archivedAt: { type: 'string', format: 'date-time' },
               repos: { type: 'array', items: { $ref: '#/components/schemas/RepoConfig' } },
               mounts: { type: 'array', items: { $ref: '#/components/schemas/MountConfig' } },
+              setupScript: { type: 'string' },
               initScript: { type: 'string' },
+              sshKeyIds: { type: 'array', items: { type: 'string' } },
+              gitSigningKeyId: { type: 'string', nullable: true },
+              sortOrder: { type: 'integer', description: 'Position in the worker list after unarchiving (global across users)' },
               environmentId: { type: 'string' },
+              pendingRebuild: { type: 'boolean' },
+              importedImage: { type: 'string' },
             },
           },
         },

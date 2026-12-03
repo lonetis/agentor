@@ -1,0 +1,366 @@
+#!/usr/bin/env node
+// agentor-attach <workerId> <@windowId>
+//
+// Attaches the terminal it runs in to one tmux window of an Agentor worker —
+// the program inside every worker tab of the Rex gateway. It connects to
+//   ws(s)://<orchestrator>/ws/rex/attach/<workerId>/<@windowId>?token=<token>
+// with the token and orchestrator URL read from ~/.config/agentor/{token,
+// orchestrator-url} (written by the gateway's ensure-user).
+//
+// Protocol (spec §5.4):
+//   server → client  binary frames: terminal output, written byte-exact
+//   client → server  binary frames: raw terminal input
+//   client → server  text frames:   {"type":"resize","cols":N,"rows":N}
+//                    on open, on the first output, and on SIGWINCH (debounced)
+//   close 4404 → the window is gone: exit 0 (Rex closes the tab)
+//   close 4400 / 4401 / 4403 → the reason stays on screen and the client
+//                    retries slowly (30-60 s): an exit would either close the
+//                    tab (taking the message with it) or, for an exit within
+//                    Rex's 250 ms quick-failure window, leave a dead tab that
+//                    never recovers. Refusals are usually transient (the
+//                    orchestrator restarting, a token being rotated).
+//   any other close or error (incl. 1013 "starting") → "reconnecting…"
+//                    status, retry with backoff 0.5 s → 15 s forever (the
+//                    worker or the orchestrator may be restarting)
+// The token and URL are read again before every attempt (Rex can be turned
+// off and on, which rotates the token). Only a usage error exits with a
+// failure. Input typed before the first output of a connection is held back
+// and sent right after it, because the server drops input that arrives
+// before its tmux client is attached. SIGHUP / SIGTERM close the socket,
+// restore the terminal and exit 0.
+//
+// Dependency-free: Node's global WebSocket. Environment (tests/debugging):
+//   AGENTOR_CONFIG_DIR   directory with token + orchestrator-url
+//                        (default ~/.config/agentor)
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 15000];
+/** Retry delays after the orchestrator refused the attach (4401 / 4403) and
+ * after it did not understand the request (4400) or the config is missing. */
+const REFUSED_RETRY_MS = 30000;
+const BAD_REQUEST_RETRY_MS = 60000;
+const RESIZE_DEBOUNCE_MS = 50;
+const MAX_PENDING_INPUT = 1 << 20; // bytes held back before the first output
+const CLOSE_GRACE_MS = 300;
+
+function fatal(message, code = 1) {
+  try { process.stderr.write(`agentor-attach: ${message}\n`); } catch {}
+  process.exit(code);
+}
+
+// ---------------------------------------------------------------- arguments --
+const [workerId, windowId] = process.argv.slice(2);
+if (!workerId || !windowId || process.argv.length > 4) {
+  fatal('usage: agentor-attach <workerId> <@windowId>', 64);
+}
+if (!/^[A-Za-z0-9-]{1,64}$/.test(workerId)) fatal(`invalid worker id "${workerId}"`, 64);
+if (!/^@\d{1,9}$/.test(windowId)) fatal(`invalid tmux window id "${windowId}" (expected @N)`, 64);
+
+// ------------------------------------------------------------------- config --
+function configDir() {
+  if (process.env.AGENTOR_CONFIG_DIR) return process.env.AGENTOR_CONFIG_DIR;
+  const dirs = [];
+  if (process.env.HOME) dirs.push(path.join(process.env.HOME, '.config', 'agentor'));
+  try { dirs.push(path.join(os.userInfo().homedir, '.config', 'agentor')); } catch {}
+  return dirs.find((d) => fs.existsSync(path.join(d, 'token'))) ?? dirs[0] ?? '.config/agentor';
+}
+
+class ConfigError extends Error {}
+
+function readConfig(dir, name) {
+  let value;
+  try {
+    value = fs.readFileSync(path.join(dir, name), 'utf8').trim();
+  } catch (err) {
+    throw new ConfigError(`cannot read ${path.join(dir, name)}: ${err.code ?? err.message}`);
+  }
+  if (!value) throw new ConfigError(`${path.join(dir, name)} is empty`);
+  return value;
+}
+
+/** The attach URL from the account's current token and orchestrator URL. */
+function attachUrl() {
+  const dir = configDir();
+  const token = readConfig(dir, 'token');
+  let base;
+  try {
+    base = new URL(readConfig(dir, 'orchestrator-url'));
+    if (base.protocol !== 'http:' && base.protocol !== 'https:') throw new Error('not http(s)');
+  } catch (err) {
+    if (err instanceof ConfigError) throw err;
+    throw new ConfigError(`invalid orchestrator URL in ${path.join(dir, 'orchestrator-url')}: ${err.message}`);
+  }
+  base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+  // The window id goes into the path as-is: "@" is a valid path character.
+  base.pathname = `${base.pathname.replace(/\/+$/, '')}/ws/rex/attach/${workerId}/${windowId}`;
+  base.search = `?token=${encodeURIComponent(token)}`;
+  base.hash = '';
+  return base.toString();
+}
+
+// ---------------------------------------------------------------- terminal --
+const stdin = process.stdin;
+const stdout = process.stdout;
+const ttyIn = Boolean(stdin.isTTY);
+const ttyOut = Boolean(stdout.isTTY);
+let savedTty = null; // `stty -g` of the terminal before we switched it to raw
+
+// Raw mode through stty instead of stdin.setRawMode(): libuv's raw mode keeps
+// OPOST/ONLCR, which would turn every bare "\n" tmux sends into "\r\n" and
+// break cursor movement. `stty raw` clears OPOST like ssh and tmux clients do.
+function stty(...args) {
+  return spawnSync('stty', args, { stdio: [stdin.fd ?? 0, 'pipe', 'pipe'], encoding: 'utf8' });
+}
+function enterRawMode() {
+  if (!ttyIn) return;
+  const saved = stty('-g');
+  if (saved.status === 0 && saved.stdout.trim()) savedTty = saved.stdout.trim();
+  if (stty('raw', '-echo', '-iexten').status !== 0) {
+    stdin.setRawMode?.(true); // fall back; better than a cooked terminal
+  }
+}
+function restoreTty() {
+  if (savedTty) {
+    stty(savedTty);
+    savedTty = null;
+  } else if (ttyIn && stdin.isRaw) {
+    try { stdin.setRawMode(false); } catch {}
+  }
+}
+
+// Synchronous (blocking) stdout: while the terminal cannot take more output,
+// the event loop stops reading the socket, so TCP flow control pushes back to
+// the orchestrator instead of buffering output in memory. TTYs already block
+// in Node; this makes pipes behave the same.
+try { stdout._handle?.setBlocking?.(true); } catch {}
+
+let statusLineShown = false;
+function status(message) {
+  try {
+    process.stderr.write(`${statusLineShown ? '\r\x1b[2K' : '\r\n'}\x1b[2m[agentor] ${message}\x1b[0m`);
+    statusLineShown = true;
+  } catch {}
+}
+function clearStatus() {
+  if (!statusLineShown) return;
+  statusLineShown = false;
+  try { process.stderr.write('\r\x1b[2K'); } catch {}
+}
+
+// ------------------------------------------------------------- connection --
+let ws = null;
+let attempt = 0; // failed attempts since the last connection that produced output
+let reconnectTimer = null;
+let resizeTimer = null;
+let sawOutput = false; // on the current connection
+let outputEver = false;
+let waiting = false; // in a backoff wait: input is dropped
+let pending = [];
+let pendingBytes = 0;
+let exiting = false;
+
+function terminalSize() {
+  const cols = stdout.columns;
+  const rows = stdout.rows;
+  return cols > 0 && rows > 0 ? { cols, rows } : null;
+}
+
+function sendResize() {
+  const size = terminalSize();
+  if (!size || !ws || ws.readyState !== WebSocket.OPEN) return;
+  try { ws.send(JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows })); } catch {}
+}
+
+function flushPending() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  for (const chunk of pending) ws.send(chunk);
+  pending = [];
+  pendingBytes = 0;
+}
+
+function connect() {
+  reconnectTimer = null;
+  waiting = false;
+  sawOutput = false;
+  let url;
+  try {
+    url = attachUrl();
+  } catch (err) {
+    retryLater(err.message, BAD_REQUEST_RETRY_MS);
+    return;
+  }
+  let socket;
+  try {
+    socket = new WebSocket(url);
+  } catch (err) {
+    scheduleReconnect(err.message);
+    return;
+  }
+  socket.binaryType = 'arraybuffer';
+  ws = socket;
+
+  socket.onopen = () => {
+    if (socket !== ws) return;
+    sendResize();
+  };
+
+  socket.onmessage = (event) => {
+    if (socket !== ws) return;
+    let data;
+    if (typeof event.data === 'string') {
+      // Text frames are reserved for control messages (JSON with a "type");
+      // anything else is printed like output.
+      if (event.data.startsWith('{')) {
+        try {
+          if (typeof JSON.parse(event.data).type === 'string') return;
+        } catch {}
+      }
+      data = Buffer.from(event.data, 'utf8');
+    } else {
+      data = Buffer.from(event.data);
+    }
+    if (!sawOutput) {
+      sawOutput = true;
+      outputEver = true;
+      attempt = 0;
+      clearStatus();
+      sendResize(); // the open-time resize may have raced the server's attach
+      flushPending();
+    }
+    try {
+      stdout.write(data);
+    } catch {
+      shutdown(0); // the terminal is gone (EIO/EPIPE)
+    }
+  };
+
+  socket.onclose = (event) => {
+    if (socket !== ws) return;
+    ws = null;
+    if (exiting) {
+      finish(0);
+      return;
+    }
+    switch (event.code) {
+      case 4404:
+        finish(0);
+        return;
+      case 4401:
+        retryLater(`Agentor rejected the gateway token${reason(event)} — if this persists, turn Rex off and on again in Account settings`, REFUSED_RETRY_MS);
+        return;
+      case 4403:
+        retryLater(`access to worker ${workerId} was denied${reason(event)}`, REFUSED_RETRY_MS);
+        return;
+      case 4400:
+        retryLater(`Agentor rejected the attach request${reason(event)}`, BAD_REQUEST_RETRY_MS);
+        return;
+      default:
+        scheduleReconnect(event.reason || (event.code === 1006 ? 'connection lost' : `closed (${event.code})`));
+    }
+  };
+
+  socket.onerror = () => {
+    // Always followed by close (code 1006), which decides what happens next.
+  };
+}
+
+function reason(event) {
+  return event.reason ? ` (${event.reason})` : '';
+}
+
+function scheduleReconnect(why) {
+  if (exiting) return;
+  const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+  attempt += 1;
+  waitThenConnect(`${why} — reconnecting in ${delay < 1000 ? `${delay} ms` : `${delay / 1000} s`}…`, delay);
+}
+
+/** A refusal or a missing config: keep the reason on screen and try again
+ * after `delay` (the tab stays open; closing it is the user's choice). */
+function retryLater(why, delay) {
+  if (exiting) return;
+  waitThenConnect(`${why} — retrying in ${delay / 1000} s…`, delay);
+}
+
+function waitThenConnect(message, delay) {
+  waiting = true;
+  // Input typed while there is no connection would be replayed into a
+  // different screen later — drop it.
+  pending = [];
+  pendingBytes = 0;
+  status(message);
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, delay);
+}
+
+// ------------------------------------------------------------------- input --
+stdin.on('data', (chunk) => {
+  if (exiting || waiting) return;
+  if (ws && ws.readyState === WebSocket.OPEN && sawOutput) {
+    ws.send(chunk);
+    return;
+  }
+  if (pendingBytes + chunk.length <= MAX_PENDING_INPUT) {
+    pending.push(chunk);
+    pendingBytes += chunk.length;
+  }
+});
+stdin.on('error', () => {});
+
+if (ttyOut) {
+  stdout.on('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(sendResize, RESIZE_DEBOUNCE_MS);
+  });
+}
+stdout.on('error', () => shutdown(0));
+
+// ------------------------------------------------------------------- exits --
+function finish(code, message) {
+  if (finish.done) return;
+  finish.done = true;
+  clearTimeout(reconnectTimer);
+  clearTimeout(resizeTimer);
+  clearStatus();
+  // After a lost connection the terminal may still be in modes tmux set
+  // (alternate screen, mouse reporting, bracketed paste, hidden cursor).
+  // A 4404 follows a clean tmux exit, which already reset them.
+  if (outputEver && code !== 0 && ttyOut) {
+    try { stdout.write('\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l'); } catch {}
+  }
+  restoreTty();
+  if (message) {
+    try { process.stderr.write(`\r\nagentor-attach: ${message}\r\n`); } catch {}
+  }
+  process.exit(code);
+}
+
+function shutdown(code) {
+  if (exiting) return;
+  exiting = true;
+  clearTimeout(reconnectTimer);
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    try { ws.close(1000, 'client exit'); } catch {}
+    setTimeout(() => finish(code), CLOSE_GRACE_MS).unref();
+  } else {
+    finish(code);
+  }
+}
+
+for (const signal of ['SIGHUP', 'SIGTERM', 'SIGINT', 'SIGQUIT']) {
+  process.on(signal, () => shutdown(0));
+}
+process.on('uncaughtException', (err) => {
+  exiting = true;
+  finish(1, `internal error: ${err?.stack ?? err}`);
+});
+process.on('exit', restoreTty);
+
+enterRawMode();
+stdin.resume();
+connect();

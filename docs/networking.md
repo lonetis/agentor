@@ -6,9 +6,23 @@ Layer 7 + TCP Layer 4 via SNI) for all managed workers. There is no separate
 port-mapper container — each port mapping becomes a dedicated Traefik entrypoint
 on the same container. The orchestrator manages Traefik's lifecycle via dockerode.
 
+## Docker Networks
+
+| Network | Members | Purpose |
+|---|---|---|
+| `agentor-net` (`DOCKER_NETWORK`, created by the compose file or the orchestrator) | orchestrator (container name `agentor-orchestrator`), workers, Traefik | Traefik routes to workers by container name; workers call `ORCHESTRATOR_URL=http://agentor-orchestrator:3000` (worker-self API, `agentor` CLI, worker MCP), identified by their source IP on this network plus their worker token. Every worker of every user shares this bridge — services without authentication of their own (chromium CDP, socks5) are reachable by other workers, code-server / noVNC sit behind the service gate (@docs/authentication.md → Multi-User Hardening) |
+| `agentor-rex-net` (created by the orchestrator) | Rex gateway `agentor-rex`, the orchestrator (joins itself with the alias `agentor-orchestrator`) | the gateway's calls back to the orchestrator; the gateway is never on `agentor-net`, so its shell accounts can't reach workers' unauthenticated services (@docs/rex.md) |
+| each worker's DinD bridge (`172.17.0.0/16`) | containers a worker starts | private range, allowed by the worker firewall |
+
+Workers reach the orchestrator in every firewall mode (private ranges stay open, @docs/environments.md). The orchestrator only accepts worker-self calls whose `Host` is `agentor-orchestrator`, `localhost` or an IP literal, so the name in `worker-endpoint.ts` must match the orchestrator's container name.
+
+Host ports the orchestrator publishes: the dashboard (`127.0.0.1:3000` in the compose files), Traefik's 80/443 and port-mapping entrypoints (below), and the Rex gateway's sshd on `0.0.0.0:REX_GATEWAY_PORT` (default 2222) — published by the gateway container itself, not through Traefik. A taken gateway port leaves the gateway in `error` (shown in Account → Rex and System Settings) without affecting Traefik.
+
 ## Port Mappings
 
-Port mappings are persisted to `<DATA_DIR>/port-mappings.json` and survive
+Port and domain mappings are created from the dashboard, the REST / MCP API, or by a worker for itself (`agentor ports add`, `agentor domains add` → the worker-self routes, gated by the environment's Expose APIs flags; @docs/environments.md). All paths share the same validation and the strict, transactional reconcile below.
+
+Port mappings are persisted per user at `<DATA_DIR>/users/<userId>/port-mappings.json` and survive
 orchestrator restarts. They also survive worker lifecycle events — stop/restart,
 archive/unarchive, and rebuild all preserve the mapping. Mappings are only
 removed when the worker is permanently deleted. Each mapping carries the standard
@@ -61,9 +75,13 @@ Mappings can also be marked **wildcard**, in which case the router matches any s
 
 Like port mappings, domain mappings are keyed by the stable `containerName` and persist across worker stop/restart, archive/unarchive, and rebuild — only permanent deletion removes them. Traefik routes to the worker by `containerName` via Docker DNS, so a rebuilt/unarchived worker is picked up automatically after its new container joins the network.
 
+**Reserved hosts.** A mapping must not take over the dashboard: `DomainMappingStore.add` — which the dashboard, batch, worker-self and import paths all go through — refuses with **409** any mapping whose host is the dashboard host (`DASHBOARD_SUBDOMAIN.DASHBOARD_BASE_DOMAIN`) or the public-URL host (`BETTER_AUTH_URL`'s host), exactly or through a wildcard — including a bare-domain wildcard on the dashboard's base domain — for every protocol, with or without a path (`findReservedHostConflict`, hosts from `Config.reservedHosts`, listed in System Settings as "Reserved for the dashboard"). On top, the dashboard's HTTP router gets priority **1,000,000** (Traefik otherwise ranks routers by rule length, so `Host(dash) && PathPrefix(/x)` would win), and `writeTraefikConfig` skips (and logs) any already-stored mapping that conflicts, so a mapping saved before this check cannot hijack the dashboard either.
+
+**Imported mappings** get the same validation as the create routes (`utils/mapping-input.ts`), the reserved-port and reserved-host checks and a strict reconcile — all at once first, then one at a time when that fails; anything invalid or unbindable is dropped and logged, so one bad bundle can never block mapping changes for everyone.
+
 ### External Mode (`TRAEFIK_MODE=external`)
 
-For deployments where another reverse proxy already owns 80/443 (and often the dashboard's TLS). With `TRAEFIK_MODE=external`, `TraefikManager` never creates the `agentor-traefik` container: every reconcile/recreate just (re)writes `<DATA_DIR>/traefik-config.yml` — the same file-provider config the bundled Traefik reads — and records it as last-good. There is no host-port pre-flight (the ports belong to the external proxy), and a Traefik left over from an earlier managed-mode run is removed so it cannot hold those ports. Domain mappings are accepted and stored exactly as in managed mode; publishing them is the external proxy's job (e.g. a Traefik with a file provider on that directory, or a bridge that translates the file/store into the proxy's own config). The update checker and Images panel leave Traefik out. Pair it with an `https://` `BETTER_AUTH_URL` to keep passkeys when the dashboard is served by that proxy.
+For deployments where another reverse proxy already owns 80/443 (and often the dashboard's TLS). With `TRAEFIK_MODE=external`, `TraefikManager` never creates the `agentor-traefik` container: every reconcile/recreate just (re)writes `<DATA_DIR>/traefik/traefik-config.yml` — the same file-provider config the bundled Traefik reads — and records it as last-good. **The proxy must mount `<DATA_DIR>/traefik` at `/data`** (read-only is enough), so the self-signed certificate paths in the file (`/data/selfsigned-certs/…`) resolve. Before this subdirectory existed the file lived at `<DATA_DIR>/traefik-config.yml`: on startup the old file is deleted and a warning tells external-mode operators to repoint their proxy. There is no host-port pre-flight (the ports belong to the external proxy), and a Traefik left over from an earlier managed-mode run is removed so it cannot hold those ports. Domain mappings are accepted and stored exactly as in managed mode; publishing them is the external proxy's job (e.g. a Traefik with a file provider on that directory, or a bridge that translates the file/store into the proxy's own config). The update checker and Images panel leave Traefik out. Pair it with an `https://` `BETTER_AUTH_URL` to keep passkeys when the dashboard is served by that proxy.
 
 ### TLS Challenge Types
 
@@ -99,7 +117,7 @@ Domains configured with `:selfsigned` use a locally generated CA to issue wildca
 
 **Architecture:**
 - `SelfSignedCertManager` (`selfsigned-certs.ts`): Generates and stores a root CA certificate + per-domain wildcard certificates using `node-forge`
-- CA cert (10-year validity) + domain certs (5-year) stored in `<DATA_DIR>/selfsigned-certs/`
+- CA cert (10-year validity) + domain certs (5-year) stored in `<DATA_DIR>/traefik/selfsigned-certs/` (moved there from `<DATA_DIR>/selfsigned-certs/` on startup, so the trusted CA survives the upgrade)
 - Certs are generated on first startup and reused across restarts (persisted in data directory)
 - Traefik loads certs via its file provider config (`tls.certificates` section in `traefik-config.yml`)
 - Self-signed routers use `tls: {}` (empty — Traefik auto-matches the certificate by SNI from loaded certs)
@@ -116,14 +134,14 @@ On reconcile, `TraefikManager` compares the running container's `Cmd` and DNS-re
 - `DomainMappingStore` (`domain-mapping-store.ts`): Persists mappings per user at `<DATA_DIR>/users/<userId>/domain-mappings.json`, extends `UserScopedJsonStore<string, DomainMapping>` (keyed by the UUID `id`). Each mapping includes `baseDomain` and optional `path` fields. Uniqueness checked on `subdomain + baseDomain + path` per protocol (same subdomain can exist on different base domains; same domain can have different path prefixes).
 - `TraefikManager` (`traefik-manager.ts`): Manages the `agentor-traefik` container lifecycle. On mapping changes, writes a Traefik file provider config (`traefik-config.yml`), then ensures the Traefik container exists. Uses `providers.file.watch=true` so config changes are picked up without container restart. Serialized via promise queue. Routes use per-mapping `baseDomain` + `getTlsConfig()` for per-domain cert resolver selection. Dashboard uses `dashboardBaseDomain` from config. The build/create path is parameterized by an explicit `Mappings` snapshot (`{ domain, port }`) — `buildCmd(m)` constructs Traefik CLI args with per-challenge-type resolvers, `buildEnv()` collects DNS provider env vars, `hasContainerConfigDrift(info, m)` detects when running container config diverges from expected — so a reconcile can be replayed against a previous snapshot for rollback/self-heal without mutating the stores. Two reconcile entry points share one queue: fire-and-forget `reconcile()` (logs + self-recovers) and `reconcileStrict()` (rejects so a create handler can roll back the offending mapping). See **Reconcile Robustness** above for the layered misconfig handling (reserved ports, pre-flight, transactional rollback, startup self-heal).
 - Traefik container: publishes ports 80 and 443, receives DNS provider env vars, uses Let's Encrypt ACME with challenge-specific resolvers
-- Dashboard subdomain: if `DASHBOARD_SUBDOMAIN` is set, the orchestrator dashboard is accessible at `<DASHBOARD_SUBDOMAIN>.<DASHBOARD_BASE_DOMAIN>` (defaults to first domain in `BASE_DOMAINS`). Uses the dashboard domain's challenge type for TLS (or plain HTTP if no challenge).
+- Dashboard subdomain: if `DASHBOARD_SUBDOMAIN` is set, the orchestrator dashboard is accessible at `<DASHBOARD_SUBDOMAIN>.<DASHBOARD_BASE_DOMAIN>` (defaults to first domain in `BASE_DOMAINS`). Uses the dashboard domain's challenge type for TLS (or plain HTTP if no challenge). Its router has priority 1,000,000 and its host is reserved (see **Reserved hosts**).
 
 **Container lifecycle:**
 - Created when any port mapping, domain mapping, or dashboard subdomain exists; removed when all three are empty
 - Domain-mapping-only updates are hot-reloaded via the Traefik file provider (no container restart)
 - Container recreated on Cmd/Env/PortBindings drift — e.g. adding a DNS provider, adding or removing a port mapping (entrypoint list changes), or switching a port mapping between `localhost`/`external`. A recreate is **pre-flighted**: the new host ports are checked for conflicts before the running container is removed, and a failed (re)create rolls Traefik back to its last-good config so the dashboard is never left down (see **Reconcile Robustness**)
 - Labeled `agentor.managed=traefik`
-- Shares the data volume read-only (`DATA_VOLUME:/data:ro`) for reading `port-mappings.json`, `domain-mappings.json`, `traefik-config.yml`, and self-signed certs
+- Mounts only `<DATA_DIR>/traefik/` read-only at `/data` (a host bind of that directory, or the data volume with `VolumeOptions.Subpath: traefik`) for `traefik-config.yml` (file provider) and the self-signed certs — never the whole data directory, so the internet-facing proxy cannot read users' SSH keys, Rex tokens or the auth database. Paths inside Traefik are unchanged; a Traefik container with the old whole-directory mount counts as drifted and is recreated
 - Uses a separate named volume (`agentor-traefik-certs`) for Let's Encrypt certificate storage
 - Connected to `agentor-net` for Docker DNS resolution of worker container names
 

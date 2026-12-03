@@ -1,14 +1,21 @@
 import { test, expect } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import {
+  createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment, waitForWorkerBooted,
+} from '../helpers/worker-lifecycle';
 import { TerminalWsClient } from '../helpers/terminal-ws';
 
 test.describe.serial('Terminal Command Execution', () => {
   let containerId: string;
+  let envId: string | undefined;
 
   test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request);
+    test.setTimeout(180_000);
+    envId = (await createTestEnvironment(request)).id;
+    const container = await createWorker(request, { environmentId: envId });
     containerId = container.id;
+    // Window 0's shell is started by the boot's last phase.
+    await waitForWorkerBooted(request, containerId);
     // Wait for tmux to be fully ready — verify we can create a window
     const api = new ApiClient(request);
     const start = Date.now();
@@ -28,7 +35,8 @@ test.describe.serial('Terminal Command Execution', () => {
   });
 
   test.afterAll(async ({ request }) => {
-    await cleanupWorker(request, containerId);
+    if (containerId) await cleanupWorker(request, containerId);
+    await cleanupEnvironment(request, envId);
   });
 
   test('WebSocket connects to main terminal', async () => {
@@ -62,12 +70,13 @@ test.describe.serial('Terminal Command Execution', () => {
       await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
       ws.clearBuffer();
 
-      const marker = `MARKER_${Date.now()}`;
-      ws.sendLine(`echo ${marker}`);
-      await ws.waitForOutput(new RegExp(marker), 15_000);
+      // Computed by the shell — the typed command (echoed back) never contains it.
+      const n = Date.now() % 100000;
+      ws.sendLine(`echo "MARKER_$((${n}+1))"`);
+      await ws.waitForOutput(new RegExp(`MARKER_${n + 1}\\b`), 15_000);
 
       const buf = ws.getBuffer();
-      expect(buf).toContain(marker);
+      expect(buf).toContain(`MARKER_${n + 1}`);
     } finally {
       ws.close();
     }
@@ -80,8 +89,8 @@ test.describe.serial('Terminal Command Execution', () => {
       await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
       ws.clearBuffer();
 
-      ws.sendLine('pwd');
-      await ws.waitForOutput(/\/workspace/, 15_000);
+      ws.sendLine('echo "PWD_IS=$(pwd)"');
+      await ws.waitForOutput(/PWD_IS=\/workspace/, 15_000);
     } finally {
       ws.close();
     }
@@ -94,8 +103,8 @@ test.describe.serial('Terminal Command Execution', () => {
       await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
       ws.clearBuffer();
 
-      ws.sendLine('echo $HOME');
-      await ws.waitForOutput(/\/home\/agent/, 15_000);
+      ws.sendLine('echo "HOME_IS=$HOME"');
+      await ws.waitForOutput(/HOME_IS=\/home\/agent/, 15_000);
     } finally {
       ws.close();
     }
@@ -134,15 +143,41 @@ test.describe.serial('Terminal Command Execution', () => {
         await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
         ws.clearBuffer();
 
-        const marker = `NAMED_${Date.now()}`;
-        ws.sendLine(`echo ${marker}`);
-        await ws.waitForOutput(new RegExp(marker), 15_000);
+        // The value is computed by the shell, so it only appears in the output.
+        ws.sendLine(`echo "NAMED=$(tmux display-message -p '#{window_index}')"`);
+        await ws.waitForOutput(new RegExp(`NAMED=${windowIndex}\\b`), 15_000);
       } finally {
         ws.close();
       }
     } finally {
       // Cleanup the window using the numeric index
       await request.delete(`${BASE_URL}/api/containers/${containerId}/panes/${windowIndex}`);
+    }
+  });
+
+  test('a tmux window id (@N) in the URL attaches to that window', async ({ request }) => {
+    const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
+    const createRes = await request.post(`${BASE_URL}/api/containers/${containerId}/panes`, {
+      data: { name: `byid-${Date.now() % 10000}` },
+    });
+    expect(createRes.status()).toBe(201);
+    const created = await createRes.json();
+    expect(created.id).toMatch(/^@\d+$/);
+
+    try {
+      // `@` percent-encoded — the handler accepts `@N` and `%40N`.
+      const ws = new TerminalWsClient(containerId, encodeURIComponent(created.id));
+      try {
+        await ws.connect();
+        await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
+        ws.clearBuffer();
+        ws.sendLine(`echo "WID=$(tmux display-message -p '#{window_id}' | tr -d @)"`);
+        await ws.waitForOutput(new RegExp(`WID=${created.id.slice(1)}\\b`), 15_000);
+      } finally {
+        ws.close();
+      }
+    } finally {
+      await request.delete(`${BASE_URL}/api/containers/${containerId}/panes/${created.index}`);
     }
   });
 
@@ -196,20 +231,19 @@ test.describe.serial('Terminal Command Execution', () => {
         wsMain.clearBuffer();
         wsNamed.clearBuffer();
 
-        // Send unique markers sequentially to avoid any race conditions
-        const ts = Date.now();
-        const mainMarker = `XMAIN_${ts}_XMAIN`;
-        const namedMarker = `XNAMED_${ts + 999}_XNAMED`;
+        // Send unique markers sequentially to avoid any race conditions. The
+        // markers are computed by the shell, so they only appear as output.
+        const ts = Date.now() % 100000;
+        const mainMarker = `XMAIN_${ts + 1}_XMAIN`;
+        const namedMarker = `XNAMED_${ts + 1000}_XNAMED`;
 
-        // Send to main window and wait for echo
-        wsMain.sendLine(`echo ${mainMarker}`);
+        wsMain.sendLine(`echo "XMAIN_$((${ts}+1))_XMAIN"`);
         await wsMain.waitForOutput(new RegExp(mainMarker), 30_000);
 
         // Small delay between operations
         await new Promise(r => setTimeout(r, 500));
 
-        // Send to named window and wait for echo
-        wsNamed.sendLine(`echo ${namedMarker}`);
+        wsNamed.sendLine(`echo "XNAMED_$((${ts}+1000))_XNAMED"`);
         await wsNamed.waitForOutput(new RegExp(namedMarker), 30_000);
 
         // Each buffer should contain its own marker

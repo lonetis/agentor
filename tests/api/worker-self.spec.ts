@@ -1,416 +1,330 @@
 import { test, expect } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker, uniquePort } from '../helpers/worker-lifecycle';
-import { TerminalWsClient } from '../helpers/terminal-ws';
-
-const ORCHESTRATOR_URL = process.env.ORCHESTRATOR_URL_INSIDE_NETWORK || 'http://agentor-orchestrator:3000';
+import { createWorker, cleanupWorker, onFreePort, uniquePort } from '../helpers/worker-lifecycle';
+import {
+  createLightEnvironment,
+  deleteEnvironmentQuietly,
+  waitForWorkerReady,
+  workerCurl,
+  workerSelf,
+} from '../helpers/worker-exec';
 
 /**
- * Run a single curl from inside the worker's tmux shell and return the body.
+ * Worker-self routes (`/api/worker-self/*`): no session — the orchestrator
+ * identifies the caller by its source address on the Docker network. Every
+ * call here is a real `curl` run inside the worker through the exec API
+ * (`helpers/worker-exec.ts`), so the request comes from the worker's address.
  *
- * Reading shell output through a tmux WebSocket is hostile: the terminal echoes
- * the typed command back, response bodies can contain shell metacharacters,
- * and embedded newlines / cat-into-printf chains get unreliably folded by the
- * pty. We avoid every one of those by:
- *  1. Splitting the marker across two shell variables so the literal marker
- *     only exists in the actual output stream, never in the echoed command.
- *  2. Writing the body to a temp file and base64-encoding it inline. The
- *     output is two stable `KEY=VALUE` lines (`STATUS=...` and `BODY_B64=...`)
- *     plus a sentinel `END_TOKEN`, which is trivial to grep regardless of what
- *     the response body contains.
+ * One worker (on a light environment owned by the admin) is shared by the
+ * whole file; a second worker owns the "foreign" mappings. The exposeApis gate
+ * is exercised by flipping the environment's flags, which the routes read live.
  */
-async function curlInside(ws: TerminalWsClient, path: string, opts: { method?: string; data?: unknown } = {}): Promise<{ status: number; body: string }> {
-  const tag = `M${Math.random().toString(36).slice(2, 10)}`;
-  const endA = '__End';
-  const endB = `_${tag}__`;
-  const endMarker = `${endA}${endB}`;
-
-  const dataFlag = opts.data !== undefined ? `-d '${JSON.stringify(opts.data).replace(/'/g, "'\\''")}'` : '';
-  const methodFlag = opts.method ? `-X ${opts.method}` : '';
-  const tmp = `/tmp/curl-${tag}`;
-  const cmd =
-    `EA='${endA}'; EB='${endB}'; ` +
-    `curl -sS -o ${tmp} -w '%{http_code}' -H 'Content-Type: application/json' ${methodFlag} ${dataFlag} '${ORCHESTRATOR_URL}${path}' > ${tmp}.code; ` +
-    `echo STATUS=$(cat ${tmp}.code); ` +
-    `echo BODY_B64=$(base64 -w0 < ${tmp}); ` +
-    `printf '%s%s\\n' "$EA" "$EB"; ` +
-    `rm -f ${tmp} ${tmp}.code`;
-
-  ws.clearBuffer();
-  ws.sendLine(cmd);
-  await ws.waitForOutput(new RegExp(endMarker), 30_000);
-  const buf = ws.getBuffer();
-  const endIdx = buf.indexOf(endMarker);
-  if (endIdx === -1) {
-    throw new Error(`curlInside end marker not found. Buffer (last 1000 chars):\n${buf.slice(-1000)}`);
-  }
-  // Walk back from the end marker, take the last STATUS= and BODY_B64= matches
-  // (the echoed command line never starts with these tokens at column 0, but
-  // taking the last match is robust against any future terminal weirdness).
-  const head = buf.slice(0, endIdx);
-  const statusMatches = [...head.matchAll(/^STATUS=(\d+)\s*$/gm)];
-  const bodyMatches = [...head.matchAll(/^BODY_B64=([A-Za-z0-9+/=]*)\s*$/gm)];
-  if (statusMatches.length === 0 || bodyMatches.length === 0) {
-    throw new Error(`curlInside could not parse output. Buffer (last 1500 chars):\n${buf.slice(-1500)}`);
-  }
-  const status = parseInt(statusMatches[statusMatches.length - 1][1], 10);
-  const b64 = bodyMatches[bodyMatches.length - 1][1];
-  const body = b64 ? Buffer.from(b64, 'base64').toString('utf-8') : '';
-  return { status, body };
-}
-
 test.describe.serial('Worker-self API', () => {
-  let containerId: string;
-  let containerName: string;
+  test.describe.configure({ timeout: 180_000 });
+
   let workerId: string;
+  let containerName: string;
+  let displayName: string;
+  let otherWorkerId: string;
+  let envId: string;
+  let envName: string;
+  let ownerId: string;
 
   test.beforeAll(async ({ request }) => {
-    const container = await createWorker(request);
-    containerId = container.id;
-    workerId = container.id;
-    containerName = container.containerName as string;
-
-    // Give the worker a moment to settle into a shell prompt
-    const api = new ApiClient(request);
-    const start = Date.now();
-    while (Date.now() - start < 60_000) {
-      const { status: createStatus, body } = await api.createPane(containerId, 'readiness-probe');
-      if (createStatus === 201) {
-        await api.deletePane(containerId, body.index);
-        break;
-      }
-      await new Promise(r => setTimeout(r, 2000));
-    }
+    test.setTimeout(300_000);
+    const env = await createLightEnvironment(request, { name: `ws-self-${Date.now()}` });
+    envId = env.id;
+    envName = env.name;
+    const [worker, other] = await Promise.all([
+      createWorker(request, { environmentId: envId }),
+      createWorker(request, { environmentId: envId }),
+    ]);
+    workerId = worker.id;
+    containerName = worker.containerName;
+    displayName = worker.displayName as string;
+    otherWorkerId = other.id;
+    const me = await new ApiClient(request).getCurrentUser();
+    ownerId = me.body.id;
+    await waitForWorkerReady(request, workerId);
   });
 
   test.afterAll(async ({ request }) => {
-    await cleanupWorker(request, containerId);
+    if (workerId) await cleanupWorker(request, workerId);
+    if (otherWorkerId) await cleanupWorker(request, otherWorkerId);
+    await deleteEnvironmentQuietly(request, envId);
   });
 
-  test('GET /api/worker-self/info returns the calling worker identity', async () => {
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      const { status, body } = await curlInside(ws, '/api/worker-self/info');
-      expect(status).toBe(200);
-      const json = JSON.parse(body);
-      expect(json.workerId).toBe(workerId);
-      expect(json.containerName).toBe(containerName);
-      expect(json.userId).toBeTruthy();
-      expect(json.status).toBe('running');
-    } finally {
-      ws.close();
-    }
+  test('GET /info returns the calling worker identity and its environment', async ({ request }) => {
+    const { status, body } = await workerSelf(request, workerId, 'GET', '/info');
+    expect(status).toBe(200);
+    expect(body.workerId).toBe(workerId);
+    expect(body.containerName).toBe(containerName);
+    expect(body.userId).toBe(ownerId);
+    expect(body.status).toBe('running');
+    expect(body.displayName).toBe(displayName);
+    expect(body.environmentId).toBe(envId);
+    expect(body.environmentName).toBe(envName);
+    expect(body.platformAccess).toBe('owner');
+    expect(body.exposeApis).toEqual({ portMappings: true, domainMappings: true, usage: true });
   });
 
-  test('GET /api/worker-self/info from outside the docker network is 401', async ({ request }) => {
-    // Hitting the public host URL bypasses the docker bridge — the source IP
-    // does not resolve to any managed worker.
-    const res = await request.get('/api/worker-self/info');
-    expect(res.status()).toBe(401);
-  });
-
-  test('POST /api/worker-self/port-mappings creates a mapping owned by the calling worker', async ({ request }) => {
-    const port = uniquePort();
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      const { status, body } = await curlInside(ws, '/api/worker-self/port-mappings', {
-        method: 'POST',
-        data: { externalPort: port, type: 'localhost', internalPort: 9999 },
-      });
-      expect(status).toBe(201);
-      const json = JSON.parse(body);
-      expect(json.externalPort).toBe(port);
-      expect(json.internalPort).toBe(9999);
-      expect(json.type).toBe('localhost');
-      expect(json.workerId).toBe(workerId);
-      expect(json.containerName).toBe(containerName);
-
-      const list = await curlInside(ws, '/api/worker-self/port-mappings');
-      expect(list.status).toBe(200);
-      const arr = JSON.parse(list.body);
-      expect(Array.isArray(arr)).toBe(true);
-      expect(arr.find((m: { externalPort: number }) => m.externalPort === port)).toBeTruthy();
-
-      const del = await curlInside(ws, `/api/worker-self/port-mappings/${port}`, { method: 'DELETE' });
-      expect(del.status).toBe(200);
-    } finally {
-      ws.close();
-      // Belt-and-suspenders cleanup via the admin API in case the in-worker DELETE failed
-      const api = new ApiClient(request);
-      await api.deletePortMapping(port).catch(() => undefined);
-    }
-  });
-
-  test('POST /api/worker-self/port-mappings rejects body with workerId ignored', async ({ request }) => {
-    const port = uniquePort();
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      // Even if the caller tries to specify a different workerId in the body,
-      // the worker-self route ignores it and uses the resolved caller.
-      const { status, body } = await curlInside(ws, '/api/worker-self/port-mappings', {
-        method: 'POST',
-        data: { externalPort: port, type: 'localhost', internalPort: 9998, workerId: 'evil-target' },
-      });
-      expect(status).toBe(201);
-      const json = JSON.parse(body);
-      expect(json.workerId).toBe(workerId);
-      expect(json.containerName).toBe(containerName);
-    } finally {
-      ws.close();
-      const api = new ApiClient(request);
-      await api.deletePortMapping(port).catch(() => undefined);
-    }
-  });
-
-  test('GET /api/worker-self/port-mappings filters out other workers\' mappings', async ({ request }) => {
-    // Create a second worker (admin), make it own a port mapping, verify the first worker doesn't see it.
-    const api = new ApiClient(request);
-    const second = await createWorker(request);
-    const otherPort = uniquePort();
-    try {
-      const { status: createStatus } = await api.createPortMapping({
-        externalPort: otherPort,
-        type: 'localhost',
-        internalPort: 9000,
-        workerId: second.id,
-      });
-      expect(createStatus).toBe(201);
-
-      const ws = new TerminalWsClient(containerId);
-      try {
-        await ws.connect();
-        await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-        const list = await curlInside(ws, '/api/worker-self/port-mappings');
-        expect(list.status).toBe(200);
-        const arr = JSON.parse(list.body) as Array<{ externalPort: number }>;
-        expect(arr.find((m) => m.externalPort === otherPort)).toBeFalsy();
-      } finally {
-        ws.close();
-      }
-    } finally {
-      await api.deletePortMapping(otherPort).catch(() => undefined);
-      await cleanupWorker(request, second.id);
-    }
-  });
-
-  test('DELETE /api/worker-self/port-mappings/:port refuses other workers\' mappings', async ({ request }) => {
-    const api = new ApiClient(request);
-    const second = await createWorker(request);
-    const otherPort = uniquePort();
-    try {
-      await api.createPortMapping({
-        externalPort: otherPort,
-        type: 'localhost',
-        internalPort: 9000,
-        workerId: second.id,
-      });
-      const ws = new TerminalWsClient(containerId);
-      try {
-        await ws.connect();
-        await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-        const del = await curlInside(ws, `/api/worker-self/port-mappings/${otherPort}`, { method: 'DELETE' });
-        expect(del.status).toBe(403);
-        // And the mapping is still present
-        const { body } = await api.listPortMappings();
-        expect(body.find((m: { externalPort: number }) => m.externalPort === otherPort)).toBeTruthy();
-      } finally {
-        ws.close();
-      }
-    } finally {
-      await api.deletePortMapping(otherPort).catch(() => undefined);
-      await cleanupWorker(request, second.id);
-    }
-  });
-
-  test('POST /api/worker-self/port-mappings rejects a duplicate external port with 409 (not 500)', async ({ request }) => {
-    const port = uniquePort();
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      const first = await curlInside(ws, '/api/worker-self/port-mappings', {
-        method: 'POST',
-        data: { externalPort: port, type: 'localhost', internalPort: 9997 },
-      });
-      expect(first.status).toBe(201);
-
-      // Re-creating the same external port must surface a 4xx (409), not an
-      // unhandled 500 from the store's "already mapped" throw.
-      const dup = await curlInside(ws, '/api/worker-self/port-mappings', {
-        method: 'POST',
-        data: { externalPort: port, type: 'localhost', internalPort: 9996 },
-      });
-      // The key contract is the 4xx (not a raw 500). 409 specifically signals
-      // the duplicate, mirroring the domain-mapping handlers.
-      expect(dup.status).toBe(409);
-    } finally {
-      ws.close();
-      const api = new ApiClient(request);
-      await api.deletePortMapping(port).catch(() => undefined);
-    }
-  });
-
-  test('DELETE /api/worker-self/port-mappings/:port rejects a garbage-suffixed port with 400', async () => {
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      // Strict integer parse: "8080abc" must be rejected, not silently parsed
-      // to 8080 (which a tolerant parseInt would do).
-      const del = await curlInside(ws, '/api/worker-self/port-mappings/8080abc', { method: 'DELETE' });
-      expect(del.status).toBe(400);
-    } finally {
-      ws.close();
-    }
-  });
-
-  test('GET /api/worker-self/port-mapper/status returns counts', async () => {
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      const { status, body } = await curlInside(ws, '/api/worker-self/port-mapper/status');
-      expect(status).toBe(200);
-      const json = JSON.parse(body);
-      expect(typeof json.totalMappings).toBe('number');
-      expect(typeof json.localhostCount).toBe('number');
-      expect(typeof json.externalCount).toBe('number');
-    } finally {
-      ws.close();
-    }
-  });
-
-  test('GET /api/worker-self/domain-mapper/status reports availability', async () => {
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      const { status, body } = await curlInside(ws, '/api/worker-self/domain-mapper/status');
-      expect(status).toBe(200);
-      const json = JSON.parse(body);
-      expect(typeof json.enabled).toBe('boolean');
-      expect(Array.isArray(json.baseDomains)).toBe(true);
-    } finally {
-      ws.close();
-    }
-  });
-
-  test('GET /api/worker-self/usage returns the owner\'s usage status', async () => {
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      // Force a refresh first so the per-user state is populated.
-      const refresh = await curlInside(ws, '/api/worker-self/usage/refresh', { method: 'POST' });
-      expect(refresh.status).toBe(200);
-
-      const { status, body } = await curlInside(ws, '/api/worker-self/usage');
-      expect(status).toBe(200);
-      const json = JSON.parse(body);
-      expect(Array.isArray(json.agents)).toBe(true);
-      // After a refresh, all three agents are reported.
-      const ids = json.agents.map((a: { agentId: string }) => a.agentId);
-      expect(ids).toContain('claude');
-      expect(ids).toContain('codex');
-      expect(ids).toContain('antigravity');
-    } finally {
-      ws.close();
-    }
-  });
-});
-
-/**
- * The worker environment's `exposeApis` flags must actually gate the matching
- * `/api/worker-self/*` routes (403 when disabled), not merely hide capability
- * docs. This worker runs in a custom environment that disables port-mappings
- * and usage but keeps domain-mappings on, so we can assert both the gated 403
- * and the still-allowed 200 paths from inside one worker.
- */
-test.describe.serial('Worker-self exposeApis gate', () => {
-  let containerId: string;
-  let environmentId: string;
-
-  test.beforeAll(async ({ request }) => {
-    const api = new ApiClient(request);
-    const { status, body: env } = await api.createEnvironment({
-      name: `expose-gate-${Date.now()}`,
+  test('GET /settings returns the worker settings plus the parts of its environment it acts on', async ({ request }) => {
+    const { status, body, headers } = await workerSelf(request, workerId, 'GET', '/settings');
+    expect(status).toBe(200);
+    expect(headers['cache-control']).toContain('no-store');
+    expect(body.worker).toEqual(expect.objectContaining({
+      id: workerId,
+      displayName,
+      environmentId: envId,
+      setupScript: '',
+      initScript: '',
+      repos: [],
+      sshKeyIds: [],
+      gitSigningKeyId: null,
+      pendingRebuild: false,
+    }));
+    expect(body.worker.environmentMissing).toBeUndefined();
+    expect(body.environment).toEqual(expect.objectContaining({
+      id: envId,
+      name: envName,
+      builtIn: false,
+      setupScript: '',
+      initScript: '',
+      platformAccess: 'owner',
+      exposeApis: { portMappings: true, domainMappings: true, usage: true },
       networkMode: 'full',
-      exposeApis: { portMappings: false, domainMappings: true, usage: false },
+      dockerEnabled: false,
+    }));
+  });
+
+  test('worker-self routes refuse callers outside the Docker network with 401', async ({ request }) => {
+    // From the test runner the source address belongs to no managed worker.
+    for (const path of ['/api/worker-self/info', '/api/worker-self/settings', '/api/worker-self/platform-guide', '/api/worker-self/ssh-keys']) {
+      const res = await request.get(path);
+      expect(res.status(), path).toBe(401);
+    }
+    const mcp = await request.post('/api/worker-self/mcp', { data: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
+    expect(mcp.status()).toBe(401);
+    const proxy = await request.get('/api/worker-self/platform/containers');
+    expect(proxy.status()).toBe(401);
+  });
+
+  test('requests that look like they come from a browser are refused with 403', async ({ request }) => {
+    // Control: the plain CLI-style request works.
+    expect((await workerSelf(request, workerId, 'GET', '/info')).status).toBe(200);
+
+    const withOrigin = await workerSelf(request, workerId, 'GET', '/info', undefined, {
+      headers: { Origin: 'http://attacker.example' },
     });
-    expect(status).toBe(201);
-    environmentId = env.id;
+    expect(withOrigin.status).toBe(403);
+    expect(withOrigin.text).toContain('browser');
 
-    const container = await createWorker(request, { environmentId });
-    containerId = container.id;
+    const withFetchSite = await workerSelf(request, workerId, 'GET', '/ssh-keys', undefined, {
+      headers: { 'Sec-Fetch-Site': 'cross-site' },
+    });
+    expect(withFetchSite.status).toBe(403);
 
-    // Wait for a shell prompt to be available.
-    const start = Date.now();
-    while (Date.now() - start < 60_000) {
-      const { status: createStatus, body } = await api.createPane(containerId, 'readiness-probe');
-      if (createStatus === 201) {
-        await api.deletePane(containerId, body.index);
-        break;
-      }
-      await new Promise(r => setTimeout(r, 2000));
+    // DNS rebinding: a page that points its own name at the orchestrator sends
+    // its own host name.
+    const foreignHost = await workerSelf(request, workerId, 'GET', '/settings', undefined, {
+      headers: { Host: 'rebind.attacker.example:3000' },
+    });
+    expect(foreignHost.status).toBe(403);
+    expect(foreignHost.text).toContain('Host');
+
+    // A mutation with an Origin is refused before it is applied.
+    const patch = await workerSelf(request, workerId, 'PATCH', '/settings', { displayName: 'browser-rename' }, {
+      headers: { Origin: 'http://attacker.example' },
+    });
+    expect(patch.status).toBe(403);
+    const { body } = await workerSelf(request, workerId, 'GET', '/settings');
+    expect(body.worker.displayName).toBe(displayName);
+  });
+
+  test('GET /platform-guide is the agentor skill, rendered for this worker', async ({ request }) => {
+    const res = await workerSelf(request, workerId, 'GET', '/platform-guide');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toContain('text/markdown');
+    const lines = res.text.split('\n');
+    expect(lines[0]).toBe('---');
+    expect(lines[1]).toBe('name: agentor');
+    const end = lines.indexOf('---', 1);
+    expect(end).toBeGreaterThan(1);
+    expect(lines.slice(1, end).some((l) => l.startsWith('description: '))).toBe(true);
+    // Placeholders are filled with this worker's values.
+    expect(res.text).toContain(workerId);
+    expect(res.text).toContain(`environment "${envName}"`);
+    expect(res.text).toContain('platform access **owner**');
+    expect(res.text).not.toMatch(/\{\{[A-Z_]+\}\}/);
+  });
+
+  test('GET /ssh-keys returns no keys for a worker without attached keys', async ({ request }) => {
+    const { status, body } = await workerSelf(request, workerId, 'GET', '/ssh-keys');
+    expect(status).toBe(200);
+    expect(body).toEqual({ keys: [], gitSigningKeyId: null });
+  });
+
+  test('unknown worker-self paths answer 404 JSON instead of the dashboard page', async ({ request }) => {
+    for (const [method, path] of [
+      ['GET', '/definitely-not-a-route'],
+      ['POST', '/definitely/not/a/route'],
+      ['GET', '/mcp/.well-known/openid-configuration'],
+      ['GET', '/mcp/.well-known/oauth-protected-resource'],
+    ] as const) {
+      const res = await workerSelf(request, workerId, method, path);
+      expect(res.status, `${method} ${path}`).toBe(404);
+      expect(res.headers['content-type'], `${method} ${path}`).toContain('application/json');
+      expect(res.text).not.toContain('<html');
     }
   });
 
-  test.afterAll(async ({ request }) => {
-    const api = new ApiClient(request);
-    if (containerId) await cleanupWorker(request, containerId);
-    if (environmentId) await api.deleteEnvironment(environmentId).catch(() => undefined);
+  test('OAuth discovery for the worker MCP endpoint is 404 (it uses no OAuth)', async ({ request }) => {
+    for (const path of [
+      '/.well-known/oauth-protected-resource/api/worker-self/mcp',
+      '/.well-known/oauth-authorization-server/api/worker-self/mcp',
+      '/.well-known/openid-configuration/api/worker-self/mcp',
+      // Spelling variants that resolve to the same resource.
+      '/.well-known/oauth-protected-resource/api//worker-self/mcp',
+      '/.well-known/oauth-protected-resource/api/%77orker-self/mcp',
+    ]) {
+      const res = await workerCurl(request, workerId, 'GET', path);
+      expect(res.status, path).toBe(404);
+    }
+
+    // The OAuth-protected /mcp endpoint keeps its discovery document.
+    const setup = await new ApiClient(request).getSetupStatus();
+    if (setup.body.mcpUrl) {
+      const prm = await request.get('/.well-known/oauth-protected-resource/mcp');
+      expect(prm.status()).toBe(200);
+    }
   });
 
-  test('a disabled exposeApis flag refuses the matching route with 403 while info stays reachable', async () => {
-    const ws = new TerminalWsClient(containerId);
+  test('port mappings: create (a body workerId is ignored), list, duplicate 409, own counts, delete', async ({ request }) => {
+    const api = new ApiClient(request);
+    let createdPort: number | undefined;
     try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
+      const created = await onFreePort((port) => workerSelf(request, workerId, 'POST', '/port-mappings', {
+        externalPort: port,
+        type: 'localhost',
+        internalPort: 9999,
+        workerId: otherWorkerId,
+      }, { timeoutSeconds: 90 }));
+      expect(created.status, created.text).toBe(201);
+      const port = createdPort = created.port;
+      expect(created.body.externalPort).toBe(port);
+      expect(created.body.internalPort).toBe(9999);
+      expect(created.body.type).toBe('localhost');
+      // The caller's address decides the target, never the body.
+      expect(created.body.workerId).toBe(workerId);
+      expect(created.body.containerName).toBe(containerName);
 
-      // info is never gated.
-      const info = await curlInside(ws, '/api/worker-self/info');
+      const list = await workerSelf(request, workerId, 'GET', '/port-mappings');
+      expect(list.status).toBe(200);
+      expect(list.body.map((m: { externalPort: number }) => m.externalPort)).toEqual([port]);
+
+      const status = await workerSelf(request, workerId, 'GET', '/port-mapper/status');
+      expect(status.status).toBe(200);
+      expect(status.body).toEqual({ totalMappings: 1, localhostCount: 1, externalCount: 0 });
+
+      // Re-creating the same external port is a 409, not an unhandled 500.
+      const dup = await workerSelf(request, workerId, 'POST', '/port-mappings', {
+        externalPort: port,
+        type: 'localhost',
+        internalPort: 9998,
+      }, { timeoutSeconds: 90 });
+      expect(dup.status).toBe(409);
+
+      const del = await workerSelf(request, workerId, 'DELETE', `/port-mappings/${port}`, undefined, { timeoutSeconds: 90 });
+      expect(del.status).toBe(200);
+      const after = await workerSelf(request, workerId, 'GET', '/port-mappings');
+      expect(after.body).toEqual([]);
+    } finally {
+      if (createdPort !== undefined) await api.deletePortMapping(createdPort).catch(() => undefined);
+    }
+  });
+
+  test('port mappings of another worker are neither listed, counted nor deletable', async ({ request }) => {
+    const api = new ApiClient(request);
+    let createdPort: number | undefined;
+    try {
+      const created = await onFreePort((port) => api.createPortMapping({
+        externalPort: port,
+        type: 'localhost',
+        internalPort: 9000,
+        workerId: otherWorkerId,
+      }));
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const otherPort = createdPort = created.port;
+
+      const list = await workerSelf(request, workerId, 'GET', '/port-mappings');
+      expect(list.status).toBe(200);
+      expect(list.body.find((m: { externalPort: number }) => m.externalPort === otherPort)).toBeFalsy();
+
+      const counts = await workerSelf(request, workerId, 'GET', '/port-mapper/status');
+      expect(counts.body.totalMappings).toBe(0);
+
+      const del = await workerSelf(request, workerId, 'DELETE', `/port-mappings/${otherPort}`);
+      expect(del.status).toBe(403);
+      const { body } = await api.listPortMappings();
+      expect(body.find((m: { externalPort: number }) => m.externalPort === otherPort)).toBeTruthy();
+    } finally {
+      if (createdPort !== undefined) await api.deletePortMapping(createdPort).catch(() => undefined);
+    }
+  });
+
+  test('DELETE /port-mappings/:port rejects a garbage-suffixed port with 400', async ({ request }) => {
+    // Strict integer parse: "8080abc" must not be read as 8080.
+    const del = await workerSelf(request, workerId, 'DELETE', '/port-mappings/8080abc');
+    expect(del.status).toBe(400);
+  });
+
+  test('GET /domain-mapper/status reports availability and only the caller\'s mappings', async ({ request }) => {
+    const { status, body } = await workerSelf(request, workerId, 'GET', '/domain-mapper/status');
+    expect(status).toBe(200);
+    expect(typeof body.enabled).toBe('boolean');
+    expect(Array.isArray(body.baseDomains)).toBe(true);
+    expect(body.totalMappings).toBe(0);
+  });
+
+  test('GET /usage returns the owner\'s usage status', async ({ request }) => {
+    const refresh = await workerSelf(request, workerId, 'POST', '/usage/refresh', undefined, { timeoutSeconds: 90 });
+    expect(refresh.status).toBe(200);
+    const { status, body } = await workerSelf(request, workerId, 'GET', '/usage');
+    expect(status).toBe(200);
+    expect(Array.isArray(body.agents)).toBe(true);
+    const ids = body.agents.map((a: { agentId: string }) => a.agentId);
+    expect(ids).toEqual(expect.arrayContaining(['claude', 'codex', 'antigravity']));
+  });
+
+  test('a disabled exposeApis flag refuses its routes with 403; the others stay reachable', async ({ request }) => {
+    const api = new ApiClient(request);
+    const put = await api.updateEnvironment(envId, { exposeApis: { portMappings: false, domainMappings: true, usage: false } });
+    expect(put.status).toBe(200);
+    try {
+      // info is never gated and reports the live flags.
+      const info = await workerSelf(request, workerId, 'GET', '/info');
       expect(info.status).toBe(200);
+      expect(info.body.exposeApis).toEqual({ portMappings: false, domainMappings: true, usage: false });
 
-      // portMappings disabled → 403 on every port-mapping route.
-      const listPorts = await curlInside(ws, '/api/worker-self/port-mappings');
-      expect(listPorts.status).toBe(403);
-
-      const createPort = await curlInside(ws, '/api/worker-self/port-mappings', {
-        method: 'POST',
-        data: { externalPort: uniquePort(), type: 'localhost', internalPort: 9001 },
+      expect((await workerSelf(request, workerId, 'GET', '/port-mappings')).status).toBe(403);
+      const createPort = await workerSelf(request, workerId, 'POST', '/port-mappings', {
+        externalPort: uniquePort(),
+        type: 'localhost',
+        internalPort: 9001,
       });
       expect(createPort.status).toBe(403);
+      expect(createPort.text).toContain('exposeApis.portMappings');
+      expect((await workerSelf(request, workerId, 'GET', '/usage')).status).toBe(403);
+      expect((await workerSelf(request, workerId, 'POST', '/usage/refresh')).status).toBe(403);
 
-      // usage disabled → 403 on usage routes.
-      const usage = await curlInside(ws, '/api/worker-self/usage');
-      expect(usage.status).toBe(403);
-      const usageRefresh = await curlInside(ws, '/api/worker-self/usage/refresh', { method: 'POST' });
-      expect(usageRefresh.status).toBe(403);
+      // Status routes are never gated; an enabled flag keeps its routes.
+      expect((await workerSelf(request, workerId, 'GET', '/port-mapper/status')).status).toBe(200);
+      const domains = await workerSelf(request, workerId, 'GET', '/domain-mappings');
+      expect(domains.status).toBe(200);
+      expect(Array.isArray(domains.body)).toBe(true);
     } finally {
-      ws.close();
+      await api.updateEnvironment(envId, { exposeApis: { portMappings: true, domainMappings: true, usage: true } });
     }
-  });
-
-  test('an enabled exposeApis flag still allows its routes (domain-mappings list)', async () => {
-    const ws = new TerminalWsClient(containerId);
-    try {
-      await ws.connect();
-      await ws.waitForOutput(/[\$#>]\s*$/, 15_000);
-      // domainMappings is enabled — the list route must not be gated. It
-      // returns 200 (an array) regardless of whether BASE_DOMAINS is set, since
-      // the GET list never checks the mapper-enabled flag.
-      const list = await curlInside(ws, '/api/worker-self/domain-mappings');
-      expect(list.status).toBe(200);
-      const arr = JSON.parse(list.body);
-      expect(Array.isArray(arr)).toBe(true);
-    } finally {
-      ws.close();
-    }
+    expect((await workerSelf(request, workerId, 'GET', '/port-mappings')).status).toBe(200);
   });
 });

@@ -1,15 +1,25 @@
-import { test, expect, APIRequestContext } from '@playwright/test';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
-import { TerminalWsClient, checkAgentCredentials, AgentCredentials } from '../helpers/terminal-ws';
+import { test, expect, type APIRequestContext } from '@playwright/test';
+import { ApiClient } from '../helpers/api-client';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+import { TerminalWsClient } from '../helpers/terminal-ws';
 
-const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
+type AgentCredentials = Record<'claude' | 'codex' | 'antigravity', boolean>;
 
 /**
- * Fetch init scripts from the API using the authenticated request context.
+ * Which agents the signed-in user (the project admin) can log into: an API key
+ * / OAuth token among the account env vars (a uniform `{ key, value }` list)
+ * or a configured per-user OAuth credential file.
  */
-async function getInitScripts(request: APIRequestContext): Promise<{ id: string; name: string; content: string }[]> {
-  const res = await request.get(`${BASE_URL}/api/init-scripts`);
-  return res.json();
+async function checkAgentCredentials(request: APIRequestContext): Promise<AgentCredentials> {
+  const api = new ApiClient(request);
+  const [{ body: env }, { body: creds }] = await Promise.all([api.getAccountEnvVars(), api.listAccountAgentCredentials()]);
+  const has = (key: string) => (env.envVars ?? []).some((e: { key: string; value: string }) => e.key === key && e.value);
+  const file = (agentId: string) => (Array.isArray(creds) ? creds : []).some((c: { agentId: string; configured: boolean }) => c.agentId === agentId && c.configured);
+  return {
+    claude: has('ANTHROPIC_API_KEY') || has('CLAUDE_CODE_OAUTH_TOKEN') || file('claude'),
+    codex: has('OPENAI_API_KEY') || file('codex'),
+    antigravity: has('GEMINI_API_KEY') || file('antigravity'),
+  };
 }
 
 /**
@@ -28,8 +38,11 @@ interface InteractivePrompt {
  * Agent-specific configuration for prompting tests.
  */
 interface AgentTestConfig {
-  id: string;
+  id: 'claude' | 'codex' | 'antigravity';
   displayName: string;
+  /** The worker init script that launches the agent (what the dashboard's
+   * agent presets fill in). */
+  initScript: string;
   /** Regex to detect the agent is ready for input */
   readyPattern: RegExp;
   /** Regex to detect the agent failed to start (fell back to shell) */
@@ -46,6 +59,7 @@ const AGENT_CONFIGS: AgentTestConfig[] = [
   {
     id: 'claude',
     displayName: 'Claude',
+    initScript: 'claude --dangerously-skip-permissions',
     // Claude Code TUI shows /workspace path and model info when ready
     readyPattern: /\/workspace/,
     failPattern: /\$\s*$/m,
@@ -55,6 +69,7 @@ const AGENT_CONFIGS: AgentTestConfig[] = [
   {
     id: 'codex',
     displayName: 'Codex',
+    initScript: 'codex --dangerously-bypass-approvals-and-sandbox',
     // Codex TUI shows "OpenAI Codex" banner after startup
     readyPattern: /OpenAI Codex/i,
     failPattern: /\$\s*$/m,
@@ -71,6 +86,7 @@ const AGENT_CONFIGS: AgentTestConfig[] = [
   {
     id: 'antigravity',
     displayName: 'Antigravity',
+    initScript: 'agy --dangerously-skip-permissions',
     // agy's status line shows "? for shortcuts" once the prompt is ready.
     // The first launch shows onboarding (color scheme, Terms of Service)
     // instead, which the account owner has to complete in a worker.
@@ -82,31 +98,26 @@ const AGENT_CONFIGS: AgentTestConfig[] = [
 ];
 
 let credentials: AgentCredentials;
-let initScripts: { id: string; name: string; content: string }[];
 
 test.beforeAll(async ({ request }) => {
   credentials = await checkAgentCredentials(request);
-  initScripts = await getInitScripts(request);
 });
 
 for (const agent of AGENT_CONFIGS) {
   test.describe.serial(`${agent.displayName} Agent Prompting`, () => {
     let containerId: string;
+    let envId: string | undefined;
     let ws: TerminalWsClient;
 
     test.beforeAll(async ({ request }) => {
-      const hasCredentials = credentials[agent.id as keyof AgentCredentials];
-      test.skip(!hasCredentials, `No credentials configured for ${agent.displayName}`);
+      test.skip(!credentials[agent.id], `No credentials configured for ${agent.displayName}`);
 
-      const script = initScripts.find(p => p.id === agent.id);
-      if (!script) {
-        test.skip(true, `Init script '${agent.id}' not found`);
-        return;
-      }
-
+      // The environment has no init script, so the worker's runs in window 0.
+      envId = (await createTestEnvironment(request)).id;
       const container = await createWorker(request, {
         displayName: `${agent.displayName}-test-${Date.now()}`,
-        initScript: script.content,
+        environmentId: envId,
+        initScript: agent.initScript,
       });
       containerId = container.id;
     });
@@ -116,6 +127,7 @@ for (const agent of AGENT_CONFIGS) {
       if (containerId) {
         await cleanupWorker(request, containerId);
       }
+      await cleanupEnvironment(request, envId);
     });
 
     test(`${agent.displayName} CLI starts and shows prompt`, async () => {

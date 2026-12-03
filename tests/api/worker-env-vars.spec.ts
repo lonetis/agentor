@@ -26,16 +26,41 @@ test.describe('Worker System Env Vars API', () => {
     const { body } = await api.listWorkerEnvVars();
     const names = body.map((e: { name: string }) => e.name);
 
-    // Structured JSON payloads + infrastructural vars the worker actually receives.
-    expect(names).toContain('ENVIRONMENT');
-    expect(names).toContain('CAPABILITIES');
-    expect(names).toContain('INSTRUCTIONS');
-    expect(names).toContain('WORKER');
-    expect(names).toContain('ORCHESTRATOR_URL');
-    expect(names).toContain('WORKER_CONTAINER_NAME');
-    expect(names).toContain('EXPOSE_PORT_MAPPINGS');
-    expect(names).toContain('EXPOSE_DOMAIN_MAPPINGS');
-    expect(names).toContain('EXPOSE_USAGE');
+    // Structured JSON payloads + infrastructural vars the worker actually
+    // receives — exactly these, in this order.
+    expect(names).toEqual([
+      'ENVIRONMENT',
+      'WORKER',
+      'WORKER_ID',
+      'ORCHESTRATOR_URL',
+      'WORKER_CONTAINER_NAME',
+      'AGENTOR_WORKER_TOKEN',
+      'AGENTOR_PLATFORM_ACCESS',
+      'EXPOSE_PORT_MAPPINGS',
+      'EXPOSE_DOMAIN_MAPPINGS',
+      'EXPOSE_USAGE',
+    ]);
+  });
+
+  test('no longer lists the removed CAPABILITIES / INSTRUCTIONS payloads', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { body } = await api.listWorkerEnvVars();
+    const names = body.map((e: { name: string }) => e.name);
+    expect(names).not.toContain('CAPABILITIES');
+    expect(names).not.toContain('INSTRUCTIONS');
+  });
+
+  test('the listed names are reserved for account env vars', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { body } = await api.listWorkerEnvVars();
+    const { body: current } = await api.getAccountEnvVars();
+    // A PUT replaces the whole list — send the current list plus one reserved
+    // name, so nothing changes when it is (correctly) rejected.
+    for (const name of ['WORKER_ID', 'AGENTOR_PLATFORM_ACCESS', 'AGENTOR_WORKER_TOKEN']) {
+      expect(body.map((e: { name: string }) => e.name)).toContain(name);
+      const { status } = await api.putAccountEnvVars({ envVars: [...(current.envVars ?? []), { key: name, value: 'x' }] });
+      expect(status, name).toBe(400);
+    }
   });
 
   test('does NOT leak orchestrator-wide settings (never passed to workers)', async ({ request }) => {

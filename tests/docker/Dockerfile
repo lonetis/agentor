@@ -1,9 +1,10 @@
 # Test runner image for agentor's dockerized test suite.
 #
-# Built on the Playwright base image (Node 22 + Chromium preinstalled),
+# Built on the Playwright base image (Node + Chromium preinstalled; keep its tag
+# in sync with @playwright/test in tests/package.json),
 # with Docker Engine layered on top so the runner can boot a fresh
 # agentor stack inside its own dockerd (DinD).
-FROM mcr.microsoft.com/playwright:v1.59.1-noble
+FROM mcr.microsoft.com/playwright:v1.65.2-noble
 
 # Install Docker Engine + compose plugin + a few utilities.
 # get.docker.com is the official upstream installer.

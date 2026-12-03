@@ -52,10 +52,15 @@ function isLevelActive(level: LogLevel): boolean {
   return filters.levels.length === 0 || filters.levels.includes(level);
 }
 
-function handleClear() {
-  if (confirm('Clear all log files? This cannot be undone.')) {
-    clearLogs();
-  }
+const { confirm } = useConfirm();
+
+async function handleClear() {
+  const ok = await confirm({
+    title: 'Clear all logs?',
+    description: 'Every orchestrator, worker, Traefik and Rex log entry is deleted. This cannot be undone.',
+    confirmLabel: 'Clear logs',
+  });
+  if (ok) clearLogs();
 }
 
 // Anchor scroll position when older entries are prepended so the user's view
@@ -119,6 +124,7 @@ const sources: { id: LogSource; label: string; color: string }[] = [
   { id: 'orchestrator', label: 'Orchestrator', color: 'purple' },
   { id: 'worker', label: 'Worker', color: 'green' },
   { id: 'traefik', label: 'Traefik', color: 'orange' },
+  { id: 'rex', label: 'Rex', color: 'pink' },
 ];
 
 const levels: { id: LogLevel; label: string }[] = [
@@ -256,6 +262,8 @@ const levels: { id: LogLevel; label: string }[] = [
   --log-worker-fg: #1a7f37;
   --log-traefik-bg: #fff1e5;
   --log-traefik-fg: #bc4c00;
+  --log-rex-bg: #ffeff7;
+  --log-rex-fg: #bf3989;
   --log-warn-row: #9a6700;
 
   display: flex;
@@ -283,6 +291,8 @@ const levels: { id: LogLevel; label: string }[] = [
   --log-worker-fg: #4ade80;
   --log-traefik-bg: #f9731633;
   --log-traefik-fg: #fb923c;
+  --log-rex-bg: #ec489933;
+  --log-rex-fg: #f472b6;
   --log-warn-row: #d29922;
 }
 
@@ -304,7 +314,7 @@ const levels: { id: LogLevel; label: string }[] = [
 }
 
 .log-filter-label {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--terminal-text-muted);
   font-weight: 500;
   margin-right: 2px;
@@ -316,7 +326,7 @@ const levels: { id: LogLevel; label: string }[] = [
   border: 1px solid var(--terminal-bar-border);
   background: transparent;
   color: var(--terminal-text-muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: all 0.15s;
@@ -349,7 +359,7 @@ const levels: { id: LogLevel; label: string }[] = [
   border: 1px solid var(--terminal-input-border);
   background: var(--terminal-input-bg);
   color: var(--terminal-text);
-  font-size: 11px;
+  font-size: 12px;
   font-family: inherit;
   width: 180px;
   outline: none;
@@ -418,7 +428,7 @@ const levels: { id: LogLevel; label: string }[] = [
   justify-content: center;
   gap: 6px;
   padding: 8px 12px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--terminal-text-muted);
   border-bottom: 1px dashed var(--terminal-bar-border);
 }
@@ -464,7 +474,7 @@ const levels: { id: LogLevel; label: string }[] = [
 .log-level-badge {
   padding: 0 4px;
   border-radius: 3px;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
   flex-shrink: 0;
   min-width: 44px;
@@ -480,7 +490,7 @@ const levels: { id: LogLevel; label: string }[] = [
 .log-source-badge {
   padding: 0 4px;
   border-radius: 3px;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
   flex-shrink: 0;
   min-width: 60px;
@@ -491,10 +501,11 @@ const levels: { id: LogLevel; label: string }[] = [
 .log-source-orchestrator { background: var(--log-orch-bg); color: var(--log-orch-fg); }
 .log-source-worker { background: var(--log-worker-bg); color: var(--log-worker-fg); }
 .log-source-traefik { background: var(--log-traefik-bg); color: var(--log-traefik-fg); }
+.log-source-rex { background: var(--log-rex-bg); color: var(--log-rex-fg); }
 
 .log-source-id {
   color: var(--terminal-text-muted);
-  font-size: 11px;
+  font-size: 12px;
   flex-shrink: 0;
   max-width: 160px;
   overflow: hidden;
@@ -538,7 +549,7 @@ const levels: { id: LogLevel; label: string }[] = [
   padding: 4px 12px;
   background: var(--terminal-bar-bg);
   border-top: 1px solid var(--terminal-bar-border);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--terminal-text-muted);
   flex-shrink: 0;
 }

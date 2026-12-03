@@ -2,7 +2,7 @@ defineRouteMeta({
   openAPI: {
     tags: ['Containers'],
     summary: 'Create container',
-    description: 'Creates and starts a new worker: an isolated Ubuntu container with the Claude Code, Codex and Antigravity CLIs, a persistent /workspace, a tmux session, a virtual desktop and VS Code. Returns once the container runs — setup (repo cloning, environment setup script) then continues inside, and the init script finally starts in tmux window 0. The returned `id` (a UUID) identifies the worker in every other worker operation.',
+    description: 'Creates and starts a new worker: an isolated Ubuntu container with the Claude Code, Codex and Antigravity CLIs, a persistent /workspace, a tmux session, a virtual desktop and VS Code. Returns once the container runs — boot then continues inside: repositories are cloned, the environment\'s and then the worker\'s setup script run, and finally the init script(s) start in tmux. The returned `id` (a UUID) identifies the worker in every other worker operation. New workers are appended to the end of the owner\'s worker list.',
     operationId: 'createContainer',
     requestBody: {
       required: true,
@@ -11,11 +11,14 @@ defineRouteMeta({
           schema: {
             type: 'object',
             properties: {
-              displayName: { type: 'string', description: 'Editable user-facing label (free-form; auto-generated friendly slug if omitted). The internal worker identity is a server-minted UUID.' },
-              repos: { type: 'array', items: { $ref: '#/components/schemas/RepoConfig' } },
-              mounts: { type: 'array', items: { $ref: '#/components/schemas/MountConfig' } },
-              environmentId: { type: 'string', description: 'Environment id (resources, network policy, Docker, capabilities, instructions); default environment if omitted' },
-              initScript: { type: 'string', description: 'Bash run in tmux window 0 once setup finished — typically the content of an init script (e.g. the built-in `claude` one launches Claude Code). Empty = a plain shell.' },
+              displayName: { type: 'string', description: 'Editable user-facing label (free-form, ≤100 chars; auto-generated friendly slug if omitted). The internal worker identity is a server-minted UUID.' },
+              environmentId: { type: 'string', description: 'Environment id from list_environments (resources, network policy, Docker, env vars, environment scripts, platform access); the built-in default environment if omitted. Must be the default or one of your own environments.' },
+              repos: { type: 'array', items: { $ref: '#/components/schemas/RepoConfig' }, description: 'Git repositories cloned into /workspace at the first boot' },
+              mounts: { type: 'array', items: { $ref: '#/components/schemas/MountConfig' }, description: 'Host directories bind-mounted into the worker (admins only unless the server sets ALLOW_USER_HOST_MOUNTS=true; never from a caller inside a worker)' },
+              setupScript: { type: 'string', description: 'Worker setup script: bash run as the agent user (sudo available, no stdin) at EVERY container start, after the environment\'s setup script — e.g. installing the project\'s system packages and dependencies so a rebuild restores a working project. Must be idempotent and non-interactive. Max 64 KiB.' },
+              initScript: { type: 'string', description: 'Worker init script: bash started in tmux once setup finished, at every container start — e.g. `claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `agy --dangerously-skip-permissions` or `npm run dev`. Runs in window 0 (`main`), or in window 1 (`init`) when the environment has its own init script. Empty = a plain shell. Max 64 KiB.' },
+              sshKeyIds: { type: 'array', items: { type: 'string' }, description: 'Ids of your SSH keys (account SSH keys) to put into the worker at /run/agentor/ssh/<name> for ssh / git over SSH (cannot be set by a caller inside a worker)' },
+              gitSigningKeyId: { type: 'string', nullable: true, description: 'One of sshKeyIds to sign git commits and tags with (null = no signing)' },
             },
           },
         },
@@ -24,76 +27,52 @@ defineRouteMeta({
     responses: {
       201: { description: 'Created container info', content: { 'application/json': { schema: { $ref: '#/components/schemas/ContainerInfo' } } } },
       400: { description: 'Validation error', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+      403: { description: 'The environment belongs to another user (a worker can use the default environment or its owner\'s own), host mounts without permission, or a caller inside a worker set mounts / SSH keys', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
     },
   },
 });
 
-import { useContainerManager, useConfig } from '../../utils/services';
-import { MAX_DISPLAY_NAME_LENGTH } from '../../utils/validation';
-import { validateMounts } from '../../utils/docker';
+import { useContainerManager } from '../../utils/services';
 import { requireAuth } from '../../utils/auth-helpers';
-import { parseRepoConfigs } from '../../utils/git-providers';
-import type { RepoConfig } from '../../../shared/types';
+import { parseWorkerConfigInput } from '../../utils/worker-settings';
+import { rethrowAsHttpError } from '../../utils/http-errors';
 
 export default defineEventHandler(async (event) => {
-  const { user } = requireAuth(event);
-  const body = await readBody(event);
+  const auth = requireAuth(event);
+  const body = (await readBody(event)) ?? {};
 
-  if (body.displayName != null && typeof body.displayName !== 'string') {
-    throw createError({ statusCode: 400, statusMessage: 'displayName must be a string' });
-  }
-  if (typeof body.displayName === 'string' && body.displayName.trim().length > MAX_DISPLAY_NAME_LENGTH) {
-    throw createError({ statusCode: 400, statusMessage: `displayName must be at most ${MAX_DISPLAY_NAME_LENGTH} characters` });
-  }
-
-  let parsedMounts;
-  if (body.mounts) {
-    if (typeof body.mounts === 'string') {
-      try {
-        parsedMounts = JSON.parse(body.mounts);
-      } catch {
-        throw createError({ statusCode: 400, statusMessage: 'Invalid mounts JSON' });
-      }
-    } else {
-      parsedMounts = body.mounts;
+  // On create an empty string means "not set" (generated display name, default
+  // environment, no repos / mounts) — on PATCH an empty displayName or
+  // environmentId is an error.
+  if (typeof body === 'object' && !Array.isArray(body)) {
+    for (const key of ['displayName', 'environmentId', 'repos', 'mounts']) {
+      if (typeof body[key] === 'string' && !body[key].trim()) delete body[key];
     }
   }
-
-  if (parsedMounts != null && !Array.isArray(parsedMounts)) {
-    throw createError({ statusCode: 400, statusMessage: 'mounts must be an array' });
+  // A worker acting as its owner (platform proxy / worker MCP) may create
+  // workers, but without host bind mounts (a container escape) and without the
+  // owner's SSH keys (account secrets the user attaches explicitly). Empty
+  // values are no-ops, so generic clients that always send them still work.
+  const fromWorker = Boolean(auth.worker);
+  if (fromWorker && typeof body === 'object' && !Array.isArray(body)) {
+    if (Array.isArray(body.mounts) && body.mounts.length === 0) delete body.mounts;
+    if (Array.isArray(body.sshKeyIds) && body.sshKeyIds.length === 0) delete body.sshKeyIds;
+    if (body.gitSigningKeyId === null) delete body.gitSigningKeyId;
   }
-  const mountError = validateMounts(parsedMounts, useConfig().dataDir);
-  if (mountError) {
-    throw createError({ statusCode: 400, statusMessage: mountError });
-  }
-
-  let parsedRepos: RepoConfig[] | undefined;
-  if (body.repos) {
-    let rawRepos: unknown = body.repos;
-    if (typeof rawRepos === 'string') {
-      try {
-        rawRepos = JSON.parse(rawRepos);
-      } catch {
-        throw createError({ statusCode: 400, statusMessage: 'Invalid repos JSON' });
-      }
-    }
-    const result = parseRepoConfigs(rawRepos);
-    if ('error' in result) throw createError({ statusCode: 400, statusMessage: result.error });
-    parsedRepos = result.repos;
-  }
+  // The creator is the owner, so attached SSH keys must be the caller's own.
+  const input = parseWorkerConfigInput(auth, auth.user.id, body, {
+    allowMounts: !fromWorker,
+    allowEnvironment: true,
+    allowSshKeys: !fromWorker,
+  });
 
   // Resource limits are an environment property — no per-worker override. Git
   // identity is resolved live from the owning user, not passed in here.
-  const containerManager = useContainerManager();
-  const container = await containerManager.create({
-    displayName: body.displayName || undefined,
-    repos: parsedRepos,
-    mounts: parsedMounts,
-    environmentId: body.environmentId || undefined,
-    initScript: body.initScript || undefined,
-    userId: user.id,
-  });
-
-  setResponseStatus(event, 201);
-  return container;
+  try {
+    const container = await useContainerManager().create({ ...input, userId: auth.user.id });
+    setResponseStatus(event, 201);
+    return container;
+  } catch (err) {
+    rethrowAsHttpError(err, 'Failed to create worker');
+  }
 });

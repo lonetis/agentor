@@ -90,10 +90,17 @@ function onMiddleClick(event: MouseEvent, w: TmuxWindow) {
   tryClose(w);
 }
 
-function tryClose(w: TmuxWindow) {
+const { confirm } = useConfirm();
+
+async function tryClose(w: TmuxWindow) {
   if (w.index === props.defaultWindowIndex) return;
-  if (!confirm(`Close terminal '${w.name}'? The shell session will be terminated.`)) return;
-  emit('close', w.index);
+  const ok = await confirm({
+    title: `Close terminal '${w.name}'?`,
+    description: 'The shell session and everything running in it will be terminated.',
+    confirmLabel: 'Close tab',
+    icon: 'i-lucide-square-x',
+  });
+  if (ok) emit('close', w.index);
 }
 </script>
 
@@ -265,7 +272,7 @@ function tryClose(w: TmuxWindow) {
   width: 72px;
   height: 100%;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 12px;
   font-family: inherit;
   color: var(--terminal-text-muted);
   background: transparent;

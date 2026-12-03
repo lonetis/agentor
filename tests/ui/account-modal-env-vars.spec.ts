@@ -31,23 +31,33 @@ test.describe('Account modal — env vars', () => {
    * Sign in as the fresh test user, load the dashboard, and open the Account modal
    * via the user-info button in the sidebar footer (aria-label "Account settings").
    */
-  async function openAccountModal(page: Page, context: BrowserContext) {
+  async function openAccountModal(page: Page, context: BrowserContext, section = 'Environment variables') {
     await signInBrowserAsUser(context, user.email, user.password);
     await page.goto('/');
     await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
-    await page.getByRole('button', { name: 'Account settings' }).click();
+    await reopenAccountModal(page, section);
   }
 
-  test('renders the predefined, custom, SSH, and agent credentials sections', async ({ page, context }) => {
+  /** Opens the modal (already signed in) and switches to a section tab — hidden
+   * sections stay in the DOM but are not visible. */
+  async function reopenAccountModal(page: Page, section: string) {
+    await page.getByRole('button', { name: 'Account settings' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Account settings' });
+    await expect(dialog).toBeVisible();
+    const tab = dialog.getByRole('tab', { name: section, exact: true });
+    await tab.click();
+    await expect(tab).toHaveAttribute('aria-selected', 'true');
+  }
+
+  test('renders the predefined, custom, SSH, and agent login sections', async ({ page, context }) => {
     await openAccountModal(page, context);
 
     const predefined = page.locator('[data-testid="account-api-keys"]');
     const custom = page.locator('[data-testid="account-custom-env-vars"]');
-    const ssh = page.locator('[data-testid="account-ssh"]');
 
     await expect(predefined).toBeVisible();
     await expect(custom).toBeVisible();
-    await expect(ssh).toBeVisible();
+    await expect(custom.getByText('None configured.')).toBeVisible();
 
     // Predefined section renders the section heading and one masked input per
     // predefined key, each addressable by `env-<KEY>` with its label equal to the
@@ -58,7 +68,17 @@ test.describe('Account modal — env vars', () => {
       await expect(predefined.getByText(key, { exact: true })).toBeVisible();
     }
 
-    // Agent OAuth credentials section: 3 agents, all "Not logged in" for a fresh user.
+    // The SSH section holds the inbound public key (and the key library).
+    const dialog = page.getByRole('dialog', { name: 'Account settings' });
+    await dialog.getByRole('tab', { name: 'SSH', exact: true }).click();
+    await expect(page.locator('[data-testid="account-ssh"]')).toBeVisible();
+
+    // Agent logins section: 3 agents, all "Not logged in" for a fresh user,
+    // whose Reset buttons are disabled.
+    await dialog.getByRole('tab', { name: 'Agent logins', exact: true }).click();
+    for (const agent of ['Claude', 'Codex', 'Antigravity']) {
+      await expect(dialog.getByRole('button', { name: `Reset ${agent} login` })).toBeDisabled();
+    }
     const claude = page.locator('[data-testid="agent-cred-claude"]');
     const codex = page.locator('[data-testid="agent-cred-codex"]');
     const antigravity = page.locator('[data-testid="agent-cred-antigravity"]');
@@ -82,7 +102,7 @@ test.describe('Account modal — env vars', () => {
     await page.getByRole('button', { name: 'Close', exact: true }).click();
     await page.reload();
     await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
-    await page.getByRole('button', { name: 'Account settings' }).click();
+    await reopenAccountModal(page, 'Environment variables');
     await expect(page.locator('[data-testid="env-GITHUB_TOKEN"]')).toHaveValue(tokenValue);
   });
 
@@ -91,7 +111,9 @@ test.describe('Account modal — env vars', () => {
 
     const customSection = page.locator('[data-testid="account-custom-env-vars"]');
     const customKey = `AGENTOR_UI_${Date.now()}`;
-    await customSection.getByRole('button', { name: 'Add' }).click();
+    await customSection.getByRole('button', { name: 'Add variable' }).click();
+    // The new row's KEY field takes focus.
+    await expect(customSection.locator('[data-testid="custom-env-key"]').first()).toBeFocused();
     await customSection.locator('[data-testid="custom-env-key"]').first().fill(customKey);
     await customSection.locator('[data-testid="custom-env-value"]').first().fill('hello');
     await page.locator('[data-testid="env-save"]').click();
@@ -101,7 +123,7 @@ test.describe('Account modal — env vars', () => {
     await page.getByRole('button', { name: 'Close', exact: true }).click();
     await page.reload();
     await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
-    await page.getByRole('button', { name: 'Account settings' }).click();
+    await reopenAccountModal(page, 'Environment variables');
     await expect(
       customSection.locator('[data-testid="custom-env-key"]').first(),
     ).toHaveValue(customKey, { timeout: 10_000 });
@@ -111,7 +133,7 @@ test.describe('Account modal — env vars', () => {
     await openAccountModal(page, context);
 
     const customSection = page.locator('[data-testid="account-custom-env-vars"]');
-    await customSection.getByRole('button', { name: 'Add' }).click();
+    await customSection.getByRole('button', { name: 'Add variable' }).click();
     await customSection.locator('[data-testid="custom-env-key"]').first().fill('badKey');
     await customSection.locator('[data-testid="custom-env-value"]').first().fill('x');
     await page.locator('[data-testid="env-save"]').click();
@@ -120,7 +142,7 @@ test.describe('Account modal — env vars', () => {
   });
 
   test('saves the SSH public key via its own button and persists across reload', async ({ page, context }) => {
-    await openAccountModal(page, context);
+    await openAccountModal(page, context, 'SSH');
 
     const keyValue = `ssh-ed25519 AAAA-ui-${Date.now()} x@h`;
     await page.locator('[data-testid="env-sshPublicKey"]').fill(keyValue);
@@ -132,7 +154,7 @@ test.describe('Account modal — env vars', () => {
     await page.getByRole('button', { name: 'Close', exact: true }).click();
     await page.reload();
     await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
-    await page.getByRole('button', { name: 'Account settings' }).click();
+    await reopenAccountModal(page, 'SSH');
     await expect(page.locator('[data-testid="env-sshPublicKey"]')).toHaveValue(keyValue);
   });
 });

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { goToDashboard } from '../helpers/ui-helpers';
+import { goToDashboard, workerCard } from '../helpers/ui-helpers';
 import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
 
 test.describe.serial('Apps Pane — UI', () => {
@@ -20,21 +20,18 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('Apps button exists on running container card', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    // Apps is the 4th icon button (Terminal, Editor, Desktop, Apps, Upload, Download)
-    const iconButtons = card.locator('button');
-    await expect(iconButtons.nth(3)).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Apps', exact: true })).toBeVisible();
   });
 
   test('clicking Apps button opens an Apps pane tab', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
 
     // The pane tab bar should show "Apps" label in the main area
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
@@ -42,11 +39,10 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('Apps pane shows Chromium app type', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
 
     // Chromium app type card should be visible
@@ -55,11 +51,10 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('Apps pane shows SOCKS5 Proxy app type', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
 
     // SOCKS5 Proxy app type card should be visible
@@ -68,11 +63,10 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('multi-instance app types have a "+ New Instance" button (singletons use Start)', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
 
     // Two multi-instance app types (chromium, socks5) → two "+ New Instance" buttons.
@@ -86,11 +80,10 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('Apps pane lists VS Code Tunnel and SSH as singleton app types', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
 
     await expect(page.locator('main').getByText('VS Code Tunnel', { exact: true })).toBeVisible({ timeout: 10_000 });
@@ -99,11 +92,10 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('Apps pane shows app type descriptions', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
 
     // Chromium description (bumped timeout — the /api/app-types call can
@@ -120,11 +112,10 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('pane tab label includes container name and "Apps"', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
 
     // Tab label format is "{containerName} - Apps"
     const tabLabel = page.locator('main').getByText(`${displayName} - Apps`);
@@ -133,11 +124,10 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('Apps pane shows the right empty-state label per app type', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
 
     // Multi-instance apps show "No running instances".
@@ -150,12 +140,11 @@ test.describe.serial('Apps Pane — UI', () => {
 
   test('VS Code tunnel Start surfaces a GitHub device code in the row within 60s', async ({ page }) => {
     await goToDashboard(page);
-    const card = page.locator('.rounded-lg').filter({ hasText: displayName }).first();
-    await expect(card.locator('text=running')).toBeVisible({ timeout: 60_000 });
+    const card = workerCard(page, displayName);
+    await expect(card).toHaveAttribute('data-status', 'running', { timeout: 60_000 });
 
     // Open the Apps pane.
-    const iconButtons = card.locator('button');
-    await iconButtons.nth(3).click();
+    await card.getByRole('button', { name: 'Apps', exact: true }).click();
     await expect(page.locator('main').getByRole('heading', { name: 'Apps', exact: true })).toBeVisible({ timeout: 15_000 });
 
     // Click Start on the VS Code Tunnel singleton row.

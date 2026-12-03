@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""run-script — run a script from an anonymous in-memory file (memfd).
+
+The script text comes from stdin (or --file). Scripts with a shebang run with
+that interpreter, everything else with bash. Whitespace-only scripts are a
+no-op (exit 0). The script never touches the disk.
+
+Two modes:
+
+  plain       (no --timeout / --log / --prefix) the process execs the script, so
+              the script REPLACES run-script (used for tmux init windows). Unless
+              --no-tty is given, stdin is reattached to the controlling terminal
+              (/dev/tty) so interactive programs work after the script text was
+              read from a pipe.
+
+  supervised  (any of --timeout / --log / --prefix) the script runs in its own
+              session, non-interactively: stdin is /dev/null (a prompt can never
+              hang the caller), --timeout kills the whole process group
+              (SIGTERM, SIGKILL 10 s later, exit 124), output goes to --log and is
+              echoed line by line to stdout with --prefix. Exit status = the
+              script's (128+N when killed by signal N). When run-script itself
+              gets SIGINT, SIGTERM or SIGHUP (Ctrl-C, a caller's timeout, a closed
+              ssh session) it ends the script's process group the same way and
+              exits 128+N — the script never keeps running unsupervised.
+
+Background processes a script leaves running keep writing to the --log file
+(not to a pipe), so they never die of SIGPIPE when run-script exits.
+
+Examples:
+  printf '%s' "$SCRIPT" | run-script --no-tty --timeout 1800 \\
+      --log /var/log/agentor/setup-worker.log --prefix '[setup:worker] '
+  run-script --file ./script.sh -- arg1 arg2
+"""
+
+import argparse
+import os
+import signal
+import sys
+import tempfile
+import time
+
+KILL_GRACE_SECONDS = 10
+# After run-script itself was signalled: shorter than the 10 s a caller's
+# `timeout -k 10` (the boot runner's phase limit) waits before it SIGKILLs
+# run-script, so the script's group is always killed first.
+SIGNAL_GRACE_SECONDS = 5
+FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        prog="run-script",
+        description=__doc__.split("\n\n", 1)[0],
+        epilog=__doc__.split("\n\n", 1)[1],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--file", help="read the script from FILE instead of stdin")
+    p.add_argument("--timeout", type=float, default=0, metavar="SECONDS",
+                   help="kill the script after SECONDS (0 = no limit)")
+    p.add_argument("--no-tty", action="store_true",
+                   help="never attach a terminal: stdin is /dev/null")
+    p.add_argument("--log", metavar="FILE", help="append the script's output to FILE")
+    p.add_argument("--prefix", default="", help="prefix for every output line echoed to stdout")
+    p.add_argument("--cwd", metavar="DIR", help="working directory for the script")
+    p.add_argument("--name", default="script", help="name shown for the memfd (/proc/<pid>/fd)")
+    p.add_argument("args", nargs=argparse.REMAINDER,
+                   help="arguments passed to the script (after --)")
+    a = p.parse_args()
+    if a.args and a.args[0] == "--":
+        a.args = a.args[1:]
+    return a
+
+
+def read_script(a):
+    if a.file:
+        with open(a.file, "rb") as f:
+            return f.read()
+    if sys.stdin.isatty():
+        sys.exit("run-script: pass the script on stdin or with --file (see --help)")
+    return sys.stdin.buffer.read()
+
+
+def make_memfd(name, script):
+    # flags=0: no MFD_CLOEXEC, the descriptor must survive exec — the kernel (for
+    # a shebang) or bash opens /proc/self/fd/N in the new program.
+    fd = os.memfd_create(name, 0)
+    os.set_inheritable(fd, True)
+    os.write(fd, script)
+    os.fchmod(fd, 0o700)
+    return fd, "/proc/self/fd/%d" % fd
+
+
+def argv_for(script, path, args):
+    if script.startswith(b"#!"):
+        return path, [path] + args
+    return "/bin/bash", ["bash", path] + args
+
+
+def stdin_dev_null():
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+
+
+def stdin_tty():
+    try:
+        tty = os.open("/dev/tty", os.O_RDWR)
+    except OSError:
+        stdin_dev_null()  # no controlling terminal: never leave the script's text pipe as stdin
+        return
+    os.dup2(tty, 0)
+    os.close(tty)
+
+
+def run_plain(a, script):
+    _, path = make_memfd(a.name, script)
+    prog, argv = argv_for(script, path, a.args)
+    if a.cwd:
+        os.chdir(a.cwd)
+    if a.no_tty:
+        stdin_dev_null()
+    else:
+        stdin_tty()
+    os.execv(prog, argv)
+
+
+def write_out(data):
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except (BrokenPipeError, OSError):
+        pass
+
+
+def run_supervised(a, script):
+    _, path = make_memfd(a.name, script)
+    prog, argv = argv_for(script, path, a.args)
+
+    # Output goes to a file the parent tails: the log, or an unlinked temp file
+    # when only --prefix / --timeout was asked for.
+    if a.log:
+        os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
+        out_fd = os.open(a.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    else:
+        tmp = tempfile.TemporaryFile()
+        out_fd = os.dup(tmp.fileno())
+        tmp.close()
+    started = time.time()
+    if a.log:
+        os.write(out_fd, ("=== %s start (%s)\n" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), a.name)).encode())
+    read_fd = os.open("/proc/self/fd/%d" % out_fd, os.O_RDONLY)
+    offset = os.lseek(out_fd, 0, os.SEEK_END)
+
+    # The script runs in its own session, so a terminal's Ctrl-C or a signal to
+    # our process group never reaches it: record the signal and end the
+    # script's group from the loop below. Installed before the fork so there is
+    # no window without a handler; the child's exec resets them to the default.
+    interrupted = []
+
+    def on_signal(signum, _frame):
+        interrupted.append(signum)
+
+    for sig in FORWARDED_SIGNALS:
+        signal.signal(sig, on_signal)
+
+    pid = os.fork()
+    if pid == 0:
+        try:
+            for sig in FORWARDED_SIGNALS:
+                signal.signal(sig, signal.SIG_DFL)
+            os.setsid()
+            if a.cwd:
+                os.chdir(a.cwd)
+            stdin_dev_null()
+            os.dup2(out_fd, 1)
+            os.dup2(out_fd, 2)
+            os.execv(prog, argv)
+        except Exception as e:  # noqa: BLE001 — report anything and fail the child
+            os.write(2, ("run-script: cannot start the script: %s\n" % e).encode())
+        os._exit(127)
+
+    pending = b""
+
+    def pump(final=False):
+        nonlocal offset, pending
+        while True:
+            chunk = os.pread(read_fd, 65536, offset)
+            if not chunk:
+                break
+            offset += len(chunk)
+            pending += chunk
+        lines = pending.split(b"\n")
+        pending = lines.pop()
+        if final and pending:
+            lines.append(pending)
+            pending = b""
+        if lines:
+            prefix = a.prefix.encode()
+            write_out(b"".join(prefix + ln + b"\n" for ln in lines))
+
+    def kill_group(grace):
+        # SIGTERM the script's process group, SIGKILL whatever is left after
+        # <grace> seconds; returns the script's wait status.
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        until = time.time() + grace
+        while time.time() < until:
+            done, st = os.waitpid(pid, os.WNOHANG)
+            if done:
+                return st
+            pump()
+            time.sleep(0.2)
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        return os.waitpid(pid, 0)[1]
+
+    deadline = started + a.timeout if a.timeout > 0 else None
+    timed_out = False
+    status = None
+    while status is None:
+        done, st = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status = st
+            break
+        pump()
+        if interrupted:
+            status = kill_group(SIGNAL_GRACE_SECONDS)
+            break
+        if deadline and time.time() >= deadline:
+            timed_out = True
+            status = kill_group(KILL_GRACE_SECONDS)
+            break
+        time.sleep(0.1)
+    pump(final=True)
+
+    if timed_out:
+        code = 124
+        note = " (timed out)"
+    elif interrupted:
+        code = 128 + interrupted[0]
+        note = " (run-script got %s — script stopped)" % signal.Signals(interrupted[0]).name
+    elif os.WIFSIGNALED(status):
+        code = 128 + os.WTERMSIG(status)
+        note = ""
+    else:
+        code = os.WEXITSTATUS(status)
+        note = ""
+    footer = "=== exit %d after %ds%s\n" % (code, int(time.time() - started), note)
+    if a.log:
+        os.write(out_fd, footer.encode())
+    if timed_out:
+        write_out(("%stimed out after %ds — killed\n" % (a.prefix, int(a.timeout))).encode())
+    elif interrupted:
+        write_out(("%sinterrupted (%s) — script stopped\n" % (a.prefix, signal.Signals(interrupted[0]).name)).encode())
+    return code
+
+
+def main():
+    a = parse_args()
+    script = read_script(a)
+    if not script.strip():
+        return 0
+    if a.timeout <= 0 and not a.log and not a.prefix:
+        run_plain(a, script)  # does not return
+    return run_supervised(a, script)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

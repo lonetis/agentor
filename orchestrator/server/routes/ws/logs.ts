@@ -11,10 +11,13 @@ defineRouteMeta({
 });
 
 import { authenticateWsPeer } from '../../utils/auth-helpers';
+import { isAllowedWsOrigin } from '../../utils/ws-utils';
 
 export default defineWebSocketHandler({
   open(peer) {
-    authenticateWsPeer(peer).then((auth) => {
+    // Same cross-site WebSocket hijacking guard as the terminal / relay sockets:
+    // a same-site page must not read the log stream with an admin's cookie.
+    isAllowedWsOrigin(peer).then((originOk) => (originOk ? authenticateWsPeer(peer) : null)).then((auth) => {
       if (!auth || auth.user.role !== 'admin') {
         try { peer.close(); } catch {}
         return;

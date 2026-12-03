@@ -1,43 +1,39 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page, type Locator } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
-import { goToDashboard, selectSidebarTab } from '../helpers/ui-helpers';
+import { goToDashboard, openSidebarTab } from '../helpers/ui-helpers';
 import { ApiClient } from '../helpers/api-client';
 
+/** The Domain mappings section of the Mappings tab (its header holds "CA cert"). */
+function domainSection(page: Page): Locator {
+  return page.locator('aside section[aria-labelledby="domain-mappings-heading"]');
+}
+
+async function openMappings(page: Page) {
+  await goToDashboard(page);
+  await openSidebarTab(page, 'mappings');
+  await expect(domainSection(page)).toBeVisible({ timeout: 10_000 });
+}
+
 test.describe('Self-Signed CA Certificate UI', () => {
-  test('CA cert button visible when selfsigned domains configured', async ({ page, request }) => {
-    const api = new ApiClient(request);
-    const { body: mapperStatus } = await api.getDomainMapperStatus();
+  test('CA cert button sits in the domain section header when selfsigned domains are configured', async ({ page, request }) => {
+    const { body: mapperStatus } = await new ApiClient(request).getDomainMapperStatus();
+    const hasSelfSigned = mapperStatus.baseDomainConfigs?.some((c: { challengeType: string }) => c.challengeType === 'selfsigned');
+    test.skip(!mapperStatus.enabled || !hasSelfSigned, 'needs a selfsigned base domain');
 
-    if (!mapperStatus.enabled) {
-      test.skip();
-      return;
-    }
-
-    const hasSelfSigned = mapperStatus.baseDomainConfigs?.some(
-      (c: { challengeType: string }) => c.challengeType === 'selfsigned'
-    );
-
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-
-    if (hasSelfSigned) {
-      const caCertBtn = aside.locator('button:has-text("CA cert")');
-      await expect(caCertBtn).toBeVisible({ timeout: 10_000 });
-    }
+    await openMappings(page);
+    const caCertBtn = domainSection(page).getByRole('button', { name: 'CA cert' });
+    await expect(caCertBtn).toBeVisible({ timeout: 10_000 });
+    // Next to the section heading, not inside a form.
+    await expect(caCertBtn).toHaveAttribute('title', /CA certificate/);
   });
 
   test('CA cert button downloads agentor-ca.crt in place without a popup', async ({ page, request }) => {
-    const api = new ApiClient(request);
-    const { body: mapperStatus } = await api.getDomainMapperStatus();
-    const hasSelfSigned = mapperStatus.baseDomainConfigs?.some(
-      (c: { challengeType: string }) => c.challengeType === 'selfsigned'
-    );
+    const { body: mapperStatus } = await new ApiClient(request).getDomainMapperStatus();
+    const hasSelfSigned = mapperStatus.baseDomainConfigs?.some((c: { challengeType: string }) => c.challengeType === 'selfsigned');
     test.skip(!mapperStatus.enabled || !hasSelfSigned, 'needs a selfsigned base domain');
 
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const caCertBtn = page.locator('aside button:has-text("CA cert")');
+    await openMappings(page);
+    const caCertBtn = domainSection(page).getByRole('button', { name: 'CA cert' });
     await expect(caCertBtn).toBeVisible({ timeout: 10_000 });
 
     // An installed PWA would open window.open targets in an in-app browser.
@@ -52,58 +48,27 @@ test.describe('Self-Signed CA Certificate UI', () => {
   });
 
   test('CA cert button hidden when no selfsigned domains', async ({ page, request }) => {
-    const api = new ApiClient(request);
-    const { body: mapperStatus } = await api.getDomainMapperStatus();
+    const { body: mapperStatus } = await new ApiClient(request).getDomainMapperStatus();
+    const hasSelfSigned = mapperStatus.baseDomainConfigs?.some((c: { challengeType: string }) => c.challengeType === 'selfsigned');
+    test.skip(!mapperStatus.enabled || hasSelfSigned, 'only covers a stack without selfsigned base domains');
 
-    if (!mapperStatus.enabled) {
-      test.skip();
-      return;
-    }
-
-    const hasSelfSigned = mapperStatus.baseDomainConfigs?.some(
-      (c: { challengeType: string }) => c.challengeType === 'selfsigned'
-    );
-
-    if (hasSelfSigned) {
-      // Skip — this test only covers the case without selfsigned
-      test.skip();
-      return;
-    }
-
-    await goToDashboard(page);
-    await selectSidebarTab(page, 'Domains');
-    const aside = page.locator('aside');
-    const caCertBtn = aside.locator('button:has-text("CA cert")');
-    await expect(caCertBtn).not.toBeVisible({ timeout: 10_000 });
+    await openMappings(page);
+    await expect(domainSection(page).getByRole('button', { name: 'CA cert' })).toHaveCount(0);
   });
 
-  test('selfsigned challenge badge shows "self" label', async ({ page, request }) => {
-    const api = new ApiClient(request);
-    const { body: mapperStatus } = await api.getDomainMapperStatus();
+  test('selfsigned base domains are labelled with their TLS challenge in the form', async ({ page, request }) => {
+    const { body: mapperStatus } = await new ApiClient(request).getDomainMapperStatus();
+    const selfSigned = (mapperStatus.baseDomainConfigs ?? [])
+      .filter((c: { challengeType: string }) => c.challengeType === 'selfsigned')
+      .map((c: { domain: string }) => c.domain);
+    test.skip(!mapperStatus.enabled || selfSigned.length === 0, 'needs a selfsigned base domain');
+    test.skip(mapperStatus.baseDomains.length < 2, 'the base domain toggles only show with several base domains');
 
-    if (!mapperStatus.enabled) {
-      test.skip();
-      return;
+    await openMappings(page);
+    await domainSection(page).getByRole('button', { name: 'Add domain mapping' }).click();
+    const group = domainSection(page).getByRole('group', { name: 'Base domains' });
+    for (const domain of selfSigned) {
+      await expect(group.getByRole('button', { name: `.${domain}`, exact: true })).toHaveAttribute('title', 'TLS: selfsigned');
     }
-
-    const hasSelfSigned = mapperStatus.baseDomainConfigs?.some(
-      (c: { challengeType: string }) => c.challengeType === 'selfsigned'
-    );
-
-    if (!hasSelfSigned) {
-      test.skip();
-      return;
-    }
-
-    await goToDashboard(page);
-    const aside = page.locator('aside');
-
-    // The selfsigned badge in the domain selector should show the tooltip "selfsigned"
-    const domainBtns = aside.locator('button[title*="selfsigned"]');
-    // If not in the form, check the mapping list
-    // This depends on whether mappings with selfsigned domains already exist
-    // Just verify the status is accessible
-    const { status } = await api.getDomainMapperStatus();
-    expect(status).toBe(200);
   });
 });

@@ -1,0 +1,162 @@
+#!/bin/bash
+# Passwd login shell of every Rex gateway account.
+#
+#  - Non-interactive (`-c …`, no terminal): exec bash with the same arguments.
+#    This carries Rex's ssh probe (`rex server status --json`), its shell
+#    probe and `$SHELL -lc` command wrappers. Before the status probe the
+#    account's Rex server is started if it is down, so connecting never fails
+#    just because the server died.
+#  - Interactive inside a Rex terminal (REX_BLOCK set) — a tab or split the
+#    user opened in a worker's session: ask the orchestrator for a new tmux
+#    window in that worker, label the Rex block (and its window) after it, and
+#    attach to it. Rex then mirrors the new window as a regular worker tab.
+#  - Anything else (a non-worker session, a stopped worker, any error, a plain
+#    `ssh` login): a normal login bash.
+#
+# The account files it reads (written by ensure-user):
+#   ~/.config/agentor/token            Rex gateway token (Bearer)
+#   ~/.config/agentor/orchestrator-url e.g. http://agentor-orchestrator:3000
+
+# Same environment as the account's Rex server and `rex-as` (see lib.sh).
+export REX_AUTOSTART=0
+export REX_RUNTIME_DIR="$HOME/.local/state/rex/run"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
+export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
+case ":$PATH:" in *:/usr/local/bin:*) ;; *) PATH="/usr/local/bin:$PATH" ;; esac
+export PATH
+# sshd (UsePAM no, no AcceptEnv) sets no locale; Rex terminals get the server's.
+export LANG="${LANG:-C.UTF-8}"
+[ -n "${XDG_RUNTIME_DIR:-}" ] && [ ! -d "$XDG_RUNTIME_DIR" ] && unset XDG_RUNTIME_DIR
+
+REX=${AGENTOR_REX_BIN:-/usr/local/bin/rex}
+ATTACH=/opt/agentor/bin/agentor-attach
+CONFIG_DIR="$HOME/.config/agentor"
+
+# Interactive = no -c among the leading options, and a terminal on stdin and
+# stdout (bash's own definition, minus its other flags).
+interactive=1
+for arg in "$@"; do
+    case "$arg" in
+        --) break ;;
+        --*) ;;
+        -*c*) interactive=0; break ;;
+        -*) ;;
+        *) interactive=0; break ;;
+    esac
+done
+{ [ -t 0 ] && [ -t 1 ]; } || interactive=0
+
+if [ "$interactive" = 0 ]; then
+    # `rex server status` is the first thing a Rex client runs over ssh.
+    for arg in "$@"; do
+        case "$arg" in
+            "rex server status"* | *"/rex server status"*)
+                if ! "$REX" server status --json >/dev/null 2>&1; then
+                    mkdir -p -m 0700 "$REX_RUNTIME_DIR" 2>/dev/null
+                    # Same flags and clean environment as lib.sh gives every
+                    # server, so no ssh session variables leak into its tabs.
+                    env -i HOME="$HOME" USER="$USER" LOGNAME="${LOGNAME:-$USER}" SHELL="$SHELL" \
+                        PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+                        XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" \
+                        XDG_DATA_HOME="$XDG_DATA_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" \
+                        REX_RUNTIME_DIR="$REX_RUNTIME_DIR" REX_AUTOSTART=0 \
+                        "$REX" server start --restore=false --max-sessions 0 --max-windows 0 \
+                        --max-blocks 0 </dev/null >/dev/null 2>&1
+                fi
+                ;;
+        esac
+    done
+    exec /bin/bash "$@"
+fi
+
+note() { printf '\033[2m[agentor] %s\033[0m\n' "$*" >&2; }
+
+if [ -z "${REX_BLOCK:-}" ]; then
+    note "This is the Agentor Rex gateway. Add it in Rex as a remote host (ssh://$USER@<host>:<port>) to get one session per worker; this is a plain shell."
+    exec /bin/bash -l
+fi
+
+# Opens a tmux window in the worker whose session this block belongs to and
+# replaces this shell with an attach to it. Returns 1 to fall back to bash.
+worker_tab() {
+    local view wid resp code body id name window_id window_blocks token url
+    view=$(timeout 10 "$REX" api call -s "$REX_BLOCK" session.view 2>/dev/null) || return 1
+    # The worker is identified by the labels of the session's other blocks
+    # (agentor:<workerId>:<@N|stopped>); exactly one worker id must appear.
+    wid=$(jq -r --arg me "$REX_BLOCK" '
+        [.. | objects | select(has("block_id") and has("label")) | select(.block_id != $me)
+         | .label | strings | capture("^agentor:(?<w>[A-Za-z0-9-]+):") | .w] | unique
+        | if length == 1 then .[0] else empty end' <<<"$view") || return 1
+    [ -n "$wid" ] || return 1
+    # A block that already carries an agentor label is a mirror tab the
+    # orchestrator owns — never turn it into a second window.
+    if jq -e --arg me "$REX_BLOCK" '[.. | objects | select(.block_id? == $me) | .label? // "" | strings
+            | select(startswith("agentor:"))] | length > 0' >/dev/null <<<"$view"; then
+        return 1
+    fi
+
+    token=$(cat "$CONFIG_DIR/token" 2>/dev/null) && [ -n "$token" ] || { note "no gateway token in $CONFIG_DIR"; return 1; }
+    url=$(cat "$CONFIG_DIR/orchestrator-url" 2>/dev/null) && [ -n "$url" ] || { note "no orchestrator URL in $CONFIG_DIR"; return 1; }
+    url=${url%/}
+    body=$(jq -nc --arg w "$wid" --arg b "$REX_BLOCK" '{workerId:$w, blockId:$b}')
+    # The token goes through a file descriptor, never argv (every gateway
+    # account can read every process's command line).
+    local errfile deadline waited=0
+    errfile=$(mktemp) || return 1
+    # While the orchestrator restarts it is unreachable for a moment and then
+    # answers 503 until it is ready: wait for it (bounded) instead of falling
+    # back to a plain shell right away.
+    deadline=$((SECONDS + 45))
+    while :; do
+        if resp=$(curl -sS --max-time 20 -X POST \
+            -H @<(printf 'Authorization: Bearer %s\n' "$token") \
+            -H 'Content-Type: application/json' -H 'Accept: application/json' \
+            --data-binary "$body" -w '\n%{http_code}' \
+            "$url/api/rex-gateway/windows" 2>"$errfile"); then
+            code=${resp##*$'\n'}
+            resp=${resp%$'\n'*}
+            [ "$code" = 503 ] || break
+        else
+            code=
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            [ -n "$code" ] && break
+            note "could not reach Agentor: $(head -c 300 "$errfile")"
+            rm -f "$errfile"
+            return 1
+        fi
+        [ "$waited" = 1 ] || note "waiting for Agentor…"
+        waited=1
+        sleep 2
+    done
+    rm -f "$errfile"
+    if [ "${code:0:1}" != 2 ]; then
+        local msg
+        msg=$(jq -r '.message // .statusMessage // .error // empty' <<<"$resp" 2>/dev/null)
+        note "Agentor did not open a terminal window (HTTP $code${msg:+: $msg})"
+        return 1
+    fi
+    id=$(jq -r '.id // empty' <<<"$resp" 2>/dev/null)
+    name=$(jq -r '.name // empty' <<<"$resp" 2>/dev/null)
+    [[ $id =~ ^@[0-9]+$ ]] || { note "unexpected answer from Agentor: $resp"; return 1; }
+
+    # Label the block like the orchestrator's own mirror tabs, so its sync
+    # maps this tab to the new window instead of opening a duplicate.
+    timeout 10 "$REX" api call -s "$REX_BLOCK" session.set_block_label \
+        "$(jq -nc --arg b "$REX_BLOCK" --arg l "agentor:$wid:$id" '{block_id:$b, label:$l}')" >/dev/null 2>&1 ||
+        note "could not label this tab (agentor:$wid:$id)"
+    # Name the Rex window after the tmux window — unless this block is a split
+    # inside a window that holds other blocks too.
+    window_id=$(jq -r --arg me "$REX_BLOCK" '
+        first(.windows[]? | select([.. | objects | select(.block_id? == $me)] | length > 0) | .window_id) // empty' <<<"$view")
+    window_blocks=$(jq -r --arg w "$window_id" '
+        [.windows[]? | select(.window_id == $w) | .. | objects | .block_id? | strings] | unique | length' <<<"$view")
+    if [ -n "$window_id" ] && [ -n "$name" ] && [ "$window_blocks" = 1 ]; then
+        timeout 10 "$REX" api call -s "$REX_BLOCK" session.set_window_label \
+            "$(jq -nc --arg w "$window_id" --arg l "$name" '{window_id:$w, label:$l}')" >/dev/null 2>&1 || true
+    fi
+    exec "$ATTACH" "$wid" "$id"
+}
+
+worker_tab
+exec /bin/bash -l

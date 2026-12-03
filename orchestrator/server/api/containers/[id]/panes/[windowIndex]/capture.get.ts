@@ -13,7 +13,7 @@ defineRouteMeta({
       200: { description: 'Window content', content: { 'application/json': { schema: { type: 'object', properties: { content: { type: 'string' } } } } } },
       400: { description: 'Validation error', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
       404: { description: 'Worker or window not found', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
-      409: { description: 'Worker not running', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+      409: { description: 'Worker not running, or its terminal session not ready yet', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
     },
   },
 });

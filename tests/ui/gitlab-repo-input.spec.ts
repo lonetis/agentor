@@ -1,7 +1,6 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
 import { createTestUser, deleteTestUser, signInBrowserAsUser, signedInContext, type CreatedUser } from '../helpers/test-users';
-import { openCreateWorkerModal } from '../helpers/ui-helpers';
 
 // Repo picker + Account modal with a self-managed GitLab: the dockerized stack
 // configures GITLAB_INSTANCES=mock=http://gitlab-mock:8080 (provider
@@ -43,10 +42,16 @@ test.describe('GitLab repositories in the dashboard', () => {
     await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
   }
 
+  async function openNewWorker(page: Page) {
+    await page.getByRole('button', { name: 'New Worker', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'New Worker' });
+    await expect(dialog).toBeVisible({ timeout: 10_000 });
+    return dialog;
+  }
+
   async function addGitLabRepoRow(page: Page) {
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: '+ Add repository' }).click();
+    const dialog = await openNewWorker(page);
+    await dialog.getByRole('button', { name: 'Add repository' }).click();
     await dialog.getByRole('combobox', { name: 'Git provider' }).click();
     await page.getByRole('option', { name: 'GitLab (mock)' }).click();
     return dialog;
@@ -54,9 +59,8 @@ test.describe('GitLab repositories in the dashboard', () => {
 
   test('the provider select lists GitHub, GitLab and the self-managed instance', async ({ page, context }) => {
     await openDashboard(page, context);
-    await openCreateWorkerModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: '+ Add repository' }).click();
+    const dialog = await openNewWorker(page);
+    await dialog.getByRole('button', { name: 'Add repository' }).click();
     await dialog.getByRole('combobox', { name: 'Git provider' }).click();
     for (const name of ['GitHub', 'GitLab', 'GitLab (mock)']) {
       await expect(page.getByRole('option', { name, exact: true })).toBeVisible();
@@ -98,6 +102,8 @@ test.describe('GitLab repositories in the dashboard', () => {
   test('the Account modal has a token input per GitLab provider', async ({ page, context }) => {
     await openDashboard(page, context);
     await page.getByRole('button', { name: 'Account settings' }).click();
+    await page.getByRole('dialog', { name: 'Account settings' })
+      .getByRole('tab', { name: 'Environment variables', exact: true }).click();
     const section = page.locator('[data-testid="account-api-keys"]');
     await expect(section.locator('[data-testid="env-GITLAB_TOKEN"]')).toBeVisible();
     // The instance's token variable is a predefined slot (not a custom row),

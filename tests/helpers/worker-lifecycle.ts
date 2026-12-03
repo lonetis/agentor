@@ -13,6 +13,28 @@ export function uniquePort(): number {
 }
 
 /**
+ * Calls `create` with a fresh {@link uniquePort} until it is not answered with
+ * 409, at most `attempts` times, and returns the last result plus the port it
+ * used. On the shared test stack a 409 means the port is taken: a parallel
+ * test's mapping holds it, or the host port could not be bound (the
+ * orchestrator then rolls the mapping back). For tests whose subject is not
+ * the port itself. Only the port of a 201 is the caller's to delete — a 409
+ * port may belong to another test.
+ */
+export async function onFreePort<T extends { status: number }>(
+  create: (port: number) => Promise<T>,
+  attempts = 5,
+): Promise<T & { port: number }> {
+  let result!: T & { port: number };
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const port = uniquePort();
+    result = { ...(await create(port)), port };
+    if (result.status !== 409) break;
+  }
+  return result;
+}
+
+/**
  * Creates a worker container and waits for it to reach 'running' status.
  * Returns the container info. Use `cleanupWorker` in afterEach/afterAll.
  *
@@ -105,4 +127,68 @@ export async function cleanupWorker(
     }
     await new Promise(r => setTimeout(r, 500));
   }
+}
+
+/**
+ * Creates a lightweight environment for test workers: no Docker-in-Docker (so
+ * the worker is not privileged and gets no `-docker` volume), everything else
+ * at the defaults unless overridden. Returns the created environment. Pair with
+ * `cleanupEnvironment` after the workers using it are removed.
+ */
+export async function createTestEnvironment(
+  request: APIRequestContext,
+  overrides: Record<string, unknown> = {},
+): Promise<{ id: string; name: string; [key: string]: unknown }> {
+  const api = new ApiClient(request);
+  const { status, body } = await api.createEnvironment({
+    name: `test-env-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    dockerEnabled: false,
+    ...overrides,
+  });
+  expect(status, JSON.stringify(body)).toBe(201);
+  return body;
+}
+
+/** Deletes an environment created by `createTestEnvironment`. Never throws.
+ * Forced, so an environment still assigned to a (e.g. archived) test worker is
+ * removed too instead of leaking. */
+export async function cleanupEnvironment(request: APIRequestContext, id: string | undefined): Promise<void> {
+  if (!id) return;
+  try {
+    await new ApiClient(request).deleteEnvironment(id, true);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Waits until a worker's boot inside the container has finished
+ * (`/run/agentor/boot-status.json` reports `ready`) — i.e. the setup scripts
+ * ran and the init windows were started. `waitForWorkerRunning` only covers
+ * the container start.
+ */
+export async function waitForWorkerBooted(
+  request: APIRequestContext,
+  id: string,
+  timeoutMs = 120_000,
+): Promise<void> {
+  const api = new ApiClient(request);
+  const start = Date.now();
+  let last = '';
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const { status, body } = await api.execCommand(id, {
+        command: 'jq -r .state /run/agentor/boot-status.json 2>/dev/null || true',
+        timeoutSeconds: 20,
+      });
+      if (status === 200) {
+        last = String(body.stdout ?? '').trim();
+        if (last === 'ready') return;
+      }
+    } catch {
+      // transient — retry
+    }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  throw new Error(`Worker ${id} did not finish booting within ${timeoutMs}ms (last state: ${last || 'unknown'})`);
 }

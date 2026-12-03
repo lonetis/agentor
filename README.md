@@ -10,211 +10,131 @@
   <a href="https://github.com/lonetis/agentor/actions/workflows/docker-refresh.yml"><img src="https://github.com/lonetis/agentor/actions/workflows/docker-refresh.yml/badge.svg" alt="Refresh Docker Images"></a>
 </p>
 
-Self-hosted alternative to Claude Code Web, Codex in the Cloud, and similar managed agent environments. Spawns isolated AI coding agent workers in Docker containers, each with a live terminal, VS Code editor (browser + native tunnel), virtual desktop, TCP port + domain mapping, and GitHub / GitLab integration (including self-managed GitLab servers), all managed through a web dashboard. Full control over the runtime environment.
+Self-hosted alternative to Claude Code Web, Codex in the Cloud and similar managed agent environments. Agentor runs AI coding agents in isolated Docker containers — each worker with a live terminal, VS Code, a virtual desktop, port and domain mapping and GitHub / GitLab integration — managed from one web dashboard, from the Rex terminal app, or by an AI agent over MCP. Workers configure themselves: an agent stores its project's setup and start-up commands with the worker, so a rebuild onto a new image brings the project back working.
 
 ![Agentor Dashboard](docs/screenshot.png)
 
-## Pre-installed Agents
-
-All agents are installed in a single unified worker image. Start any agent via init script presets or manually in the terminal. **Credentials are scoped per user** — each user logs in (or sets their own API key) once, and that account's tokens are shared across all of their workers.
-
-| Agent | | OAuth Login (per user, inside any worker) | Or set as API key (per user, in Account modal) |
-|-------|---|-------------------------------------------|------------------------------------------------|
-| **Claude** | [anthropics/claude-code](https://github.com/anthropics/claude-code) | `claude` → `/login` | `ANTHROPIC_API_KEY` (or `CLAUDE_CODE_OAUTH_TOKEN`) |
-| **Codex** | [openai/codex](https://github.com/openai/codex) | `codex login --device-auth` | `OPENAI_API_KEY` |
-| **Antigravity** | [Google Antigravity CLI](https://antigravity.google/docs/cli/reference) | `agy` → Google OAuth | `GEMINI_API_KEY` |
-
 ## Features
 
-- **User authentication & RBAC** — email/password/passkey login powered by [better-auth](https://www.better-auth.com/) with admin and user roles; admins create and manage other users, each user sees only their own workers/mappings/environments/etc. First-run setup creates the initial admin.
-- **Live terminal** — xterm.js WebSocket terminal with tmux session management
-- **VS Code editor** — code-server (VS Code in the browser) per worker, accessible in a split pane
-- **Virtual desktop** — Xvfb + fluxbox + noVNC, accessible in-browser
-- **Multi-repo cloning** — clone one or more git repos into each worker at startup
-- **GitHub & GitLab integration** — GitHub, gitlab.com and any number of self-managed GitLab servers: search, pick and create repositories and branches from the dashboard, private repos clone with each user's own token, and `gh` / `glab` come signed in inside workers — or choose per environment which providers' credentials workers get, down to none for running untrusted code
-- **App system** — launch Chromium (with CDP), SOCKS5 proxy, VS Code Tunnel (native VS Code client via Microsoft's relay, GitHub device-code auth), or OpenSSH server (port 22, public-key auth from each user's Account settings; Start auto-allocates an external `22xxx` port mapping) from the Apps pane
-- **Port & domain mapping** — unified Traefik reverse proxy handling both TCP port forwarding (localhost- or network-bound) and subdomain-based HTTP/HTTPS/TCP routing with TLS (Let's Encrypt HTTP-01/DNS-01 or self-signed CA), optional HTTP basic auth
-- **Auto-updates** — per-image or bulk image updates in production mode with registry-agnostic digest comparison (GHCR + Docker Hub), orchestrator self-replaces
-- **Resource limits** — per-environment CPU and memory constraints applied to every worker on that environment (plus a global default)
-- **Volume mounts** — bind-mount host directories into workers
-- **Persistent workspaces** — workspace data survives container stops, restarts, and archiving via named Docker volumes
-- **Worker archiving** — archive workers to free resources while preserving workspace data; unarchive to restore
-- **File upload/download** — upload files/folders to running workers or during creation, download workspace as `.tar.gz`
-- **Docker-in-Docker** — opt-in per-environment, full Docker daemon inside workers (build, run, compose)
-- **Usage monitoring** — real-time usage/rate limit indicators for OAuth-authenticated agents (Claude, Codex, Antigravity)
-- **Per-worker resource monitoring** — live CPU / RAM / disk / network metrics on each worker card, sourced entirely from the Docker API (OS-independent)
-- **Worker export/import** — download a worker as a portable `.tar` bundle (settings, environment, mappings, workspace + agent data, and an optional `docker export` of the filesystem) and restore it as a new worker, even on another machine
-- **Centralized logging** — collects logs from all containers (orchestrator, workers, traefik) with NDJSON storage, log rotation, and a live-streaming log viewer in the dashboard
-- **Theme toggle** — switch between system default, light, and dark mode
-- **Installable app & mobile-friendly UI** — install Agentor to your home screen or desktop (Chrome / Edge / Android, iOS via Share → Add to Home Screen); touch-optimised sidebar, modals and terminal; an offline / server-restarting screen that reconnects by itself. Requires HTTPS (the dashboard subdomain or your own reverse proxy) or `localhost`
-- **API docs** — auto-generated OpenAPI 3.1.0 spec with interactive Scalar UI at `/api/docs`
-- **MCP server** — let an AI agent (Claude Code, Codex, …) drive Agentor over the Model Context Protocol: create and manage workers, run commands, talk to agents in tmux, see and click the virtual desktop, move files, and manage environments, mappings, users and more. Agents sign in with your account via OAuth and are revocable at any time
+- **Pre-installed agents** — Claude Code, OpenAI Codex and Google Antigravity in every worker, each signed in once per user and shared across all of that user's workers
+- **Live terminal** — tmux tabs in the browser with touch support, a composer for phones and a text view for copying
+- **Self-configuring workers** — every worker has a setup script (installs what the project needs at every start) and an init script (starts the dev server or agent in tmux); agents change them, switch environments, rebuild and restart their own worker through the built-in `agentor` command, and learn how from a platform guide installed as an agent skill
+- **Agents that control the platform** — optionally let a worker's agents manage your other workers, environments and mappings on your behalf (per environment: none, own worker only, or everything you can do)
+- **Rex terminal access** — one ssh endpoint for the [Rex](https://www.superlogical.com/rex) app: every worker is a Rex session and every tmux window a tab
+- **VS Code** — code-server in the browser per worker, or a native VS Code client through a tunnel
+- **Virtual desktop** — a full desktop with Chromium in the browser
+- **Environments** — reusable worker settings: CPU and memory limits, network firewall (full, package managers only, custom allow-list, blocked), Docker-in-Docker (admins only, unless allowed for everyone), env vars, setup and init scripts, which git credentials workers get (none for untrusted code); admins can edit the default environment
+- **GitHub & GitLab** — GitHub, gitlab.com and self-managed GitLab servers: search, pick and create repositories and branches, clone private repos with your own token, `gh` / `glab` signed in inside workers
+- **SSH keys** — generate or import SSH keys in your account and attach them to workers for git commit signing and ssh to other servers; log in to workers over ssh with your public key
+- **Port & domain mapping** — expose worker ports on the host, or route subdomains (HTTP, HTTPS, TCP) to workers with Let's Encrypt or self-signed TLS and optional basic auth
+- **Apps** — Chromium with remote debugging, a SOCKS5 proxy, VS Code tunnel and an SSH server per worker
+- **Persistent workspaces** — workspace and agent data survive restarts, rebuilds and archiving; drag workers into your own order, archive them to free resources
+- **Files** — upload files and folders, download the workspace
+- **Worker export & import** — move a worker, with its settings, workspace and filesystem, to another machine
+- **Usage & metrics** — your agents' usage limits and live CPU / RAM / disk / network per worker
+- **Users & roles** — email, password and passkey login, admins and users, every user sees only their own workers; workers prove their identity with a per-container token, and the in-browser editor and desktop are locked to the dashboard
+- **MCP server** — let an AI agent (Claude Code, Codex, …) drive Agentor with your account over OAuth, revocable at any time
+- **Installable app** — install the dashboard on desktop, phone or tablet; it reconnects on its own after server restarts
+- **Auto-updates** — update the orchestrator, worker and Traefik images from the dashboard
+- **Logs & API docs** — a live log viewer for all containers, and interactive API docs at `/api/docs`
 
----
+## Getting Started
 
-## Quick Start
+You need Docker Engine 24+ with Compose v2.
 
-No need to clone the repo — all images are pulled from GHCR.
+### Quick start
+
+No need to clone the repo — all images come from GHCR:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lonetis/agentor/main/install.sh | bash
+docker compose up -d
 ```
 
-This downloads `docker-compose.yml` and `.env` into the current directory. Then:
+Open **http://localhost:3000**, create the admin account, then click your name in the sidebar footer → **Account** to add API keys and git tokens, or sign in to the agents (see below).
 
-1. `docker compose up -d`
-2. Open **http://localhost:3000** and create your admin account
-3. Click your name in the sidebar footer → **Account** → fill in API keys / GitHub or GitLab tokens, or follow the [Agent login (per user)](#agent-login-per-user) section to sign in via OAuth
+### Configuration
 
-`.env` only contains orchestrator-wide settings (logging, Traefik, dashboard auth). All agent API keys, git provider tokens, and any custom env vars are configured per user from the dashboard.
+Server-wide settings (domain routing, TLS, the Rex gateway, logging, private registries, self-managed GitLab servers, dashboard basic auth) go in `.env` — copy [`.env.example`](.env.example), which documents every variable. Everything works without changes. API keys, git tokens, SSH keys and custom env vars are set by each user in the dashboard, not in `.env`.
 
----
+**Sharing an instance with other users:** Docker-in-Docker runs a worker as a privileged container (root on the host), and host bind mounts reach outside the container, so both are admin-only by default (`ALLOW_USER_DOCKER`, `ALLOW_USER_HOST_MOUNTS`). The default environment ships with Docker-in-Docker on — turn it off there before you give people you don't fully trust an account. [docs/authentication.md](docs/authentication.md#multi-user-hardening) lists what isolates users and what doesn't (yet).
 
-## Getting Started (from source)
+### Development Setup
 
-### Prerequisites
+[`docker-compose.dev.yml`](docker-compose.dev.yml) runs the orchestrator from source with hot reload. Build the worker image first:
 
-- Docker Engine 24+ with Compose v2
+```bash
+docker build -t agentor-worker:latest ./worker
+docker compose -f docker-compose.dev.yml up
+```
 
-### Configure
+### Production Setup
 
-1. Copy the example file:
-
-   ```bash
-   cp .env.example .env
-   ```
-
-2. Edit `.env` if you want to override any orchestrator-wide settings (everything works out of the box). All user-scoped secrets — agent API keys, git provider tokens, custom env vars — are configured per user from the **Account** modal in the dashboard, not via `.env`.
-
----
-
-### Development
-
-Development mode mounts the orchestrator source code into the container with hot reload.
-
-1. **Build the worker image locally** (Traefik is pulled from Docker Hub automatically):
-
-   ```bash
-   docker build -t agentor-worker:latest ./worker
-   ```
-
-2. **Start the dev server:**
-
-   ```bash
-   docker compose -f docker-compose.dev.yml up
-   ```
-
-3. Open **http://localhost:3000** — you'll be redirected to `/setup` to create the first admin account on a fresh install.
-
----
-
-### Production
-
-Production mode uses pre-built images from GHCR — no local builds needed.
+[`docker-compose.prod.yml`](docker-compose.prod.yml) uses the pre-built images from GHCR:
 
 ```bash
 docker compose -f docker-compose.prod.yml up -d
 ```
 
-Open **http://localhost:3000**
+The `latest` images are rebuilt daily so the base OS, packages and agent CLIs stay current. Every rebuild is smoke-tested on amd64 and arm64 before `latest` moves and is kept as a dated `refresh-YYYYMMDD` tag — pin one in the compose file for a fixed build. The **Images** panel (System tab) pulls updates into a running deployment; workers pick up a new image when you rebuild them.
 
-> [!NOTE]
-> The production compose file sets `WORKER_IMAGE_PREFIX=ghcr.io/lonetis/` so the orchestrator pulls worker images from GHCR automatically. Docker will pull images on first container creation.
+The orchestrator starts Traefik (`agentor-traefik`) by itself when you add the first port or domain mapping, and the Rex gateway (`agentor-rex`) when the first user turns on Rex.
 
-> [!NOTE]
-> The `latest` images are rebuilt every Monday so the base OS, apt packages, and the Claude/Codex/Antigravity CLIs stay current. Each rebuild is smoke-tested on amd64 and arm64 before `latest` moves, and is also kept as a dated `refresh-YYYYMMDD` tag — pin the compose file to one of those if you need a fixed build. Use the dashboard's Images panel to pull updates into a running deployment.
+## Agent Login
 
-> [!NOTE]
-> The Traefik reverse proxy (`agentor-traefik`) is managed automatically by the orchestrator and handles both port mappings and domain mappings on the same container. It is created when the first port/domain mapping is added (or the dashboard subdomain is configured) and removed when all of those are gone. Mapped ports are arbitrary — no fixed ranges — but `80`/`443` are reserved when domain routing is active.
+Each user signs in to their own agent subscriptions and stores their own API keys; the same logins are reused across all of their workers.
 
----
-
-## Install as an app
-
-Agentor can be installed like a native app on desktops, phones and tablets:
-
-- **Chrome / Edge / Android** — click the **Install app** button in the sidebar footer (next to your account), or use the browser's own *Install* menu entry.
-- **iPhone / iPad** — in Safari tap **Share → Add to Home Screen** (the sidebar footer shows a reminder).
-
-Notes:
-
-- Installing needs a secure origin: open the dashboard over **HTTPS** (the Traefik dashboard subdomain, or your own reverse proxy) or on `http://localhost`. Over plain `http://` on a LAN address the dashboard works as usual, but cannot be installed.
-- If the dashboard sits behind HTTP basic auth (`DASHBOARD_AUTH_USER`), sign in once in the browser before installing.
-- iOS home-screen apps keep their own cookies, so sign in to Agentor again inside the installed app.
-- When the server is unreachable or restarting (for example during an update), the app shows an "Agentor is unreachable" screen and returns to the dashboard on its own once the server is back. After an orchestrator update the dashboard reloads itself.
-
----
-
-## Agent login (per user)
-
-Each user signs in to their own agent subscriptions and stores their own API keys. There is no shared credential pool — what you log in to is yours, and the same tokens are reused across all of your workers.
-
-### Subscription / OAuth login
-
-Log in once inside any of your workers — the agent CLI writes its OAuth token into your account, and every other worker you create (or restart) inherits it automatically.
-
-| Agent | Command |
-|-------|---------|
-| **Claude** (Pro/Max) | `claude` → `/login` |
-| **Codex** (ChatGPT) | `codex login --device-auth` |
-| **Antigravity** (Google AI) | `agy` → Google OAuth (open the printed URL, paste the code back) |
-
-> [!NOTE]
-> Antigravity CLI replaced the Gemini CLI, which Google shut down for personal accounts in June 2026. On first launch `agy` asks you to pick a color scheme and accept Google's Terms of Service.
+| Agent | Log in inside any of your workers | Or set an API key in Account → Environment variables |
+|-------|-----------------------------------|------------------------------------------------------|
+| **Claude** ([Claude Code](https://github.com/anthropics/claude-code)) | `claude` → `/login` | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` |
+| **Codex** ([OpenAI Codex](https://github.com/openai/codex)) | `codex login --device-auth` | `OPENAI_API_KEY` |
+| **Antigravity** ([Google Antigravity CLI](https://antigravity.google/docs/cli/reference)) | `agy` → Google OAuth (open the printed URL, paste the code back) | `GEMINI_API_KEY` |
 
 > [!IMPORTANT]
-> OAuth refresh tokens rotate on use. **Always** log in inside a worker — never copy tokens from your local machine, or both copies will desync and break authentication on both sides.
+> OAuth refresh tokens rotate on use. Always log in inside a worker — never copy tokens from your own machine, or both copies stop working.
 
-Tokens live at `<DATA_DIR>/users/<your-user-id>/credentials/{claude,codex,antigravity}.json`. To force a fresh login, click **Reset** next to the agent in **Account → Agent OAuth credentials**.
+To start an agent automatically, put its command in the worker's **Init script** (Worker Settings → Scripts), e.g. `claude --dangerously-skip-permissions`. To sign in again, use **Reset** next to the agent in **Account → Agent logins**. Antigravity replaced the Gemini CLI; on first launch `agy` asks for a colour scheme and Google's Terms of Service.
 
-### API keys
+Git tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN`, and `GITLAB_<NAME>_TOKEN` for each self-managed GitLab server) go in the same list. Any other `KEY=value` you add there is set in all of your workers.
 
-Open the sidebar footer, click your name, then **Account → API keys & tokens**. Set any of:
+## Rex
 
-- `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`
-- `OPENAI_API_KEY`
-- `GEMINI_API_KEY`
-- `GITHUB_TOKEN` (used for cloning private repos and `gh` inside your workers)
-- `GITLAB_TOKEN` (gitlab.com — cloning private repos, `glab`, and the repo picker)
-- `GITLAB_<NAME>_TOKEN` for each self-managed GitLab server your admin configured (`GITLAB_INSTANCES` in `.env`) — these appear in the list automatically
+1. Save your SSH public key in **Account → SSH**.
+2. Turn on **Account → Rex** and copy the shown address.
+3. In Rex for Mac choose **Add Remote Host…** and paste it, or run `rex hosts add agentor ssh://<user>@<host>:<port>`.
 
-You can also add arbitrary `KEY=value` pairs in **Custom environment variables** — these get exported into every worker you create.
+Your workers appear as Rex sessions and their tmux windows as tabs. Tabs you open in a worker's session become new tmux windows in that worker. The gateway listens on port 2222 by default (`REX_GATEWAY_PORT`); make sure it is reachable from your Mac.
 
----
+## MCP Server
 
-## MCP server (control Agentor from an AI agent)
-
-Agentor serves an MCP server at `<your dashboard URL>/mcp`. Add it to any MCP client that supports remote servers with OAuth — for Claude Code:
+Agentor serves an MCP server at `<your dashboard URL>/mcp`. Add it to any MCP client that supports remote servers with OAuth, for example Claude Code:
 
 ```bash
 claude mcp add --transport http agentor https://agentor.example.com/mcp
 ```
 
-On first use the client opens a browser window: sign in with your Agentor account and approve the client. It then acts as you, with exactly your permissions (admins additionally get user management and system administration), and learns what Agentor is and how to use it from the server itself. The exact URL is shown under **Account → MCP access**, which also lists the applications you authorized and lets you revoke them.
+The client opens a browser window where you sign in and approve it; it then acts with exactly your permissions. **Account → MCP access** shows the URL and lets you revoke clients. The URL must be HTTPS (plain `http://localhost` works for local use); see `BETTER_AUTH_URL` and `MCP_ENABLED` in `.env.example`.
 
-The MCP URL is your dashboard's public URL plus `/mcp` and must use HTTPS (plain `http://localhost` works for local use). See `.env.example` (`BETTER_AUTH_URL`, `MCP_ENABLED`) to configure it.
+## Install as an App
+
+- **Chrome / Edge / Android** — the **Install app** button in the sidebar footer, or the browser's install menu.
+- **iPhone / iPad** — Safari → **Share → Add to Home Screen**. Home-screen apps keep their own cookies, so sign in again inside the app.
+
+Installing needs HTTPS (the dashboard subdomain or your own reverse proxy) or `http://localhost`. Behind HTTP basic auth (`DASHBOARD_AUTH_USER`), sign in once in the browser first.
 
 ## Storage
 
-By default, all persistent data lives in `./data/` on the host — easy to browse, back up, and migrate. To use a Docker named volume instead, change the `/data` mount in your compose file:
-
-```yaml
-# Directory mode (default):
-- ./data:/data
-
-# Volume mode:
-- agentor-data:/data
-```
-
-The storage mode is auto-detected from the mount type — no env var changes needed. In directory mode, each worker's workspace lives at `./data/users/<userId>/workspaces/<workerId>/` and can be accessed directly from the host.
+All data lives in `./data/` on the host by default — easy to browse, back up and move. To use a Docker named volume instead, change the `/data` mount in the compose file to `agentor-data:/data`; Agentor detects the mode by itself. In directory mode a worker's workspace is at `./data/users/<userId>/workspaces/<workerId>/`.
 
 ## Ports
 
 | Port | Binding | Purpose |
 |------|---------|---------|
-| `3000` | `127.0.0.1` | Web dashboard (includes proxied desktop and editor access) |
-| `80`, `443` | `0.0.0.0` | Traefik reverse proxy for domain routing (only when `BASE_DOMAINS` is set) |
-| _user-defined_ | `127.0.0.1` or `0.0.0.0` | Traefik TCP port mappings (localhost or external type, one entrypoint per mapping) |
+| `3000` | `127.0.0.1` | Web dashboard (including the desktop and editor proxies) |
+| `80`, `443` | `0.0.0.0` | Domain routing through Traefik (only with `BASE_DOMAINS`) |
+| your choice | `127.0.0.1` or `0.0.0.0` | Port mappings (internal or external) |
+| `22000`–`22999` | `0.0.0.0` | SSH app of each worker (allocated on start) |
+| `2222` | `0.0.0.0` | Rex gateway (only while a user has Rex enabled) |
 
 ## License
 

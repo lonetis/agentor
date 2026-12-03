@@ -1,475 +1,380 @@
-import { test, expect } from '@playwright/test';
-import { goToDashboard, openEnvironmentsModal } from '../helpers/ui-helpers';
+import { test, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
+import { goToDashboard } from '../helpers/ui-helpers';
 import { ApiClient } from '../helpers/api-client';
+import { createTestUser, deleteTestUser, signInBrowserAsUser, type CreatedUser } from '../helpers/test-users';
 
-test.describe('Environments Modal', () => {
-  test('opens when clicking Environments button', async ({ page }) => {
+// The Environments modal: a list of environment rows (the built-in default
+// first) and an inline editor (resources, Docker, network, git providers,
+// platform access, exposed APIs, env vars, setup script, init script). Admins
+// can edit and reset the default environment; everyone else may only view it.
+
+async function openEnvironments(page: Page): Promise<Locator> {
+  await page.getByRole('button', { name: 'Environments', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Environments' });
+  await expect(dialog).toBeVisible({ timeout: 10_000 });
+  return dialog;
+}
+
+async function openNewEditor(page: Page): Promise<Locator> {
+  const dialog = await openEnvironments(page);
+  await dialog.getByRole('button', { name: 'New', exact: true }).click();
+  await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toBeVisible({ timeout: 10_000 });
+  return dialog;
+}
+
+function envRow(dialog: Locator, name: string): Locator {
+  return dialog.getByTestId('environment-row').filter({ hasText: name });
+}
+
+function defaultRow(dialog: Locator): Locator {
+  return dialog.getByTestId('environment-row').filter({ hasText: 'Built-in' });
+}
+
+/** Radio cards (Network Access / Platform Access): click the card's title. */
+async function pickCard(dialog: Locator, legend: string, label: string): Promise<void> {
+  await dialog.locator('fieldset').filter({ has: dialog.page().getByText(legend, { exact: true }) })
+    .locator('label span.font-medium').filter({ hasText: new RegExp(`^${label}$`) }).click();
+}
+
+async function findEnv(request: APIRequestContext, name: string) {
+  const { body } = await new ApiClient(request).listEnvironments();
+  return body.find((e: { name: string }) => e.name === name);
+}
+
+async function deleteEnvByName(request: APIRequestContext, name: string) {
+  const env = await findEnv(request, name);
+  if (env) await new ApiClient(request).deleteEnvironment(env.id).catch(() => {});
+}
+
+test.describe('Environments modal', () => {
+  test.beforeEach(async ({ page }) => {
     await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    await expect(page.locator('[role="dialog"]')).toBeVisible();
   });
 
-  test('can close the modal with Escape', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
+  test('opens from the sidebar and closes with Escape or Close', async ({ page }) => {
+    let dialog = await openEnvironments(page);
+    await expect(dialog.getByRole('list', { name: 'Environments' })).toBeVisible();
     await page.keyboard.press('Escape');
-    await expect(page.locator('[role="dialog"]')).toBeHidden({ timeout: 10_000 });
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
+    dialog = await openEnvironments(page);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
   });
 
-  test('shows pre-created environments', async ({ page, request }) => {
-    // Create an environment via API first
+  test('lists environments with a summary; the default is built-in, editable by admins and never deletable', async ({ page, request }) => {
     const api = new ApiClient(request);
     const envName = `UIEnv-${Date.now()}`;
-    const { body } = await api.createEnvironment({ name: envName });
-
+    const { body } = await api.createEnvironment({ name: envName, dockerEnabled: false, memoryLimit: '2g' });
     try {
-      await goToDashboard(page);
-      await openEnvironmentsModal(page);
+      const dialog = await openEnvironments(page);
+      const row = envRow(dialog, envName);
+      await expect(row).toBeVisible({ timeout: 10_000 });
+      await expect(row).toContainText('Full network · 2g RAM · Full platform access');
+      await expect(row.getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+      await expect(row.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
 
-      // The environment name should appear in the modal
-      const dialog = page.locator('[role="dialog"]');
-      await expect(dialog.getByText(envName)).toBeVisible({ timeout: 10_000 });
+      // The built-in default is listed first.
+      await expect(dialog.getByTestId('environment-row').first()).toContainText('Built-in');
+      await expect(defaultRow(dialog)).toHaveCount(1);
+      await expect(defaultRow(dialog).getByRole('button', { name: 'Edit', exact: true })).toBeVisible();
+      await expect(defaultRow(dialog).getByRole('button', { name: 'View', exact: true })).toHaveCount(0);
+      await expect(defaultRow(dialog).getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
     } finally {
-      // Clean up only this specific environment
-      try { await api.deleteEnvironment(body.id); } catch { /* ignore */ }
+      await api.deleteEnvironment(body.id).catch(() => {});
     }
   });
 
-  test('modal has New button', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await expect(dialog.getByRole('button', { name: 'New', exact: true })).toBeVisible();
+  test('New opens an empty editor with every section', async ({ page }) => {
+    const dialog = await openNewEditor(page);
+    await expect(dialog.getByText('New environment', { exact: true })).toBeVisible();
+    await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('');
+    for (const legend of ['Resource Limits', 'Docker', 'Network Access', 'Git Providers', 'Platform Access', 'Expose APIs', 'Environment Variables']) {
+      await expect(dialog.locator('legend').filter({ hasText: new RegExp(`^${legend}$`) })).toBeVisible();
+    }
+    for (const label of ['Setup Script', 'Init Script', 'Custom']) {
+      await expect(dialog.getByRole('textbox', { name: label, exact: true })).toBeVisible();
+    }
+    await expect(dialog.getByLabel('CPU', { exact: true })).toBeVisible();
+    await expect(dialog.getByLabel('Memory', { exact: true })).toBeVisible();
+    await expect(dialog.getByRole('checkbox', { name: 'Enable Docker-in-Docker' })).toBeVisible();
+    for (const api of ['Port Mappings', 'Domain Mappings', 'Usage Monitoring']) {
+      await expect(dialog.getByRole('checkbox', { name: api })).toHaveAttribute('aria-checked', 'true');
+    }
+    // Capabilities and instructions no longer exist.
+    await expect(dialog.getByText('Capabilities', { exact: true })).toHaveCount(0);
+    await expect(dialog.getByText('Instructions', { exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Create', exact: true })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Update', exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Reset to defaults' })).toHaveCount(0);
   });
 
-  test('clicking New shows environment form', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
+  test('Platform Access offers None, Self and Owner, defaulting to Owner', async ({ page }) => {
+    const dialog = await openNewEditor(page);
+    const platform = dialog.locator('fieldset').filter({ has: page.getByText('Platform Access', { exact: true }) });
+    await expect(platform.getByRole('radio')).toHaveCount(3);
+    await expect(platform.getByRole('radio', { name: /^Owner/ })).toBeChecked();
+    await expect(platform.getByText('Full control', { exact: true })).toBeVisible();
+    await pickCard(dialog, 'Platform Access', 'None');
+    await expect(platform.getByRole('radio', { name: /^None/ })).toBeChecked();
+    await expect(platform.getByRole('radio', { name: /^Owner/ })).not.toBeChecked();
+  });
+
+  test('Cancel and the All environments link return to the list', async ({ page }) => {
+    const dialog = await openNewEditor(page);
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog.getByRole('button', { name: 'New', exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(dialog.getByText('Expose APIs', { exact: true })).toHaveCount(0);
+
     await dialog.getByRole('button', { name: 'New', exact: true }).click();
-    // The form should show a Name input
-    await expect(dialog.getByText('Name', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await dialog.getByRole('button', { name: 'All environments' }).click();
+    await expect(dialog.getByTestId('environment-row').first()).toBeVisible({ timeout: 10_000 });
   });
 
-  test('environment form shows network access fieldset', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-    // Network mode uses a fieldset with legend "Network Access"
-    await expect(dialog.getByText('Network Access')).toBeVisible({ timeout: 10_000 });
+  test('unsaved edits are not discarded without asking (Escape, outside click, Cancel, All environments)', async ({ page }) => {
+    const dialog = await openNewEditor(page);
+    const confirm = page.getByTestId('confirm-dialog');
+    const name = dialog.getByRole('textbox', { name: 'Name', exact: true });
+    await name.fill('Unsaved environment');
+    await dialog.getByRole('textbox', { name: 'Setup Script', exact: true }).fill('echo forty lines of setup');
+
+    // Escape asks; Keep editing keeps everything.
+    await page.keyboard.press('Escape');
+    await expect(confirm).toContainText('Discard unsaved changes?');
+    await expect(confirm).toContainText('The new environment has not been created.');
+    await confirm.getByRole('button', { name: 'Keep editing', exact: true }).click();
+    await expect(confirm).toBeHidden();
+    await expect(dialog).toBeVisible();
+    await expect(name).toHaveValue('Unsaved environment');
+
+    // A click outside the dialog asks too.
+    await page.mouse.click(5, 5);
+    await expect(confirm).toContainText('Discard unsaved changes?');
+    await confirm.getByRole('button', { name: 'Keep editing', exact: true }).click();
+    await expect(dialog).toBeVisible();
+
+    // Cancel and "All environments" ask before going back to the list.
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(confirm).toContainText('Discard unsaved changes?');
+    await confirm.getByRole('button', { name: 'Keep editing', exact: true }).click();
+    await expect(name).toHaveValue('Unsaved environment');
+    await dialog.getByRole('button', { name: 'All environments' }).click();
+    await confirm.getByRole('button', { name: 'Discard', exact: true }).click();
+    await expect(dialog.getByRole('button', { name: 'New', exact: true })).toBeVisible({ timeout: 10_000 });
+
+    // The list has nothing to lose: Escape closes at once.
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
+    await expect(confirm).toHaveCount(0);
   });
 
-  test('environment form shows Docker toggle', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-    // Docker section uses checkbox with label "Enable Docker-in-Docker"
-    await expect(dialog.getByText('Docker-in-Docker')).toBeVisible({ timeout: 10_000 });
+  test('an edited and then restored form closes without asking', async ({ page }) => {
+    const dialog = await openNewEditor(page);
+    const name = dialog.getByRole('textbox', { name: 'Name', exact: true });
+    await name.fill('Back and forth');
+    await name.fill('');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
+    await expect(page.getByTestId('confirm-dialog')).toHaveCount(0);
   });
 
-  test('environment form shows resource limit fields', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-    // CPU and Memory labels
-    await expect(dialog.getByText('CPU', { exact: true })).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.getByText('Memory', { exact: true })).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('environment form shows Setup Script textarea', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-    await expect(dialog.getByText('Setup Script', { exact: true })).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('environment form has Create button', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-    await expect(dialog.locator('button:has-text("Create")')).toBeVisible({ timeout: 10_000 });
-  });
-
-  test('environment list shows Default built-in environment with Built-in badge', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-
-    // The default environment row should contain "Default" and a "Built-in" badge
-    const defaultRow = dialog.locator('.rounded-lg').filter({ hasText: 'Default' });
-    await expect(defaultRow).toBeVisible({ timeout: 10_000 });
-    await expect(defaultRow.getByText('Built-in')).toBeVisible();
-  });
-
-  test('built-in environment has View button and no Edit or Delete buttons', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-
-    // Find the row for the Default (built-in) environment
-    const defaultRow = dialog.locator('.rounded-lg').filter({ hasText: 'Default' }).filter({ hasText: 'Built-in' });
-    await expect(defaultRow).toBeVisible({ timeout: 10_000 });
-
-    // Built-in environments show "View", not "Edit" or "Delete"
-    await expect(defaultRow.locator('button:has-text("View")')).toBeVisible();
-    await expect(defaultRow.locator('button:has-text("Edit")')).toBeHidden();
-    await expect(defaultRow.locator('button:has-text("Delete")')).toBeHidden();
-  });
-
-  test('New button opens editor with empty form', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-    // Name input should be present and empty
-    const nameInput = dialog.locator('input[placeholder="My environment"]');
-    await expect(nameInput).toBeVisible({ timeout: 10_000 });
-    await expect(nameInput).toHaveValue('');
-
-    // Create button should be visible (not Update)
-    await expect(dialog.locator('button:has-text("Create")')).toBeVisible();
-    await expect(dialog.locator('button:has-text("Update")')).toBeHidden();
-  });
-
-  test('editor has Expose APIs section with three checkboxes', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-    // The "Expose APIs" fieldset legend
-    await expect(dialog.getByText('Expose APIs', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Three checkboxes: Port Mappings, Domain Mappings, Usage Monitoring
-    await expect(dialog.getByText('Port Mappings')).toBeVisible();
-    await expect(dialog.getByText('Domain Mappings')).toBeVisible();
-    await expect(dialog.getByText('Usage Monitoring')).toBeVisible();
-  });
-
-  test('editor has Capabilities section with checkboxes', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-    // Capabilities fieldset with Select All toggle
-    await expect(dialog.getByText('Capabilities').first()).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.getByText('Select All').first()).toBeVisible();
-  });
-
-  test('editor has Instructions section with checkboxes', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-    // Instructions fieldset
-    await expect(dialog.getByText('Instructions').first()).toBeVisible({ timeout: 10_000 });
-  });
-
-  for (const { sectionName, field } of [
-    { sectionName: 'Capabilities', field: 'enabledCapabilityIds' },
-    { sectionName: 'Instructions', field: 'enabledInstructionIds' },
-  ] as const) {
-    test(`${sectionName} Select All deselects every item and persists both states`, async ({ page, request }) => {
-      const api = new ApiClient(request);
-      const envName = `UIEnvSelectAll-${sectionName}-${Date.now()}`;
-      await goToDashboard(page);
-      await openEnvironmentsModal(page);
-      const dialog = page.locator('[role="dialog"]');
-      await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-      const section = dialog.locator('fieldset').filter({ has: page.getByText(sectionName, { exact: true }) });
-      const selectAll = section.locator('label').filter({ hasText: 'Select All' }).getByRole('checkbox');
-      const items = section.locator('label').filter({ hasNotText: 'Select All' }).getByRole('checkbox');
-      await expect(selectAll).toBeChecked();
-      const itemCount = await items.count();
-      expect(itemCount).toBeGreaterThan(0);
-      await expect(items.and(page.locator('[aria-checked="true"]'))).toHaveCount(itemCount);
-
-      try {
-        await selectAll.click();
-        await expect(selectAll).not.toBeChecked();
-        await expect(items.and(page.locator('[aria-checked="false"]'))).toHaveCount(itemCount);
-        await dialog.locator('input[placeholder="My environment"]').fill(envName);
-        await dialog.getByRole('button', { name: 'Create', exact: true }).click();
-        await expect.poll(async () => {
-          const { body: envs } = await api.listEnvironments();
-          return envs.find((e: { name: string }) => e.name === envName)?.[field];
-        }).toEqual([]);
-
-        const envRow = dialog.locator('.rounded-lg').filter({ hasText: envName });
-        await envRow.getByRole('button', { name: 'Edit', exact: true }).click();
-        await expect(selectAll).not.toBeChecked();
-        await expect(items.and(page.locator('[aria-checked="false"]'))).toHaveCount(itemCount);
-
-        // Selecting a single item from the empty list keeps Select All off.
-        await items.first().click();
-        await expect(items.first()).toBeChecked();
-        if (itemCount > 1) await expect(selectAll).not.toBeChecked();
-        await items.first().click();
-        await expect(items.first()).not.toBeChecked();
-
-        await selectAll.click();
-        await expect(selectAll).toBeChecked();
-        await expect(items.and(page.locator('[aria-checked="true"]'))).toHaveCount(itemCount);
-        await dialog.getByRole('button', { name: 'Update', exact: true }).click();
-        await expect.poll(async () => {
-          const { body: envs } = await api.listEnvironments();
-          return envs.find((e: { name: string }) => e.name === envName)?.[field];
-        }).toBeNull();
-        await envRow.getByRole('button', { name: 'Edit', exact: true }).click();
-        await expect(selectAll).toBeChecked();
-        await expect(items.and(page.locator('[aria-checked="true"]'))).toHaveCount(itemCount);
-      } finally {
-        const { body: envs } = await api.listEnvironments();
-        const created = envs.find((e: { name: string }) => e.name === envName);
-        if (created) await api.deleteEnvironment(created.id);
-      }
-    });
-  }
-
-  test('editor has Environment Variables section', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-    // Environment Variables fieldset legend
-    await expect(dialog.getByText('Environment Variables')).toBeVisible({ timeout: 10_000 });
-
-    // Custom env vars textarea should be present with KEY=VALUE placeholder
-    const envTextarea = dialog.locator('textarea[placeholder*="MY_VAR"]');
-    await expect(envTextarea).toBeVisible();
-  });
-
-  test('editor has Setup Script textarea', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-    // Setup Script label
-    await expect(dialog.getByText('Setup Script', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Textarea with bash placeholder
-    const scriptTextarea = dialog.locator('textarea[placeholder*="#!/bin/bash"]');
-    await expect(scriptTextarea).toBeVisible();
-  });
-
-  test('clicking Cancel in editor returns to list view', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-
-    // Open editor
-    await dialog.getByRole('button', { name: 'New', exact: true }).click();
-    await expect(dialog.getByText('Expose APIs', { exact: true })).toBeVisible({ timeout: 10_000 });
-
-    // Click Cancel
-    await dialog.locator('button:has-text("Cancel")').click();
-
-    // Should return to list view: "New" button visible again, editor sections gone
-    await expect(dialog.locator('button:has-text("New")').first()).toBeVisible({ timeout: 10_000 });
-    await expect(dialog.getByText('Expose APIs', { exact: true })).toBeHidden();
-  });
-
-  test('View on built-in environment shows read-only form without Create/Update buttons', async ({ page }) => {
-    await goToDashboard(page);
-    await openEnvironmentsModal(page);
-    const dialog = page.locator('[role="dialog"]');
-
-    // Click "View" on the Default built-in environment
-    const defaultRow = dialog.locator('.rounded-lg').filter({ hasText: 'Default' }).filter({ hasText: 'Built-in' });
-    await expect(defaultRow).toBeVisible({ timeout: 10_000 });
-    await defaultRow.locator('button:has-text("View")').click();
-
-    // Editor should be visible with the environment name
-    const nameInput = dialog.locator('input[placeholder="My environment"]');
-    await expect(nameInput).toBeVisible({ timeout: 10_000 });
-
-    // Name input should be disabled (read-only mode)
-    await expect(nameInput).toBeDisabled();
-
-    // Create and Update buttons should NOT be visible in read-only mode
-    await expect(dialog.locator('button:has-text("Create")')).toBeHidden();
-    await expect(dialog.locator('button:has-text("Update")')).toBeHidden();
-
-    // Close button should be visible instead of Cancel (use .last() to skip dialog header close button)
-    await expect(dialog.locator('button').filter({ hasText: /^Close$/ }).last()).toBeVisible();
-  });
-
-  test.describe('Advanced', () => {
-    test('can create environment via form', async ({ page, request }) => {
-      const api = new ApiClient(request);
-      await goToDashboard(page);
-      await openEnvironmentsModal(page);
-      const dialog = page.locator('[role="dialog"]');
-      await dialog.getByRole('button', { name: 'New', exact: true }).click();
-
-      // Fill in the name
-      const nameInput = dialog.locator('input').first();
-      const envName = `UIEnvAdv-${Date.now()}`;
-      await nameInput.fill(envName);
-
-      // Save the environment
-      const saveButton = dialog.locator('button:has-text("Save"), button:has-text("Create")').first();
-      try {
-        if (await saveButton.isVisible()) {
-          await saveButton.click();
-
-          // Verify it appears in the list via API
-          const { body: envs } = await api.listEnvironments();
-          const found = envs.find((e: { name: string }) => e.name === envName);
-          expect(found).toBeTruthy();
-        }
-      } finally {
-        // Clean up only this environment
-        const { body: envs } = await api.listEnvironments();
-        const created = envs.find((e: { name: string }) => e.name === envName);
-        if (created) try { await api.deleteEnvironment(created.id); } catch { /* ignore */ }
-      }
-    });
-
-    test('custom environment shows Edit and Delete buttons', async ({ page, request }) => {
-      const api = new ApiClient(request);
-      const envName = `UIEnvEdit-${Date.now()}`;
-      const { body: created } = await api.createEnvironment({
-        name: envName,
-        cpuLimit: 0,
-        memoryLimit: '',
-        networkMode: 'full',
-        allowedDomains: [],
-        includePackageManagerDomains: false,
-        dockerEnabled: true,
-        envVars: '',
-        setupScript: '',
+  test('creates an environment with platform access, scripts and env vars', async ({ page, request }) => {
+    const envName = `UIEnvCreate-${Date.now()}`;
+    const dialog = await openNewEditor(page);
+    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(envName);
+    await pickCard(dialog, 'Platform Access', 'Self');
+    await dialog.getByRole('checkbox', { name: 'Enable Docker-in-Docker' }).click();
+    await dialog.getByRole('textbox', { name: 'Setup Script', exact: true }).fill('echo env-ui-setup');
+    await dialog.getByRole('textbox', { name: 'Init Script', exact: true }).fill('echo env-ui-init');
+    await dialog.getByRole('textbox', { name: 'Custom', exact: true }).fill('UI_ENV_VAR=42');
+    try {
+      await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+      await expect(envRow(dialog, envName)).toBeVisible({ timeout: 10_000 });
+      const env = await findEnv(request, envName);
+      expect(env).toMatchObject({
+        platformAccess: 'self',
+        dockerEnabled: false,
+        setupScript: 'echo env-ui-setup',
+        initScript: 'echo env-ui-init',
+        envVars: 'UI_ENV_VAR=42',
       });
 
-      try {
-        await goToDashboard(page);
-        await openEnvironmentsModal(page);
-        const dialog = page.locator('[role="dialog"]');
+      // Reopening shows the saved values.
+      await envRow(dialog, envName).getByRole('button', { name: 'Edit', exact: true }).click();
+      await expect(dialog.getByText(`Edit ${envName}`, { exact: true })).toBeVisible();
+      const platform = dialog.locator('fieldset').filter({ has: page.getByText('Platform Access', { exact: true }) });
+      await expect(platform.getByRole('radio', { name: /^Self/ })).toBeChecked();
+      await expect(dialog.getByRole('textbox', { name: 'Init Script', exact: true })).toHaveValue('echo env-ui-init');
+      await expect(dialog.getByRole('button', { name: 'Update', exact: true })).toBeVisible();
+    } finally {
+      await deleteEnvByName(request, envName);
+    }
+  });
 
-        // Find the row containing the environment name
-        const envRow = dialog.locator('.rounded-lg').filter({ hasText: envName });
-        await expect(envRow).toBeVisible({ timeout: 10_000 });
+  test('editing an environment updates it; an invalid value shows an error', async ({ page, request }) => {
+    const api = new ApiClient(request);
+    const envName = `UIEnvEdit-${Date.now()}`;
+    const { body: created } = await api.createEnvironment({ name: envName, dockerEnabled: false, memoryLimit: '1g' });
+    try {
+      const dialog = await openEnvironments(page);
+      await envRow(dialog, envName).getByRole('button', { name: 'Edit', exact: true }).click();
+      const memory = dialog.getByLabel('Memory', { exact: true });
+      await expect(memory).toHaveValue('1g');
 
-        // Custom environments have Edit and Delete buttons
-        await expect(envRow.locator('button:has-text("Edit")')).toBeVisible();
-        await expect(envRow.locator('button:has-text("Delete")')).toBeVisible();
-      } finally {
-        try { await api.deleteEnvironment(created.id); } catch { /* ignore */ }
-      }
-    });
+      await memory.fill('lots');
+      await dialog.getByRole('button', { name: 'Update', exact: true }).click();
+      await expect(dialog.getByTestId('environment-error')).toContainText('memoryLimit');
+      await expect(dialog.getByRole('button', { name: 'Update', exact: true })).toBeVisible();
 
-    test('can edit existing environment', async ({ page, request }) => {
-      const api = new ApiClient(request);
-      const envName = `UIEnvEditable-${Date.now()}`;
-      const { body: created } = await api.createEnvironment({
-        name: envName,
-        cpuLimit: 2,
-        memoryLimit: '1g',
-        networkMode: 'full',
-        allowedDomains: [],
-        includePackageManagerDomains: false,
-        dockerEnabled: true,
-        envVars: '',
-        setupScript: '',
-      });
+      await memory.fill('3g');
+      await dialog.getByRole('button', { name: 'Update', exact: true }).click();
+      await expect(envRow(dialog, envName)).toContainText('3g RAM', { timeout: 10_000 });
+      expect((await api.getEnvironment(created.id)).body.memoryLimit).toBe('3g');
+    } finally {
+      await api.deleteEnvironment(created.id).catch(() => {});
+    }
+  });
 
-      try {
-        await goToDashboard(page);
-        await openEnvironmentsModal(page);
-        const dialog = page.locator('[role="dialog"]');
+  test('deleting an environment asks for confirmation', async ({ page, request }) => {
+    const api = new ApiClient(request);
+    const envName = `UIEnvDelete-${Date.now()}`;
+    const { body: created } = await api.createEnvironment({ name: envName, dockerEnabled: false });
+    try {
+      const dialog = await openEnvironments(page);
+      const row = envRow(dialog, envName);
+      const confirm = page.getByTestId('confirm-dialog');
 
-        // Find the row and click "Edit" button
-        const envRow = dialog.locator('.rounded-lg').filter({ hasText: envName });
-        await expect(envRow).toBeVisible({ timeout: 10_000 });
-        await envRow.locator('button:has-text("Edit")').click();
+      await row.getByRole('button', { name: 'Delete', exact: true }).click();
+      await expect(confirm).toContainText(`Delete environment “${envName}”?`);
+      await expect(confirm).toContainText('No worker uses it.');
+      await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(row).toBeVisible();
 
-        // Should now show the edit form with the name input
-        await expect(dialog.locator('input[placeholder="My environment"]')).toBeVisible({ timeout: 10_000 });
-      } finally {
-        try { await api.deleteEnvironment(created.id); } catch { /* ignore */ }
-      }
-    });
+      await row.getByRole('button', { name: 'Delete', exact: true }).click();
+      await confirm.getByRole('button', { name: 'Delete', exact: true }).click();
+      await expect(row).toHaveCount(0, { timeout: 10_000 });
+      expect((await api.getEnvironment(created.id)).status).toBe(404);
+    } finally {
+      await api.deleteEnvironment(created.id).catch(() => {});
+    }
+  });
 
-    test('git providers are all enabled by default and can be deselected individually', async ({ page, request }) => {
-      const api = new ApiClient(request);
-      const envName = `UIEnvGit-${Date.now()}`;
-      await goToDashboard(page);
-      await openEnvironmentsModal(page);
-      const dialog = page.locator('[role="dialog"]');
-      await dialog.getByRole('button', { name: 'New', exact: true }).click();
+  test('git providers are all enabled by default and can be deselected individually', async ({ page, request }) => {
+    const envName = `UIEnvGit-${Date.now()}`;
+    const dialog = await openNewEditor(page);
+    const section = dialog.locator('fieldset').filter({ has: page.getByText('Git Providers', { exact: true }) });
+    await expect(section).toBeVisible();
+    const providerBox = (host: string) => section.getByRole('checkbox', { name: new RegExp(host.replace(/\./g, '\\.')) });
+    const selectAll = section.getByRole('checkbox', { name: 'Select All' });
+    await expect(selectAll).toHaveAttribute('aria-checked', 'true');
+    await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'true');
+    await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'true');
 
-      const section = dialog.locator('fieldset').filter({ has: page.getByText('Git Providers', { exact: true }) });
-      await expect(section).toBeVisible({ timeout: 10_000 });
-      const providerBox = (url: string) => section.locator('label').filter({ hasText: url }).getByRole('checkbox');
-      const selectAll = section.locator('label').filter({ hasText: 'Select All' }).getByRole('checkbox');
-      await expect(selectAll).toHaveAttribute('aria-checked', 'true');
+    await providerBox('github.com').click();
+    await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'false');
+    await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'true');
+    await expect(selectAll).toHaveAttribute('aria-checked', 'false');
+
+    await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(envName);
+    try {
+      await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+      await expect.poll(async () => (await findEnv(request, envName))?.enabledGitProviderIds)
+        .toEqual(expect.arrayContaining(['gitlab']));
+      expect((await findEnv(request, envName)).enabledGitProviderIds).not.toContain('github');
+
+      // Re-opening shows the saved selection; unchecking Select All deselects every provider.
+      await envRow(dialog, envName).getByRole('button', { name: 'Edit', exact: true }).click();
+      await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'false', { timeout: 10_000 });
+      await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'true');
+      await selectAll.click();
       await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'true');
-      await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'true');
-
-      // Deselecting one provider leaves the others enabled.
-      await providerBox('github.com').click();
+      await selectAll.click();
       await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'false');
-      await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'true');
-      await expect(selectAll).toHaveAttribute('aria-checked', 'false');
+      await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'false');
+      await dialog.getByRole('button', { name: 'Update', exact: true }).click();
+      await expect.poll(async () => (await findEnv(request, envName))?.enabledGitProviderIds).toEqual([]);
+    } finally {
+      await deleteEnvByName(request, envName);
+    }
+  });
+});
 
-      await dialog.locator('input[placeholder="My environment"]').fill(envName);
-      try {
-        await dialog.locator('button:has-text("Create")').click();
-        await expect.poll(async () => {
-          const { body: envs } = await api.listEnvironments();
-          return envs.find((e: { name: string }) => e.name === envName)?.enabledGitProviderIds;
-        }).toEqual(expect.arrayContaining(['gitlab']));
-        const { body: envs } = await api.listEnvironments();
-        expect(envs.find((e: { name: string }) => e.name === envName).enabledGitProviderIds).not.toContain('github');
+// Editing the default environment affects every worker created meanwhile, so
+// these tests only touch an inert env var and restore the original value.
+test.describe.serial('Environments modal — default environment (admin)', () => {
+  const MARKER = `AGENTOR_UI_DEFAULT_ENV_TEST=${Date.now()}`;
+  let defaultId: string;
+  let originalEnvVars: string;
 
-        // Re-opening shows the saved selection; unchecking Select All deselects every provider.
-        const envRow = dialog.locator('.rounded-lg').filter({ hasText: envName });
-        await envRow.locator('button:has-text("Edit")').click();
-        await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'false', { timeout: 10_000 });
-        await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'true');
-        await selectAll.click();
-        await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'true');
-        await selectAll.click();
-        await expect(providerBox('github.com')).toHaveAttribute('aria-checked', 'false');
-        await expect(providerBox('gitlab.com')).toHaveAttribute('aria-checked', 'false');
-        await dialog.locator('button:has-text("Update")').click();
-        await expect.poll(async () => {
-          const { body: list } = await api.listEnvironments();
-          return list.find((e: { name: string }) => e.name === envName)?.enabledGitProviderIds;
-        }).toEqual([]);
-      } finally {
-        const { body: envs } = await api.listEnvironments();
-        const created = envs.find((e: { name: string }) => e.name === envName);
-        if (created) try { await api.deleteEnvironment(created.id); } catch { /* ignore */ }
-      }
-    });
+  test.beforeAll(async ({ request }) => {
+    const { body } = await new ApiClient(request).listEnvironments();
+    const env = body.find((e: { builtIn?: boolean }) => e.builtIn);
+    defaultId = env.id;
+    originalEnvVars = env.envVars ?? '';
+  });
 
-    test('network mode dropdown has expected options', async ({ page }) => {
-      await goToDashboard(page);
-      await openEnvironmentsModal(page);
-      const dialog = page.locator('[role="dialog"]');
-      await dialog.getByRole('button', { name: 'New', exact: true }).click();
+  test.afterAll(async ({ request }) => {
+    const api = new ApiClient(request);
+    const { body } = await api.getEnvironment(defaultId);
+    if (typeof body.envVars === 'string' && body.envVars.includes(MARKER)) {
+      await api.updateEnvironment(defaultId, { envVars: originalEnvVars });
+    }
+  });
 
-      // Look for network mode selector
-      const networkSelect = dialog.locator('select, [role="listbox"]').first();
-      if (await networkSelect.count() > 0) {
-        await networkSelect.click();
-        // Check for expected options
-        const options = page.locator('option, [role="option"]');
-        const count = await options.count();
-        expect(count).toBeGreaterThanOrEqual(3); // at least full, block, custom
-      }
-    });
+  test('an admin edits the default environment and resets it to defaults', async ({ page, request }) => {
+    const api = new ApiClient(request);
+    await goToDashboard(page);
+    const dialog = await openEnvironments(page);
+    await defaultRow(dialog).getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(dialog.getByText(/exposed APIs apply at once, scripts on the workers' next start/)).toBeVisible();
+    await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toBeEnabled();
+
+    const custom = dialog.getByRole('textbox', { name: 'Custom', exact: true });
+    await custom.fill(originalEnvVars ? `${originalEnvVars}\n${MARKER}` : MARKER);
+    await dialog.getByRole('button', { name: 'Update', exact: true }).click();
+    await expect(dialog.getByTestId('environment-row').first()).toBeVisible({ timeout: 10_000 });
+    await expect.poll(async () => (await api.getEnvironment(defaultId)).body.envVars).toContain(MARKER);
+
+    // Reset to defaults asks first, then restores the shipped values.
+    await defaultRow(dialog).getByRole('button', { name: 'Edit', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Reset to defaults' }).click();
+    const confirm = page.getByTestId('confirm-dialog');
+    await expect(confirm).toContainText('Reset the default environment?');
+    await confirm.getByRole('button', { name: 'Reset', exact: true }).click();
+    await expect.poll(async () => (await api.getEnvironment(defaultId)).body.envVars).not.toContain(MARKER);
+    await expect(custom).not.toHaveValue(new RegExp(MARKER), { timeout: 10_000 });
+    const { body: env } = await api.getEnvironment(defaultId);
+    expect(env.id).toBe(defaultId);
+    expect(env.builtIn).toBe(true);
+  });
+});
+
+test.describe('Environments modal — regular user', () => {
+  let user: CreatedUser;
+  test.use({ storageState: { cookies: [], origins: [] } });
+
+  test.beforeEach(async () => {
+    user = await createTestUser('Env Viewer');
+  });
+  test.afterEach(async () => {
+    if (user) await deleteTestUser(user.id);
+  });
+
+  test('the default environment is view-only', async ({ page, context }) => {
+    await signInBrowserAsUser(context, user.email, user.password);
+    await page.goto('/');
+    await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+    const dialog = await openEnvironments(page);
+    const row = defaultRow(dialog);
+    await expect(row.getByRole('button', { name: 'View', exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(row.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0);
+    await expect(row.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
+
+    await row.getByRole('button', { name: 'View', exact: true }).click();
+    await expect(dialog.getByText(/Only admins can change it/)).toBeVisible();
+    await expect(dialog.getByRole('textbox', { name: 'Name', exact: true })).toBeDisabled();
+    await expect(dialog.getByRole('button', { name: 'Update', exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Reset to defaults' })).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(dialog.getByTestId('environment-row').first()).toBeVisible({ timeout: 10_000 });
   });
 });

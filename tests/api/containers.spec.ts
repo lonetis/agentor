@@ -1,10 +1,25 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
-import { createWorker, cleanupWorker } from '../helpers/worker-lifecycle';
+import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
 
 test.describe('Containers API', () => {
   // Track containers created during tests for cleanup
   const createdContainerIds: string[] = [];
+
+  // Most tests only need *a* running worker: put them in a lightweight
+  // environment (no Docker-in-Docker → not privileged, no -docker volume).
+  let lightEnvId: string | undefined;
+  const newWorker = (request: APIRequestContext, overrides: Record<string, unknown> = {}) =>
+    createWorker(request, { environmentId: lightEnvId, ...overrides });
+
+  test.beforeAll(async ({ request }) => {
+    lightEnvId = (await createTestEnvironment(request)).id;
+  });
+
+  test.afterAll(async ({ request }) => {
+    for (const id of createdContainerIds) await cleanupWorker(request, id);
+    await cleanupEnvironment(request, lightEnvId);
+  });
 
   test.afterEach(async ({ request }) => {
     for (const id of createdContainerIds) {
@@ -22,7 +37,7 @@ test.describe('Containers API', () => {
     });
 
     test('container entries have required fields', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -71,14 +86,14 @@ test.describe('Containers API', () => {
 
   test.describe('POST /api/containers', () => {
     test('creates a container and returns 201', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
       expect(container.id).toBeTruthy();
       expect(container.status).toBe('running');
     });
 
     test('creates a container with a display name', async ({ request }) => {
-      const container = await createWorker(request, { displayName: 'Test Worker' });
+      const container = await newWorker(request, { displayName: 'Test Worker' });
       createdContainerIds.push(container.id);
       expect(container.displayName).toBe('Test Worker');
       // `id` is always a server-minted UUID v4 regardless of the label.
@@ -86,6 +101,7 @@ test.describe('Containers API', () => {
     });
 
     test('creates a container with dockerEnabled', async ({ request }) => {
+      // The default environment runs Docker-in-Docker.
       const container = await createWorker(request, { dockerEnabled: true });
       createdContainerIds.push(container.id);
       expect(container.id).toBeTruthy();
@@ -106,7 +122,7 @@ test.describe('Containers API', () => {
     });
 
     test('accepts mounts as object array', async ({ request }) => {
-      const container = await createWorker(request, {
+      const container = await newWorker(request, {
         mounts: [{ source: '/tmp/test-agentor', target: '/mnt/test', readOnly: true }],
       });
       createdContainerIds.push(container.id);
@@ -160,7 +176,7 @@ test.describe('Containers API', () => {
     });
 
     test('accepts repos as object array', async ({ request }) => {
-      const container = await createWorker(request, {
+      const container = await newWorker(request, {
         repos: [{ provider: 'github', url: 'https://github.com/octocat/Hello-World' }],
       });
       createdContainerIds.push(container.id);
@@ -168,7 +184,7 @@ test.describe('Containers API', () => {
     });
 
     test('accepts initScript', async ({ request }) => {
-      const container = await createWorker(request, { initScript: '#!/bin/bash\necho "hello"' });
+      const container = await newWorker(request, { initScript: '#!/bin/bash\necho "hello"' });
       createdContainerIds.push(container.id);
       expect(container.id).toBeTruthy();
     });
@@ -178,11 +194,11 @@ test.describe('Containers API', () => {
       // Create an environment first
       const { body: env } = await api.createEnvironment({ name: `ContainerEnvTest-${Date.now()}` });
       try {
-        const container = await createWorker(request, { environmentId: env.id });
+        const container = await newWorker(request, { environmentId: env.id });
         createdContainerIds.push(container.id);
         expect(container.id).toBeTruthy();
       } finally {
-        await api.deleteEnvironment(env.id);
+        await api.deleteEnvironment(env.id, true);
       }
     });
 
@@ -213,7 +229,7 @@ test.describe('Containers API', () => {
 
     test('rename updates displayName and leaves id unchanged', async ({ request }) => {
       const api = new ApiClient(request);
-      const worker = await createWorker(request, { displayName: 'before-rename' });
+      const worker = await newWorker(request, { displayName: 'before-rename' });
       renameContainerIds.push(worker.id);
 
       const originalId = worker.id;
@@ -228,7 +244,7 @@ test.describe('Containers API', () => {
 
     test('rename persists in the container list', async ({ request }) => {
       const api = new ApiClient(request);
-      const worker = await createWorker(request, { displayName: 'list-before' });
+      const worker = await newWorker(request, { displayName: 'list-before' });
       renameContainerIds.push(worker.id);
 
       const newLabel = `list-after-${Date.now()}`;
@@ -243,7 +259,7 @@ test.describe('Containers API', () => {
 
     test('rename does not change id or containerName', async ({ request }) => {
       const api = new ApiClient(request);
-      const worker = await createWorker(request, { displayName: 'identity-before' });
+      const worker = await newWorker(request, { displayName: 'identity-before' });
       renameContainerIds.push(worker.id);
 
       const { status, body } = await api.renameContainer(worker.id, `identity-after-${Date.now()}`);
@@ -254,7 +270,7 @@ test.describe('Containers API', () => {
 
     test('rejects empty/whitespace displayName with 400', async ({ request }) => {
       const api = new ApiClient(request);
-      const worker = await createWorker(request, { displayName: 'keep-me' });
+      const worker = await newWorker(request, { displayName: 'keep-me' });
       renameContainerIds.push(worker.id);
 
       const empty = await api.renameContainer(worker.id, '');
@@ -266,7 +282,7 @@ test.describe('Containers API', () => {
 
     test('rejects displayName longer than 100 chars with 400', async ({ request }) => {
       const api = new ApiClient(request);
-      const worker = await createWorker(request, { displayName: 'keep-me-too' });
+      const worker = await newWorker(request, { displayName: 'keep-me-too' });
       renameContainerIds.push(worker.id);
 
       const tooLong = 'x'.repeat(101);
@@ -283,7 +299,7 @@ test.describe('Containers API', () => {
 
   test.describe('POST /api/containers/:id/stop', () => {
     test('stops a running container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -306,7 +322,7 @@ test.describe('Containers API', () => {
 
   test.describe('POST /api/containers/:id/restart', () => {
     test('restarts a stopped container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -327,7 +343,7 @@ test.describe('Containers API', () => {
 
   test.describe('DELETE /api/containers/:id', () => {
     test('removes a container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       // Don't add to cleanup list since we're explicitly removing
 
       const api = new ApiClient(request);
@@ -355,7 +371,7 @@ test.describe('Containers API', () => {
 
   test.describe('POST /api/containers/:id/archive', () => {
     test('archives a container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
 
       const api = new ApiClient(request);
       const { status, body } = await api.archiveContainer(container.id);
@@ -385,7 +401,7 @@ test.describe('Containers API', () => {
 
   test.describe('GET /api/containers/:id/logs', () => {
     test('returns container logs', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -395,7 +411,7 @@ test.describe('Containers API', () => {
     });
 
     test('respects tail parameter', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -411,7 +427,7 @@ test.describe('Containers API', () => {
     });
 
     test('logs on stopped container still returns logs', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -424,7 +440,7 @@ test.describe('Containers API', () => {
     });
 
     test('logs response contains non-empty string for running container', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -444,7 +460,7 @@ test.describe('Containers API', () => {
 
   test.describe('GET /api/containers/:id/logs (edge cases)', () => {
     test('non-numeric tail parameter defaults gracefully', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -459,19 +475,20 @@ test.describe('Containers API', () => {
   });
 
   test.describe('State transitions', () => {
-    test('stopping already-stopped container returns error', async ({ request }) => {
-      const container = await createWorker(request);
+    test('stopping an already-stopped container succeeds (stop is idempotent)', async ({ request }) => {
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
       await api.stopContainer(container.id);
-      // Stop again — Docker rejects stopping an already-stopped container
+      // Docker answers 304 "already stopped" — the worker IS stopped, which is
+      // what the caller asked for (it used to surface as a 500).
       const { status } = await api.stopContainer(container.id);
-      expect(status).toBeGreaterThanOrEqual(400);
+      expect(status).toBe(200);
     });
 
     test('restarting a running container succeeds', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -481,7 +498,7 @@ test.describe('Containers API', () => {
     });
 
     test('archiving a stopped container succeeds', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
       await api.stopContainer(container.id);
       await new Promise(r => setTimeout(r, 1000));
@@ -497,7 +514,7 @@ test.describe('Containers API', () => {
   test.describe('Response completeness', () => {
     test('displayName persists in container list', async ({ request }) => {
       const name = `Persist-${Date.now()}`;
-      const container = await createWorker(request, { displayName: name });
+      const container = await newWorker(request, { displayName: name });
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -510,7 +527,7 @@ test.describe('Containers API', () => {
     });
 
     test('container list excludes archived containers', async ({ request }) => {
-      const container = await createWorker(request);
+      const container = await newWorker(request);
       const api = new ApiClient(request);
       await api.archiveContainer(container.id);
 
@@ -522,7 +539,7 @@ test.describe('Containers API', () => {
     });
 
     test('create with initScript sets custom startup', async ({ request }) => {
-      const container = await createWorker(request, {
+      const container = await newWorker(request, {
         displayName: `Init-${Date.now()}`,
         initScript: '#!/bin/bash\necho hello',
       });
@@ -533,7 +550,7 @@ test.describe('Containers API', () => {
     });
 
     test('create response includes expected fields', async ({ request }) => {
-      const container = await createWorker(request, { displayName: 'FieldsCheck' });
+      const container = await newWorker(request, { displayName: 'FieldsCheck' });
       createdContainerIds.push(container.id);
 
       expect(typeof container.id).toBe('string');
@@ -541,12 +558,54 @@ test.describe('Containers API', () => {
       expect(container.status).toBe('running');
       expect(container.displayName).toBe('FieldsCheck');
       expect(typeof container.imageName).toBe('string');
+      expect(typeof container.sortOrder).toBe('number');
+      expect(container.pendingRebuild).toBeFalsy();
     });
+
+    test('stores the worker setup script, init script and SSH keys', async ({ request }) => {
+      const api = new ApiClient(request);
+      const { status: keyStatus, body: key } = await api.createAccountSshKey({ name: `create-key-${Date.now()}` });
+      expect(keyStatus).toBe(201);
+      try {
+        const setupScript = 'sudo apt-get install -y jq';
+        const initScript = 'claude --dangerously-skip-permissions';
+        const container = await newWorker(request, {
+          setupScript, initScript, sshKeyIds: [key.id], gitSigningKeyId: key.id,
+        });
+        createdContainerIds.push(container.id);
+        expect(container).toMatchObject({ setupScript, initScript, sshKeyIds: [key.id], gitSigningKeyId: key.id });
+
+        const { body: list } = await api.listContainers();
+        const found = list.find((c: { id: string }) => c.id === container.id);
+        expect(found).toMatchObject({ setupScript, initScript, sshKeyIds: [key.id], gitSigningKeyId: key.id });
+      } finally {
+        // Deleting the key detaches it from the worker first.
+        await api.deleteAccountSshKey(key.id);
+      }
+    });
+
+    test('rejects invalid scripts and SSH key references (no container is created)', async ({ request }) => {
+      const api = new ApiClient(request);
+      const label = `bad-create-${Date.now()}`;
+      for (const data of [
+        { setupScript: 42 },
+        { initScript: 'x'.repeat(64 * 1024 + 1) },
+        { sshKeyIds: ['00000000-0000-4000-8000-000000000000'] },
+        { sshKeyIds: [], gitSigningKeyId: '00000000-0000-4000-8000-000000000000' },
+      ]) {
+        const { status, body } = await api.createContainer({ displayName: label, ...data });
+        if (status === 201) createdContainerIds.push(body.id);
+        expect(status, JSON.stringify(Object.keys(data))).toBe(400);
+      }
+      const { body: after } = await api.listContainers();
+      expect(after.filter((c: { displayName: string }) => c.displayName === label)).toHaveLength(0);
+    });
+    // Ordering (sortOrder, PUT /api/containers/order): worker-order.spec.ts.
   });
 
   test.describe('Snapshotted environment fields', () => {
     test('container list includes mounts when created with mounts', async ({ request }) => {
-      const container = await createWorker(request, {
+      const container = await newWorker(request, {
         mounts: [{ source: '/tmp/test-agentor-mounts', target: '/mnt/test', readOnly: true }],
       });
       createdContainerIds.push(container.id);
@@ -564,7 +623,7 @@ test.describe('Containers API', () => {
 
     test('container list includes initScript when created with initScript', async ({ request }) => {
       const script = '#!/bin/bash\necho "snapshot-test"';
-      const container = await createWorker(request, { initScript: script });
+      const container = await newWorker(request, { initScript: script });
       createdContainerIds.push(container.id);
 
       const api = new ApiClient(request);
@@ -574,13 +633,16 @@ test.describe('Containers API', () => {
       expect(found.initScript).toBe(script);
     });
 
-    // Environment config (CPU/memory/network/docker/setup/env vars/exposed APIs/
-    // capabilities/instructions) and git identity are NOT copied onto the worker —
-    // the worker stores only the `environmentId` FK and resolves the rest live.
+    // Environment config (CPU/memory/network/docker/env vars/exposed APIs/
+    // platform access/git providers) and git identity are NOT copied onto the
+    // worker — the worker stores only the `environmentId` FK and resolves the
+    // rest live. (The worker's own setupScript / initScript are separate fields;
+    // the environment's scripts never land on them.)
     const ENV_CONFIG_KEYS = [
       'environmentName', 'cpuLimit', 'memoryLimit', 'networkMode', 'dockerEnabled',
-      'allowedDomains', 'includePackageManagerDomains', 'setupScript', 'envVars',
-      'exposeApis', 'capabilityNames', 'instructionNames', 'gitName', 'gitEmail',
+      'allowedDomains', 'includePackageManagerDomains', 'envVars', 'exposeApis',
+      'platformAccess', 'enabledGitProviderIds', 'capabilityNames', 'instructionNames',
+      'gitName', 'gitEmail',
     ];
 
     test('container references environment by id only — no snapshotted env config', async ({ request }) => {
@@ -593,6 +655,8 @@ test.describe('Containers API', () => {
         allowedDomains: ['example.com', 'api.example.com'],
         includePackageManagerDomains: true,
         setupScript: '#!/bin/bash\napt-get update',
+        initScript: 'echo env-init',
+        platformAccess: 'self',
         envVars: 'MY_VAR=hello\nANOTHER=world',
         exposeApis: { portMappings: false, domainMappings: true, usage: false },
         dockerEnabled: false,
@@ -602,13 +666,15 @@ test.describe('Containers API', () => {
       expect(envStatus).toBe(201);
 
       try {
-        const container = await createWorker(request, { environmentId: env.id });
+        const container = await newWorker(request, { environmentId: env.id });
         createdContainerIds.push(container.id);
 
         // Create response references the env by id only — none of the env config
         // (nor git identity) is present on the worker.
         expect(container.environmentId).toBe(env.id);
         for (const k of ENV_CONFIG_KEYS) expect(container[k]).toBeUndefined();
+        expect(container.setupScript ?? '').toBe('');
+        expect(container.initScript ?? '').toBe('');
 
         // The list view is likewise normalized.
         const { body: containers } = await api.listContainers();
@@ -617,7 +683,7 @@ test.describe('Containers API', () => {
         expect(found.environmentId).toBe(env.id);
         for (const k of ENV_CONFIG_KEYS) expect(found[k]).toBeUndefined();
       } finally {
-        await api.deleteEnvironment(env.id);
+        await api.deleteEnvironment(env.id, true);
       }
     });
 
