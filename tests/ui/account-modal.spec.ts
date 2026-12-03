@@ -88,7 +88,36 @@ test.describe('Account modal', () => {
     await page.getByRole('button', { name: 'Sign out' }).click();
     await page.waitForURL((url) => url.pathname === '/login', { timeout: 10_000 });
 
-    await page.fill('input[type="email"]', newEmail);
+    await page.fill('input[name="identifier"]', newEmail);
+    await page.fill('input[type="password"]', user.password);
+    await page.click('button[type="submit"]');
+    await page.waitForURL((url) => url.pathname === '/' || url.pathname === '', { timeout: 15_000 });
+    await expect(page.locator('h1:has-text("Agentor")')).toBeVisible();
+  });
+
+  test('changes the username; the new username signs in', async ({ page, context }) => {
+    await signInBrowserAsUser(context, user.email, user.password);
+    await page.goto('/');
+    await page.waitForSelector('h1:has-text("Agentor")', { timeout: 15_000 });
+    await page.getByRole('button', { name: 'Account settings' }).click();
+
+    const field = page.getByTestId('account-username');
+    await expect(field).toHaveValue(/^pk-\d+$/);
+    // Invalid names are refused before anything is sent.
+    await field.fill('9 lives');
+    await page.getByRole('button', { name: 'Save profile' }).click();
+    await expect(page.getByRole('dialog', { name: 'Account settings' }).getByRole('alert')).toContainText('Username must start with a letter');
+
+    const next = `handle-${Date.now().toString(36)}`;
+    await field.fill(next);
+    await page.getByRole('button', { name: 'Save profile' }).click();
+    await expect(page.getByText('Profile updated')).toBeVisible({ timeout: 10_000 });
+    expect((await (await page.request.get('/api/account/me')).json()).username).toBe(next);
+
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await page.waitForURL((url) => url.pathname === '/login', { timeout: 10_000 });
+    await page.fill('input[name="identifier"]', next);
     await page.fill('input[type="password"]', user.password);
     await page.click('button[type="submit"]');
     await page.waitForURL((url) => url.pathname === '/' || url.pathname === '', { timeout: 15_000 });
@@ -113,7 +142,7 @@ test.describe('Account modal', () => {
     await page.getByRole('button', { name: 'Sign out' }).click();
     await page.waitForURL((url) => url.pathname === '/login', { timeout: 10_000 });
 
-    await page.fill('input[type="email"]', user.email);
+    await page.fill('input[name="identifier"]', user.email);
     await page.fill('input[type="password"]', newPassword);
     await page.click('button[type="submit"]');
     await page.waitForURL((url) => url.pathname === '/' || url.pathname === '', { timeout: 15_000 });

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { normalizeUsername, suggestUsername, usernameProblem } from '~~/shared/username';
+
 definePageMeta({ layout: false, auth: false });
 useHead({ title: 'Setup — Agentor' });
 
@@ -8,6 +10,13 @@ const mode = ref<'password' | 'passkey'>('password');
 const passkeysEnabled = ref(false);
 const name = ref('');
 const email = ref('');
+/** Follows the email's local part until the user edits it. */
+const username = ref('');
+const usernameEdited = ref(false);
+watch(email, (value) => {
+  if (!usernameEdited.value) username.value = value.includes('@') ? suggestUsername(value) : '';
+});
+const usernameHint = computed(() => (username.value ? usernameProblem(normalizeUsername(username.value)) : null));
 const password = ref('');
 const confirmPassword = ref('');
 const error = ref('');
@@ -40,6 +49,10 @@ async function handleSubmit() {
     error.value = 'Name and email are required';
     return;
   }
+  if (usernameHint.value) {
+    error.value = usernameHint.value;
+    return;
+  }
 
   loading.value = true;
   try {
@@ -54,7 +67,7 @@ async function handleSubmit() {
       }
       await $fetch('/api/setup/create-admin', {
         method: 'POST',
-        body: { email: email.value, password: password.value, name: name.value },
+        body: { email: email.value, password: password.value, name: name.value, username: username.value || undefined },
       });
       await signIn(email.value, password.value);
       reload();
@@ -64,7 +77,7 @@ async function handleSubmit() {
     // Passkey path
     const tokenRes = await $fetch<{ token: string }>('/api/setup/create-admin-passkey-token', {
       method: 'POST',
-      body: { email: email.value, name: name.value },
+      body: { email: email.value, name: name.value, username: username.value || undefined },
     });
 
     const result: any = await client.passkey.addPasskey({
@@ -140,6 +153,25 @@ async function handleSubmit() {
               autocorrect="off"
               spellcheck="false"
               class="w-full"
+            />
+          </UFormField>
+
+          <UFormField
+            label="Username"
+            required
+            :hint="usernameHint ? undefined : 'Lower case; signs in and names your Rex account'"
+            :error="usernameHint ?? undefined"
+          >
+            <UInput
+              v-model="username"
+              placeholder="admin"
+              autocomplete="username"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+              data-testid="setup-username"
+              class="w-full"
+              @update:model-value="usernameEdited = true"
             />
           </UFormField>
 

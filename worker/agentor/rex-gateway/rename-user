@@ -1,0 +1,94 @@
+#!/bin/bash
+# rename-user <old username> <new username> — follow an Agentor username change.
+#
+# Run by the orchestrator as root (`docker exec agentor-rex
+# /opt/agentor/rex-gateway/rename-user alice alice2`) when a user's Agentor
+# username changed. The account keeps its uid, owner, home contents (incl. the
+# Rex server's saved Tailscale login) and settings; only its name and home
+# path change. Its Rex server and every process of the account are stopped
+# first (usermod refuses to rename an account in use); the orchestrator then
+# runs ensure-user for the new name, which starts the server again.
+#
+# A leftover registry entry or gateway account of the new name (another,
+# deleted user's) is wiped first, like ensure-user does.
+#
+# Prints {"ok":true,"username":"<new>","uid":N} — or {"ok":false,"error":…}
+# with exit 64 bad usage, 65 the new name belongs to an image account, 66 no
+# gateway account of the old name (nothing to rename: provision the new one),
+# 70 the rename failed, 75 lock timeout.
+set -uo pipefail
+
+# shellcheck source=lib.sh
+. /opt/agentor/rex-gateway/lib.sh
+
+[ "$(id -u)" = 0 ] || rexgw_fail 64 "rename-user must run as root"
+[ $# -eq 2 ] || rexgw_fail 64 "usage: rename-user <old username> <new username>"
+old=$1 new=$2
+rexgw_valid_username "$old" || rexgw_fail 64 "invalid username '$old'"
+rexgw_valid_username "$new" || rexgw_fail 64 "invalid username '$new'"
+[ "$old" != "$new" ] || rexgw_fail 64 "the old and the new username are the same"
+
+touch "$REXGW_LOCK" && chmod 0600 "$REXGW_LOCK"
+
+rename() {
+    rexgw_registry_init
+    local uid owner new_uid cur_uid cur_gid old_home new_home i
+    uid=$(rexgw_registry_uid "$old")
+    if [ -z "$uid" ] || ! getent passwd "$old" >/dev/null || [ "$(id -u "$old")" != "$uid" ]; then
+        exit 66
+    fi
+    owner=$(jq -r --arg u "$old" '.users[$u].owner // empty' "$REXGW_REGISTRY")
+
+    # Whatever holds the new name must go — unless it is an image account.
+    new_uid=$(rexgw_registry_uid "$new")
+    if [ -n "$new_uid" ]; then
+        rexgw_log "removing the leftover gateway account $new before renaming $old to it"
+        rexgw_delete_account "$new" "$new_uid" || exit 70
+        rexgw_registry_update 'del(.users[$u])' --arg u "$new" || exit 70
+    fi
+    if getent passwd "$new" >/dev/null; then
+        cur_uid=$(id -u "$new") cur_gid=$(id -g "$new")
+        if [ "$cur_gid" = "$REXGW_GID" ] && [ "$cur_uid" -ge "$REXGW_UID_MIN" ] && [ "$cur_uid" -le "$REXGW_UID_MAX" ]; then
+            rexgw_delete_account "$new" "$cur_uid" || exit 70
+        else
+            exit 65
+        fi
+    fi
+
+    # Stop everything of the account: usermod refuses while it runs processes.
+    rexgw_stop_server "$old"
+    pkill -TERM -U "$uid" 2>/dev/null
+    for ((i = 0; i < 25; i++)); do
+        pgrep -U "$uid" >/dev/null 2>&1 || break
+        [ "$i" -lt 10 ] || pkill -KILL -U "$uid" 2>/dev/null
+        sleep 0.2
+    done
+    if pgrep -U "$uid" >/dev/null 2>&1; then
+        rexgw_log "could not stop the processes of $old: $(pgrep -U "$uid" -l 2>/dev/null | head -5 | tr '\n' ' ')"
+        exit 70
+    fi
+
+    old_home=$(rexgw_home "$old")
+    new_home=$(rexgw_home "$new")
+    # The homes' parent is root-owned, so neither path can be a planted symlink.
+    if [ -e "$new_home" ]; then
+        rm -rf -- "$new_home" || exit 70
+    fi
+    usermod -l "$new" -d "$new_home" -m "$old" || exit 70
+    [ -d "$new_home" ] || install -d -m 0700 -o "$uid" -g "$REXGW_GID" "$new_home" || exit 70
+    rexgw_registry_update '.users[$n] = (.users[$o] + {updatedAt: $now}) | del(.users[$o])' \
+        --arg o "$old" --arg n "$new" --arg now "$(rexgw_now)" || exit 70
+    [ -z "$owner" ] || rexgw_registry_update '.users[$n].owner = $w' --arg n "$new" --arg w "$owner" || exit 70
+    printf '%s' "$uid"
+}
+
+result=$(rexgw_with_lock rename)
+case $? in
+    0) ;;
+    65) rexgw_fail 65 "username '$new' belongs to an existing system account" ;;
+    66) rexgw_fail 66 "there is no gateway account '$old'" ;;
+    75) rexgw_fail 75 "timed out waiting for the gateway lock" ;;
+    *) rexgw_fail 70 "could not rename the account '$old' to '$new'" ;;
+esac
+rexgw_log "renamed gateway account $old to $new"
+jq -nc --arg u "$new" --arg uid "$result" '{ok:true, username:$u, uid:($uid|tonumber)}'

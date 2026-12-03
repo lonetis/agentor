@@ -18,10 +18,12 @@ HostKey /var/lib/agentor-rex/ssh/ssh_host_rsa_key
 PidFile /run/agentor-rex-sshd.pid
 LogLevel INFO
 
-# Only gateway accounts, only with a key from ~/.ssh/authorized_keys
-# (written by ensure-user from the user's Agentor SSH public key).
+# Only gateway accounts whose user turned SSH access on (supplementary group
+# agentor-rex-ssh; an account reached over Tailscale only is not a member),
+# only with a key from ~/.ssh/authorized_keys (written by ensure-user from the
+# user's Agentor SSH public key).
 PermitRootLogin no
-AllowGroups agentor-rex
+AllowGroups agentor-rex-ssh
 AuthenticationMethods publickey
 PubkeyAuthentication yes
 AuthorizedKeysFile .ssh/authorized_keys

@@ -14,6 +14,7 @@ defineRouteMeta({
             properties: {
               email: { type: 'string' },
               name: { type: 'string' },
+              username: { type: 'string', description: 'Defaults to the email local part' },
             },
           },
         },
@@ -42,6 +43,7 @@ defineRouteMeta({
 
 import { hasAnyUsers, useAuth, isPasskeyEnabled } from '../../utils/auth';
 import { createSetupToken } from '../../utils/setup-token-store';
+import { requestedUsername } from '../../utils/username';
 
 export default defineEventHandler(async (event) => {
   useAuth(); // ensure auth tables exist
@@ -57,7 +59,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 409, statusMessage: 'Setup already completed' });
   }
 
-  const body = await readBody<{ email?: string; name?: string }>(event);
+  const body = await readBody<{ email?: string; name?: string; username?: unknown }>(event);
   const email = (body?.email || '').trim().toLowerCase();
   const name = (body?.name || '').trim();
 
@@ -67,10 +69,15 @@ export default defineEventHandler(async (event) => {
   if (!name) {
     throw createError({ statusCode: 400, statusMessage: 'Name required' });
   }
+  const handle = requestedUsername(body?.username, email);
+  if ('problem' in handle) {
+    throw createError({ statusCode: 400, statusMessage: handle.problem });
+  }
 
   const token = createSetupToken({
     email,
     name,
+    username: handle.username,
     role: 'admin',
     initialAdmin: true,
   });

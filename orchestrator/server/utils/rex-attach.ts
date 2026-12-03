@@ -17,7 +17,11 @@ import { listWorkerWindows } from './rex-gateway';
  *
  * Protocol (spec §5.4): binary frames in = raw terminal input; text frames in =
  * JSON control, `{"type":"resize","cols":N,"rows":N}` (duplicates are fine);
- * binary frames out = terminal output. Close codes:
+ * binary frames out = terminal output. The query may carry the tab's size
+ * (`cols`, `rows` — the exec starts with it) and `history=1` (the tab is new:
+ * in the native terminal mode its scrollback is filled with the window's tmux
+ * history first). The user's terminal mode (Account → Rex) decides how tmux
+ * draws (see `DockerService.execAttachTmuxWindowPinned`). Close codes:
  *   4400 bad URL, 4401 bad / revoked token, 4403 not from the gateway, not the
  *   user's worker or the user is banned (the client shows the reason and
  *   retries slowly), 4404 worker not running or window gone (the client then
@@ -42,6 +46,7 @@ const MAX_TERMINAL_DIMENSION = 2000;
 
 interface AttachContext {
   closed: boolean;
+  userId?: string;
   workerId?: string;
   windowId?: string;
   stream?: Duplex;
@@ -51,6 +56,19 @@ interface AttachContext {
 }
 
 const contexts = new Map<string, AttachContext>();
+/** Open attach sockets per user (to reconnect them after a terminal mode change). */
+const userPeers = new Map<string, Set<Peer>>();
+
+/** Close every open worker tab connection of `userId` with 1012 (service
+ * restart): the attach client reconnects at once and gets the user's current
+ * terminal mode. */
+export function closeRexAttaches(userId: string): void {
+  for (const peer of [...(userPeers.get(userId) ?? [])]) {
+    const ctx = contexts.get(getPeerId(peer));
+    if (ctx) cleanup(peer, ctx);
+    closePeer(peer, 1012, 'Terminal mode changed - reconnecting');
+  }
+}
 
 function contextFor(peer: Peer): AttachContext {
   const id = getPeerId(peer);
@@ -62,8 +80,14 @@ function contextFor(peer: Peer): AttachContext {
   return ctx;
 }
 
-/** `/ws/rex/attach/<workerId>/<@N | %40N>?token=…` */
-function parseUrl(url: string | undefined): { workerId: string; windowId: string; token: string } | null {
+/** `/ws/rex/attach/<workerId>/<@N | %40N>?token=…[&cols=N&rows=N][&history=1]` */
+function parseUrl(url: string | undefined): {
+  workerId: string;
+  windowId: string;
+  token: string;
+  size: { cols: number; rows: number } | null;
+  history: boolean;
+} | null {
   if (!url) return null;
   let parsed: URL;
   try {
@@ -80,7 +104,21 @@ function parseUrl(url: string | undefined): { workerId: string; windowId: string
     return null;
   }
   if (!/^@\d{1,9}$/.test(windowId)) return null;
-  return { workerId: match[1]!, windowId, token: parsed.searchParams.get('token') ?? '' };
+  const cols = Number(parsed.searchParams.get('cols'));
+  const rows = Number(parsed.searchParams.get('rows'));
+  const size = validSize(cols, rows) ? { cols, rows } : null;
+  return {
+    workerId: match[1]!,
+    windowId,
+    token: parsed.searchParams.get('token') ?? '',
+    size,
+    history: parsed.searchParams.get('history') === '1',
+  };
+}
+
+function validSize(cols: number, rows: number): boolean {
+  return Number.isInteger(cols) && Number.isInteger(rows)
+    && cols > 0 && rows > 0 && cols <= MAX_TERMINAL_DIMENSION && rows <= MAX_TERMINAL_DIMENSION;
 }
 
 /** WebSocket close reasons are limited to 123 bytes — keep them short ASCII. */
@@ -102,6 +140,11 @@ function cleanup(peer: Peer, ctx: AttachContext): void {
   }
   if (ctx.dockerContainerId && ctx.tmuxSession) {
     useDockerService().killTmuxSession(ctx.dockerContainerId, ctx.tmuxSession).catch(() => {});
+  }
+  if (ctx.userId) {
+    const peers = userPeers.get(ctx.userId);
+    peers?.delete(peer);
+    if (peers && peers.size === 0) userPeers.delete(ctx.userId);
   }
   contexts.delete(getPeerId(peer));
 }
@@ -147,6 +190,11 @@ function handleOpen(peer: Peer): void {
       reject(peer, ctx, CLOSE_FORBIDDEN, 'This worker belongs to another user');
       return;
     }
+    if (ctx.closed) return;
+    ctx.userId = auth.userId;
+    let peers = userPeers.get(auth.userId);
+    if (!peers) userPeers.set(auth.userId, (peers = new Set()));
+    peers.add(peer);
     if (info.status !== 'running' || !info.containerId) {
       reject(peer, ctx, CLOSE_NOT_FOUND, 'Worker is not running');
       return;
@@ -164,7 +212,11 @@ function handleOpen(peer: Peer): void {
 
     const docker = useDockerService();
     const dockerContainerId = info.containerId;
-    const { exec, stream, tmuxSession } = await docker.execAttachTmuxWindowPinned(dockerContainerId, params.windowId);
+    const { exec, stream, tmuxSession } = await docker.execAttachTmuxWindowPinned(dockerContainerId, params.windowId, {
+      mode: auth.record.terminalMode,
+      history: params.history,
+      size: params.size,
+    });
     if (ctx.closed) {
       stream.end();
       docker.killTmuxSession(dockerContainerId, tmuxSession).catch(() => {});
@@ -221,8 +273,7 @@ function handleMessage(peer: Peer, message: unknown): void {
       if (control && control.type === 'resize') {
         const cols = Number(control.cols);
         const rows = Number(control.rows);
-        if (ctx.execId && Number.isInteger(cols) && Number.isInteger(rows)
-          && cols > 0 && rows > 0 && cols <= MAX_TERMINAL_DIMENSION && rows <= MAX_TERMINAL_DIMENSION) {
+        if (ctx.execId && validSize(cols, rows)) {
           useDockerService().resizeExec(ctx.execId, cols, rows).catch(() => {});
         }
         return;

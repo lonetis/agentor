@@ -104,7 +104,7 @@ test.describe('Settings API', () => {
     expect(section).toBeTruthy();
     expect(section.label).toBe('Rex Gateway');
     const byKey = new Map(section.items.map((i: { key: string }) => [i.key, i]));
-    for (const key of ['REX_GATEWAY', 'REX_GATEWAY_PORT', 'REX_GATEWAY_HOST', 'REX_GATEWAY_EGRESS', 'rex.status', 'rex.enabledUsers']) {
+    for (const key of ['REX_GATEWAY', 'REX_GATEWAY_PORT', 'REX_GATEWAY_HOST', 'REX_GATEWAY_EGRESS', 'REX_GATEWAY_SSH', 'REX_GATEWAY_TAILSCALE', 'REX_TAILSCALE_CONTROL_URL', 'rex.status', 'rex.enabledUsers']) {
       expect(byKey.has(key), key).toBe(true);
     }
     expect(['auto', 'off']).toContain((byKey.get('REX_GATEWAY') as { value: string }).value);

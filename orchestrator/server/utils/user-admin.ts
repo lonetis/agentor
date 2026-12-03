@@ -1,6 +1,7 @@
 import { createError } from 'h3';
-import { useAuth } from './auth';
+import { freeUsername, useAuth, usernameTaken } from './auth';
 import { useOrphanSweeper } from './services';
+import { normalizeUsername, requestedUsername, usernameProblem } from './username';
 
 /**
  * User management on top of better-auth, for the `/api/users` and
@@ -17,6 +18,8 @@ export interface AgentorUser {
   id: string;
   name: string;
   email: string;
+  /** The user's handle (sign-in, Rex gateway account); see username.ts. */
+  username: string;
   role: string;
   emailVerified: boolean;
   banned: boolean;
@@ -31,6 +34,7 @@ function toAgentorUser(user: Record<string, any>): AgentorUser {
     id: user.id,
     name: user.name ?? '',
     email: user.email,
+    username: user.username ?? '',
     role: user.role ?? 'user',
     emailVerified: !!user.emailVerified,
     banned: !!user.banned,
@@ -66,6 +70,16 @@ async function normalizeUniqueEmail(email: string, userId?: string): Promise<str
   return normalized;
 }
 
+/** A valid username no other user has, or a 400 / 409. */
+function assertUsernameAvailable(value: unknown, userId?: string): string {
+  if (typeof value !== 'string') httpError(400, 'username must be a string');
+  const username = normalizeUsername(value);
+  const problem = usernameProblem(username);
+  if (problem) httpError(400, problem);
+  if (usernameTaken(username, userId)) httpError(409, 'A user with this username already exists');
+  return username;
+}
+
 export async function listUsers(): Promise<AgentorUser[]> {
   const users = await (await authContext()).internalAdapter.listUsers(undefined, undefined, { field: 'createdAt', direction: 'asc' });
   return users.map(toAgentorUser);
@@ -77,23 +91,34 @@ export async function getUser(userId: string): Promise<AgentorUser> {
   return toAgentorUser(user);
 }
 
-export async function createUser(input: { name: string; email: string; password?: string; role: UserRole }): Promise<AgentorUser> {
+export async function createUser(input: { name: string; email: string; username?: unknown; password?: string; role: UserRole }): Promise<AgentorUser> {
   const email = await normalizeUniqueEmail(input.email);
+  // A username that was asked for must be valid and free; without one the
+  // email's local part (or its first free variant) is used.
+  const requested = requestedUsername(input.username, email);
+  if ('problem' in requested) httpError(400, requested.problem);
+  const username = input.username === undefined || input.username === null || input.username === ''
+    ? freeUsername(requested.username)
+    : assertUsernameAvailable(requested.username);
   if (input.password !== undefined) await assertValidPassword(input.password);
   // A server-side call without request headers skips the admin plugin's session
   // check (the route already required an admin) but keeps its creation logic.
   const result = await useAuth().api.createUser({
-    body: { name: input.name, email, password: input.password, role: input.role },
+    body: { name: input.name, email, password: input.password, role: input.role, data: { username } },
   });
   return toAgentorUser(result.user);
 }
 
-export async function updateUser(userId: string, patch: { name?: string; email?: string; role?: UserRole }): Promise<AgentorUser> {
+export async function updateUser(
+  userId: string,
+  patch: { name?: string; email?: string; username?: unknown; role?: UserRole },
+): Promise<AgentorUser> {
   const { internalAdapter } = await authContext();
   if (!(await internalAdapter.findUserById(userId))) httpError(404, 'User not found');
   const data: Record<string, string> = {};
   if (patch.name !== undefined) data.name = patch.name;
   if (patch.email !== undefined) data.email = await normalizeUniqueEmail(patch.email, userId);
+  if (patch.username !== undefined) data.username = assertUsernameAvailable(patch.username, userId);
   if (patch.role !== undefined) data.role = patch.role;
   return toAgentorUser(await internalAdapter.updateUser(userId, data));
 }

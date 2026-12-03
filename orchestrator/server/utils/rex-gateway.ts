@@ -4,7 +4,8 @@ import { Writable } from 'node:stream';
 import type { Duplex } from 'node:stream';
 import Docker from 'dockerode';
 import type { Config } from './config';
-import type { RexStore, RexRecord } from './rex-store';
+import type { RexStore, RexRecord, RexSettingsPatch } from './rex-store';
+import { defaultTailscaleHostname, rexRecordActive } from './rex-store';
 import type { DockerService } from './docker';
 import type { ContainerManager } from './container';
 import type { StorageManager } from './storage';
@@ -13,12 +14,16 @@ import { onWorkerEvent } from './worker-events';
 import { ORCHESTRATOR_INTERNAL_HOST, WORKER_ORCHESTRATOR_URL } from './worker-endpoint';
 import { getAuthDb, getUserById } from './auth';
 import { TMUX_NOT_READY_RE } from './http-errors';
-import type { ContainerInfo, RexAccountStatus, TmuxWindow } from '../../shared/types';
+import { parseWorkerConfigInput } from './worker-settings';
+import { environmentUsableBy } from './worker-privileges';
+import type { ContainerInfo, RexAccountStatus, RexTailscaleAccess, TmuxWindow } from '../../shared/types';
 
 /**
- * Rex terminal gateway (spec §5): ONE ssh endpoint for the Rex app; every
- * worker of a user is a Rex session there, every tmux window of the worker a
- * tab.
+ * Rex terminal gateway (spec §5): one Rex server per user, reached over SSH
+ * (one ssh endpoint for everyone) and/or the user's own tailnet (Rex's
+ * built-in Tailscale); every worker of a user is a Rex session there, every
+ * tmux window of the worker a tab, and a session the user creates in Rex
+ * becomes a new worker.
  *
  * The manager owns
  *  - the gateway container `agentor-rex` (worker image, gateway entrypoint,
@@ -54,13 +59,14 @@ const CONFIG_LABEL = 'agentor.rex.config';
  * gateway just because it has no Rex users itself. */
 const OWNER_LABEL = 'agentor.rex.owner';
 /** Bump when the container spec changes in a way the config hash cannot see. */
-const CONTAINER_SPEC_VERSION = 2;
+const CONTAINER_SPEC_VERSION = 3;
 export const REX_NETWORK = 'agentor-rex-net';
 const REX_VOLUME = 'agentor-rex-data';
 const GW_DIR = '/opt/agentor/rex-gateway';
 const REX_AS = `${GW_DIR}/rex-as`;
 const ENSURE_USER = `${GW_DIR}/ensure-user`;
 const REMOVE_USER = `${GW_DIR}/remove-user`;
+const RENAME_USER = `${GW_DIR}/rename-user`;
 const EGRESS = `${GW_DIR}/egress`;
 const PLACEHOLDER = `${GW_DIR}/placeholder`;
 const ATTACH = '/opt/agentor/bin/agentor-attach';
@@ -103,6 +109,12 @@ const KILL_RETRY_MS = 2_000;
  * Linux caps a single env string at 128 KiB (MAX_ARG_STRLEN). */
 const MAX_OPS_ENV_BYTES = 96 * 1024;
 const MAX_ENSURE_INPUT_BYTES = 120 * 1024;
+/** A session the user created in Rex becomes a worker if it is adopted within
+ * this long of its `session_created` event. */
+const NEW_SESSION_TTL_MS = 5 * 60_000;
+/** How long a session's worker creation may take until the worker's main tmux
+ * window exists (create + the boot's tmux phase). */
+const ADOPT_WINDOW_WAIT_MS = 150_000;
 
 const CLOSE_METHODS = new Set(['session.close_window', 'block.close', 'session.destroy']);
 const BLOCK_LABEL_RE = /^agentor:([A-Za-z0-9-]{1,64}):(@\d+|stopped)$/;
@@ -142,7 +154,7 @@ st=$(${REX_AS} "$u" server status --json 2>/dev/null) || {
   ${REX_AS} "$u" ls --json >/dev/null 2>&1
   st=$(${REX_AS} "$u" server status --json) || exit 10
 }
-jq -c '{instance_id}' <<<"$st" || exit 12
+jq -c '{instance_id, tailscale}' <<<"$st" || exit 12
 ls=$(${REX_AS} "$u" ls --json) || exit 11
 jq -c . <<<"$ls" || exit 12
 for s in $(jq -r '.sessions[]?.session_id' <<<"$ls"); do
@@ -173,6 +185,12 @@ function rexLabel(value: string, fallback: string): string {
 }
 
 /** A Rex tab label typed by the user → a valid tmux window name. */
+/** A worker display name from a Rex session label (control characters
+ * dropped, at most 100 characters); '' when nothing is left. */
+export function workerDisplayName(label: string): string {
+  return label.replace(CONTROL_CHARS_RE, '').trim().slice(0, 100).trim();
+}
+
 export function sanitizeWindowName(label: string): string {
   return label
     .trim()
@@ -301,6 +319,8 @@ interface SnapSession {
 
 interface Snapshot {
   instanceId: string;
+  /** The server's `tailscale` status object (`rex server status --json`). */
+  tailscale: JsonObject | null;
   sessions: SnapSession[];
 }
 
@@ -353,6 +373,7 @@ function parseSnapshot(stdout: string): Snapshot {
   const status = asObject(JSON.parse(lines[0] ?? 'null'));
   const instanceId = typeof status?.instance_id === 'string' ? status.instance_id : '';
   if (!instanceId) throw new Error('unexpected `rex server status` output');
+  const tailscale = asObject(status?.tailscale);
   const list = asObject(JSON.parse(lines[1] ?? 'null'));
   const listed = Array.isArray(list?.sessions) ? (list!.sessions as unknown[]) : [];
   const details = new Map<string, JsonObject>();
@@ -409,7 +430,37 @@ function parseSnapshot(stdout: string): Snapshot {
     }
     sessions.push(session);
   }
-  return { instanceId, sessions };
+  return { instanceId, tailscale, sessions };
+}
+
+/** The parts of a Rex server's `tailscale` status the account page shows.
+ * Rex reports `state` (`disabled`, `starting`, `needs_login`, `running`, …)
+ * and `auth_url` while the device needs a sign-in; the device's address and
+ * owner are looked up by shape, so a renamed field does not lose them. */
+export function parseTailscaleStatus(raw: JsonObject | null): Pick<RexTailscaleAccess, 'state' | 'authUrl' | 'url' | 'owner'> {
+  if (!raw) return { state: 'unknown' };
+  const state = typeof raw.state === 'string' && raw.state ? raw.state : 'unknown';
+  const authUrl = typeof raw.auth_url === 'string' && /^https:\/\//.test(raw.auth_url) ? raw.auth_url : undefined;
+  let url: string | undefined;
+  let owner: string | undefined;
+  const visit = (node: unknown, key: string, depth: number): void => {
+    if (depth > 4) return;
+    if (typeof node === 'string') {
+      if (!owner && /login|owner|user/i.test(key) && /^[^\s@]+@[^\s@]+$/.test(node)) owner = node;
+      // The control server and the sign-in link are no address of the device.
+      if (url || node === authUrl || /control|auth/i.test(key)) return;
+      if (/^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/?$/.test(node) && !/login\.tailscale\.com/.test(node)) url = node.replace(/\/$/, '');
+      else if (/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.ts\.net\.?$/.test(node)) url = `https://${node.replace(/\.$/, '')}`;
+      return;
+    }
+    const obj = asObject(node);
+    if (!obj) return;
+    // The HTTPS address first: it is what clients connect to.
+    const keys = Object.keys(obj).sort((a, b) => Number(b === 'https') - Number(a === 'https'));
+    for (const k of keys) visit(obj[k], k, depth + 1);
+  };
+  visit(raw, '', 0);
+  return { state, ...(authUrl ? { authUrl } : {}), ...(url ? { url } : {}), ...(owner ? { owner } : {}) };
 }
 
 // --- manager ------------------------------------------------------------------
@@ -452,6 +503,9 @@ export class RexGatewayManager {
    * (null until known). */
   private onRexNet: boolean | null = null;
   private unsubscribe: (() => void) | null = null;
+  /** One-time Tailscale auth keys waiting for the user's next provisioning
+   * (memory only — never stored, never logged). */
+  private tailscaleAuthKeys = new Map<string, string>();
 
   constructor(
     readonly config: Config,
@@ -497,14 +551,19 @@ export class RexGatewayManager {
   /** `GET /api/account/rex` for `userId`. */
   async accountStatus(userId: string): Promise<RexAccountStatus> {
     const available = this.config.rexGatewayMode !== 'off';
+    const sshAvailable = available && this.config.rexGatewaySsh;
+    const tailscaleAvailable = available && this.config.rexGatewayTailscale !== 'off';
     const record = this.store.get(userId);
-    const enabled = !!record?.enabled;
+    const sshEnabled = sshAvailable && !!record?.ssh;
+    const tailscaleEnabled = tailscaleAvailable && !!record?.tailscale;
+    const enabled = sshEnabled || tailscaleEnabled;
     const keys = await this.storage.readSshAuthorizedKeys(userId).catch(() => '');
     const hasSshKey = keys.trim() !== '';
     const host = this.config.rexGatewayHost;
     const hostPart = host.includes(':') ? `[${host}]` : host;
     const port = this.config.rexGatewayPort;
-    const username = record?.username ?? '';
+    // The account carries the user's Agentor username (renamed when it changes).
+    const username = getUserById(userId)?.username || record?.username || '';
     const sync = this.users.get(userId);
 
     let gatewayStatus: RexGatewayStatus = available ? this.status : 'off';
@@ -520,47 +579,121 @@ export class RexGatewayManager {
         // The container may already run while the user's account is still being set up.
         gatewayStatus = 'starting';
       }
-      if (!hasSshKey) messages.push('Save an SSH public key in Account → SSH: the gateway only accepts key logins.');
+      if (sshEnabled && !hasSshKey) messages.push('Save an SSH public key in Account → SSH: the gateway only accepts key logins.');
     }
     const message = messages.join(' ');
+    const sshUrl = sshEnabled && username ? `ssh://${username}@${hostPart}:${port}` : '';
+    const tailscaleState = tailscaleEnabled ? sync?.tailscaleStatus() ?? { state: 'unknown' } : { state: 'disabled' };
+    const tailscaleError = tailscaleEnabled ? sync?.tailscaleError : '';
     return {
       available,
       enabled,
       username,
+      ssh: { available: sshAvailable, enabled: sshEnabled, host, port, url: sshUrl, hasKey: hasSshKey },
+      tailscale: {
+        available: tailscaleAvailable,
+        enabled: tailscaleEnabled,
+        hostname: record?.tailscaleHostname || defaultTailscaleHostname(username || 'user'),
+        ...tailscaleState,
+        ...(tailscaleError ? { error: tailscaleError } : {}),
+      },
+      gatewayStatus,
+      terminalMode: record?.terminalMode ?? 'native',
+      createWorkers: record?.createWorkers ?? true,
+      workerEnvironmentId: record?.workerEnvironmentId ?? null,
+      ...(message ? { message } : {}),
       host,
       port,
-      sshUrl: available && enabled && username ? `ssh://${username}@${hostPart}:${port}` : '',
+      sshUrl,
       hasSshKey,
-      gatewayStatus,
-      ...(message ? { message } : {}),
     };
   }
 
-  /** Turn Rex on or off for a user (`PUT /api/account/rex`). Turning it on
-   * waits (bounded) for the gateway and the user's account, so the returned
-   * status is usually final. */
-  async setEnabled(userId: string, email: string, enabled: boolean): Promise<void> {
-    if (enabled) {
-      if (this.config.rexGatewayMode === 'off') throw new Error('The Rex gateway is turned off on this server (REX_GATEWAY=off)');
-      const before = this.store.get(userId)?.enabled;
-      await this.store.enable(userId, email);
-      if (!before) useLogger().info(`[rex] enabled for user ${userId} (account ${this.store.get(userId)?.username})`);
-      await this.withTimeout(this.syncGateway(), SET_ENABLED_WAIT_MS);
-      const sync = this.users.get(userId);
-      if (sync) await this.withTimeout(sync.reconcileNow(), SET_ENABLED_WAIT_MS);
+  /** Change a user's Rex settings (`PUT /api/account/rex`). Turning the first
+   * kind of access on creates the gateway account (and waits, bounded, for the
+   * gateway and the user's first sync, so the returned status is usually
+   * final); turning the last one off removes it. `tailscaleAuthKey` enrolls
+   * the user's device once; it is kept in memory until the account is
+   * provisioned and never stored. Throws `{ statusCode, message }`-style
+   * errors for settings the server does not offer. */
+  async updateSettings(userId: string, patch: RexSettingsPatch, opts: { tailscaleAuthKey?: string } = {}): Promise<void> {
+    const unavailable = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
+    if (this.config.rexGatewayMode === 'off' && (patch.ssh || patch.tailscale)) {
+      throw unavailable('The Rex gateway is turned off on this server (REX_GATEWAY=off)');
+    }
+    if (patch.ssh && !this.config.rexGatewaySsh) throw unavailable('SSH access to the Rex gateway is turned off on this server (REX_GATEWAY_SSH=off)');
+    if (patch.tailscale && this.config.rexGatewayTailscale === 'off') {
+      throw unavailable('Tailscale access to Rex is turned off on this server (REX_GATEWAY_TAILSCALE=off)');
+    }
+    const user = getUserById(userId);
+    if (!user) throw Object.assign(new Error('User not found'), { statusCode: 404 });
+    const before = this.store.get(userId);
+    const wasActive = rexRecordActive(before);
+    const record = await this.store.update(userId, patch, user.username);
+    const active = rexRecordActive(record);
+    if (opts.tailscaleAuthKey && record.tailscale) this.tailscaleAuthKeys.set(userId, opts.tailscaleAuthKey);
+    if (!active) {
+      this.tailscaleAuthKeys.delete(userId);
+      if (wasActive && before) {
+        await this.dropUser(userId, before.username);
+        useLogger().info(`[rex] turned off for user ${userId} (account ${before.username} removed)`);
+        this.kickGateway();
+      }
       return;
     }
+    if (!wasActive) useLogger().info(`[rex] turned on for user ${userId} (account ${record.username}: ssh ${record.ssh ? 'on' : 'off'}, tailscale ${record.tailscale ? 'on' : 'off'})`);
+    await this.withTimeout(this.syncGateway(), SET_ENABLED_WAIT_MS);
+    const sync = this.users.get(userId);
+    if (sync) await this.withTimeout(sync.reconcileNow(), SET_ENABLED_WAIT_MS);
+  }
+
+  /** Sign the user's Rex server out of Tailscale (forget the device), then —
+   * with Tailscale access still on — start the sign-in again (a new link). */
+  async tailscaleLogout(userId: string): Promise<void> {
     const record = this.store.get(userId);
-    if (!record?.enabled) return;
-    await this.store.disable(userId);
-    await this.dropUser(userId, record.username);
-    useLogger().info(`[rex] disabled for user ${userId} (account ${record.username} removed)`);
-    this.kickGateway();
+    const sync = this.users.get(userId);
+    if (!record?.tailscale || !sync) throw Object.assign(new Error('Tailscale access is not on'), { statusCode: 409 });
+    await sync.tailscaleLogout(record);
+  }
+
+  /** Something about the user changed (e.g. their username): sync soon. */
+  userChanged(userId: string): void {
+    this.users.get(userId)?.schedule(0);
+  }
+
+  /** Hand the pending one-time Tailscale auth key over (provisioning takes it). */
+  takeTailscaleAuthKey(userId: string): string | undefined {
+    const key = this.tailscaleAuthKeys.get(userId);
+    this.tailscaleAuthKeys.delete(userId);
+    return key;
+  }
+
+  /** Give a key back that could not be applied (the provisioning failed). */
+  restoreTailscaleAuthKey(userId: string, key: string): void {
+    if (!this.tailscaleAuthKeys.has(userId)) this.tailscaleAuthKeys.set(userId, key);
+  }
+
+  /** `POST /api/rex-gateway/sessions`: the tab `blockId` opened in the Rex
+   * session `sessionId`, which has no worker yet (the user created it in Rex).
+   * Creates a worker for the session — once per session; another tab of the
+   * same session gets a new tmux window of that worker — and returns the
+   * window the tab attaches to. Throws `statusCode` errors (409 when the user
+   * turned this off or the gateway sync is not running). */
+  async workerForSession(userId: string, sessionId: string, blockId: string, label: string):
+    Promise<{ workerId: string; window: TmuxWindow; created: boolean }> {
+    const record = this.store.get(userId);
+    if (!record?.createWorkers) {
+      throw Object.assign(new Error('Creating workers from Rex sessions is turned off (Account settings > Rex) - this tab is a plain gateway shell'), { statusCode: 409 });
+    }
+    const sync = this.users.get(userId);
+    if (!sync) throw Object.assign(new Error('The Rex sync of this user is not running yet - try again shortly'), { statusCode: 409 });
+    return sync.adoptSession(sessionId, blockId, label);
   }
 
   /** A deleted user (orphan sweeper): forget the record, remove the account. */
   async forgetUser(userId: string): Promise<void> {
     this.suspended.delete(userId);
+    this.tailscaleAuthKeys.delete(userId);
     const record = await this.store.remove(userId);
     if (!record) return;
     await this.dropUser(userId, record.username);
@@ -602,7 +735,7 @@ export class RexGatewayManager {
     }
     const userId = token ? this.store.findUserByToken(token) : undefined;
     const record = userId ? this.store.get(userId) : undefined;
-    if (!userId || !record?.enabled) return { status: 401, message: 'Invalid or revoked Rex gateway token' };
+    if (!userId || !rexRecordActive(record)) return { status: 401, message: 'Invalid or revoked Rex gateway token' };
     const blocked = rexAccessBlocked(userId);
     if (blocked === 'deleted') return { status: 401, message: 'The user of this Rex gateway token no longer exists' };
     if (blocked === 'banned') return { status: 403, message: 'Rex access is suspended: this user is banned' };
@@ -716,12 +849,15 @@ export class RexGatewayManager {
       await this.dockerService.ensureImage(image);
       const imageId = (await this.docker.getImage(image).inspect()).Id;
       const configHash = sha256(JSON.stringify({
-        v: CONTAINER_SPEC_VERSION, image, port: this.config.rexGatewayPort, egress: this.config.rexGatewayEgress,
+        v: CONTAINER_SPEC_VERSION,
+        image,
+        port: this.config.rexGatewaySsh ? this.config.rexGatewayPort : 0,
+        egress: this.config.rexGatewayEgress,
       }));
 
       let info = existing ? await this.docker.getContainer(existing.Id).inspect() : null;
       if (info && (info.Config?.Labels?.[CONFIG_LABEL] !== configHash || info.Image !== imageId)) {
-        const why = info.Image !== imageId ? 'the worker image changed' : 'its port / egress settings changed';
+        const why = info.Image !== imageId ? 'the worker image changed' : 'its ssh port / egress settings changed';
         await this.removeGateway(info.Id, `${why} - recreating`);
         info = null;
       }
@@ -978,7 +1114,8 @@ export class RexGatewayManager {
       } as Docker.HealthConfig,
       HostConfig: {
         NetworkMode: REX_NETWORK,
-        PortBindings: { '22/tcp': [{ HostIp: '0.0.0.0', HostPort: String(port) }] },
+        // No published port without SSH access (Tailscale only).
+        ...(this.config.rexGatewaySsh ? { PortBindings: { '22/tcp': [{ HostIp: '0.0.0.0', HostPort: String(port) }] } } : {}),
         RestartPolicy: { Name: 'unless-stopped' },
         Init: true,
         Binds: [`${REX_VOLUME}:/var/lib/agentor-rex`],
@@ -993,9 +1130,9 @@ export class RexGatewayManager {
     } catch (err) {
       // Typically the host port is taken. Leave nothing half-created behind.
       await container.remove({ force: true }).catch(() => {});
-      throw new Error(`gateway container did not start (host port ${port} in use?): ${errorMessage(err)}`);
+      throw new Error(`gateway container did not start${this.config.rexGatewaySsh ? ` (host port ${port} in use?)` : ''}: ${errorMessage(err)}`);
     }
-    useLogger().info(`[rex-gateway] created ${GATEWAY_CONTAINER} (ssh port ${port}, egress ${egress}, image ${image})`);
+    useLogger().info(`[rex-gateway] created ${GATEWAY_CONTAINER} (${this.config.rexGatewaySsh ? `ssh port ${port}` : 'no ssh port'}, egress ${egress}, image ${image})`);
     useLogCollector().attach(GATEWAY_CONTAINER, container.id, 'rex').catch(() => {});
     return container.inspect();
   }
@@ -1144,8 +1281,27 @@ class UserSync {
   /** True once the account was provisioned and one reconcile succeeded. */
   ready = false;
 
-  private provisioned: { containerId: string; username: string; token: string; keysHash: string } | null = null;
+  private provisioned: { containerId: string; username: string; token: string; keysHash: string; settingsHash: string } | null = null;
   private instanceId = '';
+  /** The Rex server's Tailscale status (from the last snapshot or
+   * provisioning) and the last problem turning it on / off. */
+  private tailscale: JsonObject | null = null;
+  tailscaleError = '';
+  /** Sessions the user created in Rex that are becoming workers, by session
+   * id. `done` once the worker's main window exists (or the attempt ended). */
+  private adoptions = new Map<string, {
+    promise: Promise<{ workerId: string; window: TmuxWindow }>;
+    workerId?: string;
+    done: boolean;
+    /** The tab that takes the main window (the first one that asked). */
+    mainClaimedBy?: string;
+  }>();
+  /** Sessions announced by `session_created` (expiry): the user's new
+   * sessions are adopted as workers; sessions that existed before are never
+   * touched. */
+  private newSessions = new Map<string, number>();
+  /** Session labels we set (`session_label_changed` echoes). */
+  private ownSessionLabels = new Map<string, string>();
 
   /** Rex session → worker, from block labels (kept for sessions that lost
    * their labelled blocks, e.g. all tabs closed). */
@@ -1272,8 +1428,20 @@ class UserSync {
     return this.queue;
   }
 
+  /** Like `enqueue`, but the caller gets `fn`'s result or error. */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn);
+    this.queue = run.then(() => {}, () => {});
+    return run;
+  }
+
   private label(): string {
     return this.provisioned?.username ?? this.mgr.store.get(this.userId)?.username ?? this.userId;
+  }
+
+  /** The Rex server's Tailscale state for the account page. */
+  tailscaleStatus(): Pick<RexTailscaleAccess, 'state' | 'authUrl' | 'url' | 'owner'> {
+    return parseTailscaleStatus(this.tailscale);
   }
 
   private resetMapping(): void {
@@ -1283,6 +1451,7 @@ class UserSync {
     this.windowBlocks.clear();
     this.syncedNames.clear();
     this.ownLabels.clear();
+    this.ownSessionLabels.clear();
     this.exitedBlocks.clear();
     this.ownMoves.clear();
     this.probeLiveness = true;
@@ -1293,10 +1462,10 @@ class UserSync {
   private async reconcile(): Promise<void> {
     if (this.stopped || !this.mgr.gatewayUsable()) return;
     const containerId = this.mgr.gatewayContainerId();
-    const record = this.mgr.store.get(this.userId);
-    if (!containerId || !record?.enabled) return;
+    let record = this.mgr.store.get(this.userId);
+    if (!containerId || !rexRecordActive(record)) return;
     try {
-      await this.ensureProvisioned(containerId, record);
+      record = await this.ensureProvisioned(containerId, record);
       if (this.stopped) return;
       await this.ensureEvents(record.username);
       const snap = await this.snapshot(record.username);
@@ -1309,7 +1478,8 @@ class UserSync {
         await this.ensureEvents(record.username);
       }
       this.instanceId = snap.instanceId;
-      await this.apply(record.username, snap);
+      this.tailscale = snap.tailscale;
+      await this.apply(record.username, snap, record);
       this.ready = true;
       this.errorStreak = 0;
       this.retryAt = 0;
@@ -1328,46 +1498,126 @@ class UserSync {
   }
 
   /** Create / update the gateway account when the gateway container, the
-   * user's SSH public key, the token or the username changed. */
-  private async ensureProvisioned(containerId: string, record: RexRecord): Promise<void> {
-    const keys = await this.mgr.storage.readSshAuthorizedKeys(this.userId).catch(() => '');
+   * user's SSH public key, the token, the access settings or the username
+   * changed. A changed Agentor username renames the account first (its home
+   * and the Rex server's Tailscale login move along). Returns the record as
+   * provisioned. */
+  private async ensureProvisioned(containerId: string, record: RexRecord): Promise<RexRecord> {
+    const wanted = getUserById(this.userId)?.username;
+    if (wanted && wanted !== record.username) record = await this.renameAccount(record, wanted);
+
+    const config = this.mgr.config;
+    const ssh = record.ssh && config.rexGatewaySsh;
+    const tailscale = {
+      enabled: record.tailscale && config.rexGatewayTailscale !== 'off',
+      hostname: record.tailscaleHostname,
+      controlUrl: config.rexTailscaleControlUrl,
+    };
+    const keys = ssh ? await this.mgr.storage.readSshAuthorizedKeys(this.userId).catch(() => '') : '';
     const keysHash = sha256(keys);
+    const settingsHash = sha256(JSON.stringify({ ssh, tailscale }));
     const p = this.provisioned;
-    if (p && p.containerId === containerId && p.username === record.username && p.token === record.token && p.keysHash === keysHash) return;
+    const authKey = this.mgr.takeTailscaleAuthKey(this.userId);
+    if (!authKey && p && p.containerId === containerId && p.username === record.username && p.token === record.token
+      && p.keysHash === keysHash && p.settingsHash === settingsHash) return record;
 
     // stdin of ensure-user via an env var of the root shell (not readable by
-    // gateway accounts); never logged — it carries the token.
-    // `owner` binds the account to this Agentor user: an account (and home)
-    // left behind by another user who held the same username is wiped first.
-    const input = JSON.stringify({ authorizedKeys: keys, token: record.token, orchestratorUrl: WORKER_ORCHESTRATOR_URL, owner: this.userId });
+    // gateway accounts); never logged — it carries the token (and maybe a
+    // Tailscale auth key). `owner` binds the account to this Agentor user: an
+    // account (and home) left behind by another user who held the same
+    // username is wiped first.
+    const input = JSON.stringify({
+      authorizedKeys: keys,
+      token: record.token,
+      orchestratorUrl: WORKER_ORCHESTRATOR_URL,
+      owner: this.userId,
+      ssh,
+      tailscale,
+      ...(authKey && tailscale.enabled ? { tailscaleAuthKey: authKey } : {}),
+    });
     if (Buffer.byteLength(input) > MAX_ENSURE_INPUT_BYTES) {
       throw new Error('the SSH public keys saved in Account -> SSH are too large for the gateway (keep them under 64 KiB)');
     }
-    const res = await this.mgr.gatewayExec(
-      ['bash', '-c', `in=$AGENTOR_REX_INPUT; unset AGENTOR_REX_INPUT; exec ${ENSURE_USER} "$1" <<<"$in"`, 'ensure-user', record.username],
-      { env: [`AGENTOR_REX_INPUT=${input}`], timeoutMs: 90_000 },
-    );
+    let res;
+    try {
+      res = await this.mgr.gatewayExec(
+        ['bash', '-c', `in=$AGENTOR_REX_INPUT; unset AGENTOR_REX_INPUT; exec ${ENSURE_USER} "$1" <<<"$in"`, 'ensure-user', record.username],
+        { env: [`AGENTOR_REX_INPUT=${input}`], timeoutMs: 120_000 },
+      );
+    } catch (err) {
+      if (authKey) this.mgr.restoreTailscaleAuthKey(this.userId, authKey);
+      throw err;
+    }
+    if (res.exitCode !== 0 && authKey) this.mgr.restoreTailscaleAuthKey(this.userId, authKey);
     if (res.exitCode === 65) {
-      const email = getUserById(this.userId)?.email || record.username;
-      const updated = await this.mgr.store.reassignUsername(this.userId, email);
-      throw new Error(`the gateway already has a system account "${record.username}" - switched the username to "${updated?.username}"`);
+      throw new Error(`the Rex gateway already has a system account "${record.username}" - choose another username in Account settings > Profile`);
+    }
+    let out: JsonObject | null = null;
+    try {
+      out = asObject(JSON.parse(res.stdout.toString('utf8').trim().split('\n').pop() || '{}'));
+    } catch {
+      // keep null
     }
     if (res.exitCode !== 0) {
+      const detail = (typeof out?.error === 'string' && out.error) || res.stderr.toString('utf8').trim();
+      throw new Error(`ensure-user failed (exit ${res.exitCode}): ${detail || 'no output'}`);
+    }
+    this.tailscale = asObject(out?.tailscale);
+    this.tailscaleError = typeof out?.tailscaleError === 'string' ? out.tailscaleError.slice(0, 500) : '';
+    if (this.tailscaleError) useLogger().warn(`[rex] ${record.username}: ${this.tailscaleError}`);
+    const first = !p || p.containerId !== containerId;
+    this.provisioned = { containerId, username: record.username, token: record.token, keysHash, settingsHash };
+    if (first || !p || p.token !== record.token) this.stopEvents();
+    useLogger().info(`[rex] provisioned gateway account ${record.username} (ssh ${ssh ? (keys.trim() ? 'on' : 'on, but no SSH public key saved - logins are refused until one is') : 'off'}, tailscale ${tailscale.enabled ? `on as ${tailscale.hostname}` : 'off'})`);
+    return record;
+  }
+
+  /** The user's Agentor username changed: rename the gateway account. */
+  private async renameAccount(record: RexRecord, wanted: string): Promise<RexRecord> {
+    const res = await this.mgr.gatewayExec([RENAME_USER, record.username, wanted], { timeoutMs: 90_000 });
+    if (res.exitCode === 65) {
+      throw new Error(`the username "${wanted}" belongs to a system account on the Rex gateway - choose another username in Account settings > Profile`);
+    }
+    if (res.exitCode !== 0 && res.exitCode !== 66) {
       let detail = res.stderr.toString('utf8').trim();
       try {
         detail = (JSON.parse(res.stdout.toString('utf8').trim().split('\n').pop() || '{}') as { error?: string }).error || detail;
       } catch {
         // keep stderr
       }
-      throw new Error(`ensure-user failed (exit ${res.exitCode}): ${detail || 'no output'}`);
+      throw new Error(`renaming the gateway account ${record.username} to ${wanted} failed (exit ${res.exitCode}): ${detail || 'no output'}`);
     }
-    if (p && p.username !== record.username) {
-      await this.mgr.removeAccount(p.username).catch(() => {});
-    }
-    const first = !p || p.containerId !== containerId;
-    this.provisioned = { containerId, username: record.username, token: record.token, keysHash };
-    if (first || !p || p.token !== record.token) this.stopEvents();
-    useLogger().info(`[rex] provisioned gateway account ${record.username}${keys.trim() ? '' : ' (no SSH public key saved - logins are refused until one is)'}`);
+    // 66: nothing to rename (no account yet) — the new name is provisioned fresh.
+    if (res.exitCode === 0) useLogger().info(`[rex] gateway account ${record.username} renamed to ${wanted} (username changed)`);
+    const updated = await this.mgr.store.setUsername(this.userId, wanted) ?? { ...record, username: wanted };
+    // The renamed account's Rex server stopped: its sessions are recreated.
+    this.provisioned = null;
+    this.stopEvents();
+    this.resetMapping();
+    return updated;
+  }
+
+  /** Sign the Rex server out of Tailscale; with Tailscale access still on,
+   * start a new sign-in. */
+  async tailscaleLogout(record: RexRecord): Promise<void> {
+    await this.serial(async () => {
+      const username = this.provisioned?.username ?? record.username;
+      const logout = await this.mgr.gatewayExec([REX_AS, username, 'server', 'tailscale', 'logout', '--json'], { timeoutMs: 30_000 });
+      if (logout.exitCode !== 0) {
+        throw new Error(`could not sign out of Tailscale: ${(logout.stderr.toString('utf8') || logout.stdout.toString('utf8')).trim().slice(0, 300)}`);
+      }
+      const args = [REX_AS, username, 'server', 'tailscale', 'on', '--hostname', record.tailscaleHostname, '--json'];
+      if (this.mgr.config.rexTailscaleControlUrl) args.push('--control-url', this.mgr.config.rexTailscaleControlUrl);
+      const on = await this.mgr.gatewayExec(args, { timeoutMs: 30_000 });
+      this.tailscaleError = on.exitCode === 0 ? '' : `could not turn Tailscale on again: ${on.stderr.toString('utf8').trim().slice(0, 300)}`;
+      try {
+        this.tailscale = asObject(JSON.parse(on.stdout.toString('utf8'))) ?? this.tailscale;
+      } catch {
+        // the next snapshot reads it
+      }
+      useLogger().info(`[rex] ${username}: signed the Rex server out of Tailscale`);
+    });
+    this.schedule(1_000);
   }
 
   private async snapshot(username: string): Promise<Snapshot> {
@@ -1490,8 +1740,9 @@ class UserSync {
     this.probeLiveness = false;
   }
 
-  private async apply(username: string, snap: Snapshot): Promise<void> {
+  private async apply(username: string, snap: Snapshot, record: RexRecord): Promise<void> {
     const now = Date.now();
+    prune(this.newSessions, now);
     prune(this.ignore, now);
     prune(this.pendingKills, now);
     prune(this.destroyedSessions, now);
@@ -1521,7 +1772,18 @@ class UserSync {
       if (counts.size > 0 && !(workerId && counts.has(workerId))) {
         workerId = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]![0];
       }
-      if (!workerId) continue; // the user's own session — not ours to touch
+      if (!workerId) workerId = this.adoptions.get(s.sessionId)?.workerId;
+      if (!workerId) {
+        // A session the user created in Rex (and announced while we listened)
+        // becomes a worker — also one created without any tab (`rex api call
+        // session.create`), whose shell would never ask. Any other unlabelled
+        // session is the user's own: not ours to touch.
+        if (s.ok && record.createWorkers && this.newSessions.has(s.sessionId) && !this.adoptions.has(s.sessionId)) {
+          this.startAdoption(s.sessionId, s.label);
+        }
+        continue;
+      }
+      this.newSessions.delete(s.sessionId);
       this.sessionWorker.set(s.sessionId, workerId);
       for (const b of s.blocks) {
         const m = BLOCK_LABEL_RE.exec(b.label);
@@ -1548,7 +1810,10 @@ class UserSync {
     // look like the user's own session after an orchestrator restart (or a
     // failed first pass) and stay forever next to a new duplicate. Phase 2
     // swaps the placeholder for the real tabs of a running worker.
-    const missing = workers.filter((w) => !byWorker.has(w.id));
+    // A worker whose Rex session is being adopted already has its session
+    // (maybe not in this snapshot yet).
+    const adopting = new Set([...this.adoptions.values()].map((a) => a.workerId).filter(Boolean));
+    const missing = workers.filter((w) => !byWorker.has(w.id) && !adopting.has(w.id));
     if (missing.length > 0 && !this.stopped) {
       const results = await this.runOps(username, missing.map((w) => ({
         m: 'session.create',
@@ -1604,9 +1869,16 @@ class UserSync {
     for (const w of workers) {
       const s = byWorker.get(w.id);
       if (!s || !s.ok) continue;
+      // A session becoming this worker: its first tab takes the main window
+      // once the worker runs — leave its tabs alone until then.
+      const adoption = this.adoptions.get(s.sessionId);
+      if (adoption && !adoption.done) continue;
 
       const label = rexLabel(w.displayName, 'worker');
-      if (s.label !== label) push({ m: 'session.set_label', s: s.sessionId, a: { session_id: s.sessionId, label } });
+      if (s.label !== label) {
+        this.ownSessionLabels.set(s.sessionId, label);
+        push({ m: 'session.set_label', s: s.sessionId, a: { session_id: s.sessionId, label } });
+      }
 
       // Desired tabs: one per tmux window of a running worker, else a placeholder.
       const running = w.status === 'running' && !!w.containerId;
@@ -1836,9 +2108,20 @@ class UserSync {
         this.scheduleOrderPull();
         return;
       }
+      case 'session_created': {
+        // Ours (born with a labelled placeholder tab) map by label; any other
+        // is the user's new session — the next pass adopts it as a worker.
+        const sessionId = asObject(payload.session)?.session_id;
+        if (typeof sessionId === 'string' && !this.sessionWorker.has(sessionId)) {
+          this.newSessions.set(sessionId, Date.now() + NEW_SESSION_TTL_MS);
+          this.schedule(1_500);
+        }
+        return;
+      }
       case 'session_destroyed':
         if (typeof payload.session_id === 'string') {
           this.destroyedSessions.set(payload.session_id, Date.now() + OWN_ACTION_TTL_MS);
+          this.newSessions.delete(payload.session_id);
           this.schedule(1_000);
         }
         return;
@@ -1852,6 +2135,8 @@ class UserSync {
         else if (inner.type === 'block_event' && data.name === 'child_exited' && typeof data.block_id === 'string') this.onChildExited(data.block_id);
         else if (inner.type === 'window_label_changed' && typeof data.window_id === 'string' && typeof data.label === 'string') {
           this.onWindowLabel(data.window_id, data.label);
+        } else if (inner.type === 'session_label_changed' && typeof data.label === 'string') {
+          this.onSessionLabel(sessionId, data.label);
         }
         return;
       }
@@ -1981,6 +2266,133 @@ class UserSync {
       this.syncedNames.set(blockId, name);
       useLogger().info(`[rex] ${this.label()}: tab renamed in Rex - tmux window ${ref.suffix} of worker ${worker.displayName} is now "${name}"`);
     });
+  }
+
+  /** A session renamed in Rex → rename its worker (display name). */
+  private onSessionLabel(sessionId: string, label: string): void {
+    const own = this.ownSessionLabels.get(sessionId);
+    if (own !== undefined) {
+      this.ownSessionLabels.delete(sessionId);
+      if (own === label) return;
+    }
+    const workerId = this.sessionWorker.get(sessionId);
+    const name = workerDisplayName(label);
+    if (!workerId || !name) return;
+    this.enqueue(async () => {
+      const worker = this.mgr.containers.get(workerId);
+      if (!worker || worker.userId !== this.userId || worker.displayName === name) return;
+      if (rexLabel(worker.displayName, 'worker') === label) return; // only shortened in Rex
+      await this.mgr.containers.updateSettings(worker.id, { displayName: name });
+      useLogger().info(`[rex] ${this.label()}: session renamed in Rex - worker ${worker.id} is now "${name}"`);
+    });
+  }
+
+  // --- sessions created in Rex → workers --------------------------------------
+
+  /** The tab `blockId` of session `sessionId` (no worker yet) asks for its
+   * worker: the first tab gets the new worker's main window, later ones a new
+   * window each. */
+  async adoptSession(sessionId: string, blockId: string, label: string): Promise<{ workerId: string; window: TmuxWindow; created: boolean }> {
+    let entry = this.adoptions.get(sessionId);
+    if (!entry) {
+      const mapped = this.sessionWorker.get(sessionId);
+      if (mapped) return { workerId: mapped, window: await this.openWindowFor(mapped, blockId), created: false };
+      entry = this.startAdoption(sessionId, label);
+    }
+    const { workerId, window } = await entry.promise;
+    if (entry.mainClaimedBy === undefined || entry.mainClaimedBy === blockId) {
+      entry.mainClaimedBy = blockId;
+      this.claim(workerId, window.id, blockId);
+      return { workerId, window, created: true };
+    }
+    return { workerId, window: await this.openWindowFor(workerId, blockId), created: false };
+  }
+
+  /** Create the worker for a session the user created in Rex (once per
+   * session) and wait for its main tmux window. */
+  private startAdoption(sessionId: string, label: string) {
+    const entry: { promise: Promise<{ workerId: string; window: TmuxWindow }>; workerId?: string; done: boolean; mainClaimedBy?: string } = {
+      promise: Promise.resolve() as unknown as Promise<{ workerId: string; window: TmuxWindow }>,
+      done: false,
+    };
+    this.newSessions.delete(sessionId);
+    entry.promise = (async () => {
+      const user = getUserById(this.userId);
+      if (!user) throw Object.assign(new Error('User not found'), { statusCode: 401 });
+      const record = this.mgr.store.get(this.userId);
+      let environmentId: string | undefined = record?.workerEnvironmentId ?? undefined;
+      if (environmentId) {
+        const env = useEnvironmentStore().getById(environmentId);
+        if (!env || !environmentUsableBy(env, this.userId)) {
+          useLogger().warn(`[rex] ${this.label()}: the environment chosen for workers from Rex sessions (${environmentId}) is gone - using the default environment`);
+          environmentId = undefined;
+        }
+      }
+      const auth: AuthContext = { user: { id: this.userId, email: user.email, name: user.name, role: user.role } };
+      const displayName = workerDisplayName(label);
+      const input = parseWorkerConfigInput(auth, this.userId, {
+        ...(displayName ? { displayName } : {}),
+        ...(environmentId ? { environmentId } : {}),
+      }, { allowMounts: false, allowEnvironment: true, allowSshKeys: false });
+      const worker = await this.mgr.containers.create({ ...input, userId: this.userId });
+      entry.workerId = worker.id;
+      this.sessionWorker.set(sessionId, worker.id);
+      useLogger().info(`[rex] ${this.label()}: session "${label}" created in Rex - created worker ${worker.id} ("${worker.displayName}")`);
+      const window = await this.waitForMainWindow(worker.id);
+      return { workerId: worker.id, window };
+    })();
+    entry.promise.then(
+      () => {
+        entry.done = true;
+        // The main window's claim keeps the reconcile from adding its tab
+        // until the tab has labelled itself.
+        setTimeout(() => this.adoptions.delete(sessionId), CLAIM_TTL_MS * 4).unref?.();
+        this.schedule(0);
+      },
+      (err) => {
+        entry.done = true;
+        this.adoptions.delete(sessionId);
+        useLogger().warn(`[rex] ${this.label()}: could not turn the Rex session "${label}" into a worker: ${errorMessage(err)}`);
+        this.schedule(0);
+      },
+    );
+    this.adoptions.set(sessionId, entry);
+    return entry;
+  }
+
+  /** Wait (bounded) until the worker runs and tmux has its main window. */
+  private async waitForMainWindow(workerId: string): Promise<TmuxWindow> {
+    const deadline = Date.now() + ADOPT_WINDOW_WAIT_MS;
+    while (Date.now() < deadline && !this.stopped) {
+      const worker = this.mgr.containers.get(workerId);
+      if (!worker) throw new Error('the new worker is gone');
+      if (worker.status === 'error') throw new Error('the new worker failed to start');
+      if (worker.status === 'running' && worker.containerId) {
+        const windows = await this.mgr.listWindows(worker);
+        const main = windows?.find((w) => w.index === 0);
+        if (main) return main;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    throw new Error('the new worker did not start in time');
+  }
+
+  /** A new tmux window of `workerId` for the tab `blockId` (claimed, so the
+   * reconcile does not open a second tab for it). */
+  private async openWindowFor(workerId: string, blockId: string): Promise<TmuxWindow> {
+    const worker = this.mgr.containers.get(workerId);
+    if (!worker || worker.userId !== this.userId) throw Object.assign(new Error('Worker not found'), { statusCode: 404 });
+    if (worker.status !== 'running' || !worker.containerId) {
+      throw Object.assign(new Error(`Worker ${worker.displayName} is not running - start it from the Agentor dashboard`), { statusCode: 409 });
+    }
+    const done = this.beginRequest(workerId);
+    try {
+      const window = await this.mgr.containers.createTmuxWindow(workerId);
+      this.claim(workerId, window.id, blockId);
+      return window;
+    } finally {
+      done();
+    }
   }
 
   private scheduleOrderPull(): void {

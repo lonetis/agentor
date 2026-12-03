@@ -96,8 +96,8 @@ export default async function globalSetup(config: FullConfig) {
   if (lastErr) throw lastErr;
   // Wait until either login form is ready or we're redirected
   try {
-    await page.waitForSelector('input[type="email"]', { timeout: 10_000 });
-    await page.fill('input[type="email"]', TEST_ADMIN_EMAIL);
+    await page.waitForSelector('input[name="identifier"]', { timeout: 10_000 });
+    await page.fill('input[name="identifier"]', TEST_ADMIN_EMAIL);
     await page.fill('input[type="password"]', TEST_ADMIN_PASSWORD);
     await page.click('button[type="submit"]');
     // Wait for redirect away from /login

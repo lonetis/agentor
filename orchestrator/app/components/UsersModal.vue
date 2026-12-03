@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { suggestUsername } from '~~/shared/username';
 import { useDialogLabel } from '~/composables/useDialogLabel';
 
 /** Admin user management through the `/api/users` REST API (the same routes as
@@ -13,6 +14,7 @@ interface UserRow {
   id: string;
   email: string;
   name: string;
+  username?: string | null;
   role?: string | null;
   banned?: boolean | null;
   createdAt?: string;
@@ -70,7 +72,7 @@ function close() {
 const creating = ref(false);
 const createLoading = ref(false);
 const createError = ref('');
-const newUser = reactive({ name: '', email: '', password: '', role: 'user' as 'user' | 'admin' });
+const newUser = reactive({ name: '', email: '', username: '', password: '', role: 'user' as 'user' | 'admin' });
 const ROLE_ITEMS = [
   { label: 'User', value: 'user' },
   { label: 'Admin', value: 'admin' },
@@ -81,6 +83,7 @@ function startCreate() {
   createError.value = '';
   newUser.name = '';
   newUser.email = '';
+  newUser.username = '';
   newUser.password = '';
   newUser.role = 'user';
 }
@@ -104,7 +107,13 @@ async function handleCreate() {
   try {
     await $fetch('/api/users', {
       method: 'POST',
-      body: { ...newUser, name: newUser.name.trim(), email: newUser.email.trim() },
+      body: {
+        ...newUser,
+        name: newUser.name.trim(),
+        email: newUser.email.trim(),
+        // Empty: the server derives one from the email (a free variant of its local part).
+        username: newUser.username.trim() || undefined,
+      },
     });
     const email = newUser.email.trim();
     creating.value = false;
@@ -226,6 +235,18 @@ async function submitReset(u: UserRow) {
                     class="w-full"
                   />
                 </UFormField>
+                <UFormField label="Username" hint="Optional - from the email if empty">
+                  <UInput
+                    v-model="newUser.username"
+                    :placeholder="newUser.email.includes('@') ? suggestUsername(newUser.email) : 'username'"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    data-testid="new-user-username"
+                    class="w-full"
+                  />
+                </UFormField>
                 <UFormField label="Password" required hint="Minimum 8 characters">
                   <UInput v-model="newUser.password" type="password" autocomplete="new-password" class="w-full" />
                 </UFormField>
@@ -267,7 +288,10 @@ async function submitReset(u: UserRow) {
                     <UBadge v-if="u.banned" color="error" variant="subtle" class="shrink-0">banned</UBadge>
                     <UBadge v-if="u.id === currentUserId" color="neutral" variant="outline" class="shrink-0">you</UBadge>
                   </div>
-                  <div class="truncate text-xs text-muted" :title="u.email">{{ u.email }}</div>
+                  <div class="truncate text-xs text-muted" :title="u.email">
+                    <span v-if="u.username" class="font-mono" data-testid="user-username">@{{ u.username }}</span>
+                    <span v-if="u.username" aria-hidden="true"> · </span>{{ u.email }}
+                  </div>
                 </div>
                 <!-- Phones: actions wrap onto their own right-aligned line. -->
                 <div v-if="u.id !== currentUserId" class="flex w-full justify-end gap-1 sm:w-auto">

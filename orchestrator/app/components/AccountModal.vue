@@ -4,6 +4,7 @@ export type AccountSection = 'profile' | 'env' | 'ssh' | 'agents' | 'rex' | 'mcp
 </script>
 
 <script setup lang="ts">
+import { normalizeUsername, usernameProblem } from '~~/shared/username';
 import { PREDEFINED_ENV_VAR_KEYS } from '~~/shared/types';
 import type { UserSshKey } from '~~/shared/types';
 import type { TabsItem } from '@nuxt/ui';
@@ -111,7 +112,7 @@ function authError(res: unknown): string | null {
 
 // --- Profile ----------------------------------------------------------------
 
-const profile = reactive({ name: '', email: '' });
+const profile = reactive({ name: '', email: '', username: '' });
 const profileLoading = ref(false);
 const profileError = ref('');
 const profileSuccess = ref('');
@@ -132,11 +133,24 @@ async function handleProfileSave() {
     profileError.value = 'Valid email is required';
     return;
   }
+  const newUsername = normalizeUsername(profile.username);
+  const currentUsername = (u as { username?: string | null }).username ?? '';
+  const usernameChanged = newUsername !== currentUsername;
+  if (usernameChanged) {
+    const problem = usernameProblem(newUsername);
+    if (problem) {
+      profileError.value = problem;
+      return;
+    }
+  }
 
   profileLoading.value = true;
   try {
-    if (newName !== u.name) {
-      const failed = authError(await client.updateUser({ name: newName }));
+    if (newName !== u.name || usernameChanged) {
+      const failed = authError(await client.updateUser({
+        ...(newName !== u.name ? { name: newName } : {}),
+        ...(usernameChanged ? { username: newUsername } : {}),
+      }));
       if (failed) {
         profileError.value = failed;
         return;
@@ -561,6 +575,7 @@ watch(open, async (isOpen) => {
   const u = currentUser.value;
   profile.name = u?.name || '';
   profile.email = u?.email || '';
+  profile.username = (u as { username?: string | null } | undefined)?.username || '';
   profileError.value = '';
   profileSuccess.value = '';
   password.current = '';
@@ -626,7 +641,7 @@ const INPUT_TEXT_ATTRS = { autocomplete: 'off', autocapitalize: 'off', autocorre
                     <div :class="CARD_BODY">
                       <div class="space-y-1">
                         <h3 id="account-profile-heading" class="text-sm font-semibold text-highlighted">Profile</h3>
-                        <p class="text-xs text-muted">Your name and email also sign the git commits of your workers.</p>
+                        <p class="text-xs text-muted">Your name and email also sign the git commits of your workers. You sign in with your email or your username.</p>
                       </div>
                       <div class="grid gap-4 sm:grid-cols-2">
                         <UFormField label="Name" required>
@@ -640,6 +655,23 @@ const INPUT_TEXT_ATTRS = { autocomplete: 'off', autocapitalize: 'off', autocorre
                             autocapitalize="off"
                             autocorrect="off"
                             spellcheck="false"
+                            class="w-full"
+                          />
+                        </UFormField>
+                        <UFormField
+                          label="Username"
+                          required
+                          class="sm:col-span-2"
+                          hint="Lower case letters, digits, - and _"
+                          description="Also the name of your Rex gateway account: changing it changes your Rex SSH address."
+                        >
+                          <UInput
+                            v-model="profile.username"
+                            autocomplete="username"
+                            autocapitalize="off"
+                            autocorrect="off"
+                            spellcheck="false"
+                            data-testid="account-username"
                             class="w-full"
                           />
                         </UFormField>

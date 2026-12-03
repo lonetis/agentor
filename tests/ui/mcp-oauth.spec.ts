@@ -68,7 +68,7 @@ test.describe('MCP OAuth in the browser', () => {
     await page.goto(url.toString());
     await expect(page).toHaveURL(/\/login\?.*sig=/);
     await expect(page.getByTestId('oauth-login-notice')).toBeVisible();
-    await page.fill('input[type="email"]', user.email);
+    await page.fill('input[name="identifier"]', user.email);
     await page.fill('input[type="password"]', user.password);
     await page.click('button[type="submit"]');
 
@@ -93,7 +93,7 @@ test.describe('MCP OAuth in the browser', () => {
 
     await page.goto(consentUrl.pathname + consentUrl.search);
     await expect(page).toHaveURL(/\/login\?.*sig=/);
-    await page.fill('input[type="email"]', user.email);
+    await page.fill('input[name="identifier"]', user.email);
     await page.fill('input[type="password"]', user.password);
     await page.click('button[type="submit"]');
     await expect(page).toHaveURL(/\/oauth\/consent\?/, { timeout: 15_000 });

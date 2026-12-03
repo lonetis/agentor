@@ -11,11 +11,16 @@ const UNAVAILABLE: RexAccountStatus = {
   available: false,
   enabled: false,
   username: '',
+  ssh: { available: false, enabled: false, host: '', port: 0, url: '', hasKey: false },
+  tailscale: { available: false, enabled: false, hostname: '', state: 'disabled' },
+  gatewayStatus: 'off',
+  terminalMode: 'native',
+  createWorkers: true,
+  workerEnvironmentId: null,
   host: '',
   port: 0,
   sshUrl: '',
   hasSshKey: false,
-  gatewayStatus: 'off',
 };
 
 const status = ref<RexAccountStatus | null>(null);
@@ -60,8 +65,9 @@ async function refresh(): Promise<void> {
 }
 
 /**
- * Background refresh while the gateway is starting: no loading state, and a
- * failed request keeps the last status (the next poll tries again).
+ * Background refresh while something is in progress (the gateway starting, a
+ * Tailscale sign-in): no loading state, and a failed request keeps the last
+ * status (the next poll tries again).
  */
 async function poll(): Promise<void> {
   const ticket = ++seq;
@@ -73,13 +79,30 @@ async function poll(): Promise<void> {
   }
 }
 
-/** Turns the user's gateway account on or off. Throws on failure. */
-async function setEnabled(enabled: boolean): Promise<RexAccountStatus> {
+/** Changes the user's Rex settings (only the fields given). Throws on failure. */
+async function update(body: UpdateRexAccountRequest): Promise<RexAccountStatus> {
   const ticket = ++seq;
   saving.value = true;
   try {
-    const body: UpdateRexAccountRequest = { enabled };
     const updated = await $fetch<RexAccountStatus>('/api/account/rex', { method: 'PUT', body });
+    if (ticket === seq) status.value = updated;
+    return updated;
+  } finally {
+    saving.value = false;
+  }
+}
+
+/** Turns SSH access on or off. */
+function setSsh(enabled: boolean): Promise<RexAccountStatus> {
+  return update({ ssh: enabled });
+}
+
+/** Signs the Rex server out of Tailscale (a new sign-in link follows). */
+async function tailscaleLogout(): Promise<RexAccountStatus> {
+  const ticket = ++seq;
+  saving.value = true;
+  try {
+    const updated = await $fetch<RexAccountStatus>('/api/account/rex/tailscale/logout', { method: 'POST' });
     if (ticket === seq) status.value = updated;
     return updated;
   } finally {
@@ -95,6 +118,8 @@ export function useRex() {
     error: readonly(error),
     refresh,
     poll,
-    setEnabled,
+    update,
+    setSsh,
+    tailscaleLogout,
   };
 }

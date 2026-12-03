@@ -16,7 +16,7 @@ on the same container. The orchestrator manages Traefik's lifecycle via dockerod
 
 Workers reach the orchestrator in every firewall mode (private ranges stay open, @docs/environments.md). The orchestrator only accepts worker-self calls whose `Host` is `agentor-orchestrator`, `localhost` or an IP literal, so the name in `worker-endpoint.ts` must match the orchestrator's container name.
 
-Host ports the orchestrator publishes: the dashboard (`127.0.0.1:3000` in the compose files), Traefik's 80/443 and port-mapping entrypoints (below), and the Rex gateway's sshd on `0.0.0.0:REX_GATEWAY_PORT` (default 2222) — published by the gateway container itself, not through Traefik. A taken gateway port leaves the gateway in `error` (shown in Account → Rex and System Settings) without affecting Traefik.
+Host ports the orchestrator publishes: the dashboard (`127.0.0.1:3000` in the compose files), Traefik's 80/443 and port-mapping entrypoints (below), and the Rex gateway's sshd on `0.0.0.0:REX_GATEWAY_PORT` (default 2222; none with `REX_GATEWAY_SSH=off`) — published by the gateway container itself, not through Traefik. Rex's Tailscale access publishes nothing: each user's Rex server is a device in the user's own tailnet (userspace, built into Rex) and dials out to Tailscale (@docs/rex.md). A taken gateway port leaves the gateway in `error` (shown in Account → Rex and System Settings) without affecting Traefik.
 
 ## Port Mappings
 

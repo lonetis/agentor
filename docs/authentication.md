@@ -1,12 +1,27 @@
 # Authentication & Authorization
 
-Agentor uses [better-auth](https://www.better-auth.com/) with its admin plugin for email/password authentication and role-based access control, and as an OAuth 2.1 authorization server for MCP clients (see **OAuth 2.1 Provider (MCP clients)** below and @docs/mcp.md). All API endpoints and WebSocket connections are protected by default. Public (no session): `/api/health`, `/api/setup/**`, `/api/auth/**`, `/api/docs`, and the root OAuth discovery documents under `/.well-known/`. Self-authenticating (no session, own check): `/api/worker-self/**` (the calling worker, by source IP + worker token — see **Worker-Self Endpoints**) and `/api/rex-gateway/**` (the Rex gateway — see **Rex Gateway**). `/mcp` authenticates with OAuth access tokens.
+Agentor uses [better-auth](https://www.better-auth.com/) with its admin and username plugins for email-or-username/password authentication and role-based access control, and as an OAuth 2.1 authorization server for MCP clients (see **OAuth 2.1 Provider (MCP clients)** below and @docs/mcp.md). All API endpoints and WebSocket connections are protected by default. Public (no session): `/api/health`, `/api/setup/**`, `/api/auth/**`, `/api/docs`, and the root OAuth discovery documents under `/.well-known/`. Self-authenticating (no session, own check): `/api/worker-self/**` (the calling worker, by source IP + worker token — see **Worker-Self Endpoints**) and `/api/rex-gateway/**` (the Rex gateway — see **Rex Gateway**). `/mcp` authenticates with OAuth access tokens.
 
 ## First-Run Setup
 
-On a fresh install, the SQLite auth database is empty. Navigating to any page redirects to `/setup`, where the first user is created and automatically promoted to `admin`. This is the only way to create the initial admin — the `create-admin` endpoint is disabled once any user exists (returns 409).
+On a fresh install, the SQLite auth database is empty. Navigating to any page redirects to `/setup`, where the first user is created as `admin` (`create-admin` uses the admin plugin's create-user server-side). This is the only way to create the initial admin — the `create-admin` endpoint is disabled once any user exists (returns 409).
+
+**There is no self-registration**: `emailAndPassword.disableSignUp` turns off better-auth's `/api/auth/sign-up/email` (400 even from a trusted origin), so accounts come only from the setup and from admins (`/api/users`, the admin plugin). Before, anyone who could reach the dashboard could create a regular account there.
+
+The setup form asks for a username too (prefilled from the email's local part until edited; `create-admin` / `create-admin-passkey-token` accept `username`, default the local part).
 
 After the initial admin, additional users (with `user` or `admin` role) can be created by an existing admin via the Users modal in the sidebar (or the `create_user` MCP tool), both backed by the `/api/users` REST API.
+
+## Usernames
+
+Every user has a **username** (better-auth `username` plugin, column `user.username`, unique; `displayUsername` is off). Rules (`shared/username.ts`, shared by the dashboard hints and the server; the plugin's `usernameValidator` applies the same after lower-casing, so `/api/auth/update-user` and internal-adapter writes follow them too): lower case, 2–31 characters, a letter first, then letters, digits, `-` and `_`; names of system accounts of the worker image (`root`, `agent`, `sshd`, `docker`, …) and Agentor's own (`rex`, `agentor`) are reserved. Uppercase input is lower-cased.
+
+- **Sign-in**: the login field takes an email or a username (no `@` → `POST /api/auth/sign-in/username`).
+- **Created**: `POST /api/users` takes an optional `username`; without one the email's local part (folded to the rules) or its first free numbered variant is used. A requested name that is invalid → 400, taken → 409. A better-auth `databaseHooks.user.create.before` gives users created through better-auth's own endpoints (admin `create-user`, sign-up) the same derived name.
+- **Changed**: by the user (Account → Profile, `PATCH /api/account/profile { username }` or better-auth's `update-user`) and by admins (`PATCH /api/users/:id`). 409 when taken.
+- **Rex**: the username is the user's Unix account on the Rex gateway; a change renames the account (@docs/rex.md → Per-user accounts).
+- **Existing users** (created before usernames) get one at startup (`backfillUsernames`): the name of their Rex gateway account if they had one (so their Rex host entry keeps working), else the email's local part — a free variant when taken.
+- Returned by `/api/account/me`, `/api/users` and the session (`user.username`).
 
 ## Roles
 
@@ -219,16 +234,17 @@ The proxy forwards only `Content-Type`, `Accept` and `Content-Length` request he
 The Rex terminal gateway (`agentor-rex`, see @docs/networking.md and @docs/worker.md) authenticates its calls back to the orchestrator with **two factors**, checked by `RexGatewayManager.authenticate(token, remoteAddress)`:
 
 1. **Source address** — the request must come from the gateway container's IP on `agentor-rex-net` (taken from the socket, never from headers; re-resolved at most once a second when unknown, e.g. right after a restart). Anything else → 403 "Only the Rex gateway may call this endpoint" — checked first, so a caller from the host or a worker learns nothing about tokens.
-2. **Token** — the gateway token of a user with Rex enabled (`users/<userId>/rex.json`, mode 0600; 32 random bytes, base64url; compared in constant time via a hash). It is rotated whenever the user turns Rex on again. A missing, invalid or revoked token → 401.
+2. **Token** — the gateway token of a user with Rex access (SSH or Tailscale on; `users/<userId>/rex.json`, mode 0600; 32 random bytes, base64url; compared in constant time via a hash). It is rotated whenever the account comes back after all access was off. A missing, invalid or revoked token → 401.
 
 The gateway runs only on `agentor-rex-net` (the orchestrator joins it as well), never on `agentor-net`, so gateway accounts cannot reach workers' unauthenticated services, and its `agentor.managed=rex` label keeps it out of worker discovery and worker-self IP resolution. Workers cannot call `/api/rex-gateway/**` (worker policy).
 
-- **Bans**: a banned user (better-auth admin ban, read from the auth database; an expired ban no longer counts) is treated as having Rex off — both routes refuse (403 / close 4403; a deleted user → 401 / 4401) and the gateway sync removes the account within one 15 s tick; unbanning restores it while Rex is still enabled.
+- **Bans**: a banned user (better-auth admin ban, read from the auth database; an expired ban no longer counts) is treated as having Rex off — the gateway routes refuse (403 / close 4403; a deleted user → 401 / 4401) and the gateway sync removes the account within one 15 s tick; unbanning restores it while Rex access is still on.
 - **Startup**: until the Rex store and the worker list are loaded, `authenticate()` answers 503 (the attach socket closes with 1013, which the client retries); after that it waits up to 10 s for the first gateway sync.
 - **`POST /api/rex-gateway/windows`** (public prefix, self-authenticating; tag Internal, `x-mcp: false`): `Authorization: Bearer <token>`; the worker must belong to the token's user (404 otherwise) and run (409); 503 while the orchestrator starts.
+- **`POST /api/rex-gateway/sessions`** (same authentication): creates a worker **owned by the token's user** for a session the user created in Rex, with the same validation as `POST /api/containers` for that user (no mounts, no SSH keys; the environment must be the default or the user's own — a chosen environment that is gone falls back to the default); 409 when the user turned it off.
 - **`/ws/rex/attach/:workerId/:windowId?token=…`**: the token as a query parameter (never logged) + the gateway source address + worker ownership; closes with 4400 bad URL, 4401 bad / revoked token, 4403 not from the gateway, not the user's worker or a banned user, 4404 worker not running or window gone, 1011 attach failed or the windows could not be listed, 1013 orchestrator still starting. The attach client (`agentor-attach`) exits only on 4404; on 4400 / 4401 / 4403 it keeps the message on screen and retries every 30–60 s (re-reading the token), on 1011 / 1013 it reconnects quickly.
-- **Provisioning**: the token reaches the gateway account through `ensure-user` (input in a root-only exec environment variable, not argv or stdin; written as the user with mode 0600), which also records the owning Agentor user id — an account registered to a different owner is wiped and recreated. A gateway account accepts SSH logins only with the user's inbound SSH public key (Account → SSH, `PUT /api/account/ssh-key`); disabling Rex, a ban or deleting the user removes the account. Gateway accounts can reach only Docker's DNS and the orchestrator's port (see @docs/rex.md → Egress).
-- **`GET` / `PUT /api/account/rex`** are ordinary session routes (Account tag; denied to workers).
+- **Provisioning**: the token reaches the gateway account through `ensure-user` (input in a root-only exec environment variable, not argv or stdin; written as the user with mode 0600), which also records the owning Agentor user id — an account registered to a different owner is wiped and recreated. A gateway account accepts SSH logins only while the user's SSH access is on (group `agentor-rex-ssh`) and only with the user's inbound SSH public key (Account → SSH, `PUT /api/account/ssh-key`). Tailscale access makes the account's Rex server a device in the user's own tailnet, which only the Tailscale login that signed it in may reach (Rex's node-owner rule); the one-time auth key is never stored. Turning all access off, a ban or deleting the user removes the account. Gateway accounts can reach only Docker's DNS and the orchestrator's port — plus public internet addresses while Tailscale access is on (see @docs/rex.md → Egress).
+- **`GET` / `PUT /api/account/rex`** and **`POST /api/account/rex/tailscale/logout`** are ordinary session routes (Account tag; denied to workers).
 
 ## Multi-User Hardening
 
@@ -242,7 +258,7 @@ What keeps users — and the code their workers run — apart:
 - **Traefik** mounts only `<DATA_DIR>/traefik/` (read-only), never the users' keys, tokens or the auth database.
 - **Exports** leave out agent logins, the VS Code tunnel login, SSH host keys, the git CLIs' and Docker's credential stores, `/tmp` and the worker token (@docs/production.md).
 - **Deleted users** lose their workers, volumes and routes at once; **banned users** lose Rex access and the platform proxy / worker MCP (401).
-- **Rex gateway accounts** reach only Docker's DNS and the orchestrator.
+- **Rex gateway accounts** reach only Docker's DNS and the orchestrator (with Tailscale access also public internet addresses, never private ranges).
 
 **Residual risks** (by design, or not addressed yet):
 

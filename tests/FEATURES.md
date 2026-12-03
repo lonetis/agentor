@@ -11,15 +11,16 @@ Section numbers are stable: §8–§10 (Capabilities, Instructions, Init Script 
 ### 0.1 First-run Setup
 - `/api/setup/status` is public and returns `{ needsSetup, passkeysEnabled, mcpUrl }` (`mcpUrl` = the OAuth-protected MCP server URL, or `null` when MCP is disabled)
 - When no users exist, navigating to any dashboard URL redirects to `/setup`
-- Setup page shows the Agentor mark above the "Welcome to Agentor" heading and asks for name, email, password, confirm password
+- Setup page shows the Agentor mark above the "Welcome to Agentor" heading and asks for name, email, username (`setup-username`, follows the email's local part until edited, rule hints), password, confirm password
 - Password must be at least 8 characters; passwords must match
-- `/api/setup/create-admin` creates the first user with role = `admin`, auto-signs them in, and redirects to `/`
+- `/api/setup/create-admin` creates the first user with role = `admin` (optional `username`, default the email local part; invalid → 400), auto-signs them in, and redirects to `/`
 - Once any user exists, `/api/setup/create-admin` returns 409
+- **No self-registration**: better-auth's `POST /api/auth/sign-up/email` is disabled (an error even from a trusted origin, no account created); accounts come only from the setup and from admins (`/api/users`, the admin plugin's create-user)
 - Setup page redirects to `/login` when setup is already complete
 
 ### 0.2 Login
 - Navigating to any protected URL while unauthenticated redirects to `/login`
-- Login page renders the Agentor mark above the "Agentor" / "Orchestrator" heading, email + password fields and a Sign in button
+- Login page renders the Agentor mark above the "Agentor" / "Orchestrator" heading, an **Email or username** field (`name="identifier"`) + password field and a Sign in button; input with an `@` signs in by email, anything else by username
 - `/login` is public (bypasses the auth middleware)
 - Incorrect credentials show an error message, no redirect
 - Correct credentials redirect to `/` (dashboard) via full page reload
@@ -35,6 +36,15 @@ Section numbers are stable: §8–§10 (Capabilities, Instructions, Init Script 
 - Admin role sees every user's resources; user role sees only their own + the built-in default environment
 - `/api/auth/admin/*` endpoints (create, list, setRole, remove, ban/unban) are restricted to admins
 - Callers acting from inside a worker (platform proxy, worker MCP — §31) always act with the role `user`, even when the worker's owner is an admin
+
+### 0.4a Usernames
+- Every user has a unique **username** (better-auth `username` plugin): lower case, 2–31 characters, a letter first, then letters, digits, `-`, `_`; names of system accounts (`root`, `agent`, `sshd`, `docker`, …) and `rex` / `agentor` are reserved; input is lower-cased
+- Signs in like the email (`POST /api/auth/sign-in/username`, the login page's identifier field)
+- Created with an optional `username` (`POST /api/users`, setup); without one the email's local part (folded to the rules) or its first free numbered variant (`name2`, …) is used; a requested invalid name → 400, a taken one → 409
+- Changed by the user (Account → Profile, `PATCH /api/account/profile`, better-auth `update-user` with the same rules) and by admins (`PATCH /api/users/:id`); taken → 409, invalid → 400
+- Returned by `/api/account/me`, `/api/users` and the session
+- Names the user's Rex gateway account; a change renames it (§33.2)
+- Users created before usernames existed get one at startup: their Rex gateway account's name if they had one, else the email's local part (free variant when taken)
 
 ### 0.5 Resource Ownership
 - Every resource shares a consistent, extensible base shape — `id` (UUID v4), `createdAt`, `updatedAt` — and user-owned resources additionally carry `userId` (a shared `BaseResource` / `UserOwnedResource` in `orchestrator/shared/types.ts`). New optional fields can be added later without breaking the base.
@@ -61,8 +71,8 @@ Section numbers are stable: §8–§10 (Capabilities, Instructions, Init Script 
 
 ### 0.8 Users Modal (Admin Only)
 - "Users" in the System tab's Tools card opens the modal (dialog named "Users"); Close in the header
-- Lists all users: avatar, name, role badge (`admin` / `user`), `banned` badge, `you` badge for the current user, email; each row carries `data-user-row="<email>"`
-- **New user** button opens an inline form ("New user": Name, Email, Password with hint "Minimum 8 characters", Role) with **Create** / Cancel; errors inline (`role="alert"`)
+- Lists all users: avatar, name, role badge (`admin` / `user`), `banned` badge, `you` badge for the current user, `@username` (`user-username`) and email; each row carries `data-user-row="<email>"`
+- **New user** button opens an inline form ("New user": Name, Email, optional Username (`new-user-username`, placeholder = the suggestion from the email), Password with hint "Minimum 8 characters", Role) with **Create** / Cancel; errors inline (`role="alert"`)
 - Row actions (not on your own row): **Make admin** / **Demote**, **Reset password** (toggles an inline form with a "New password" field and **Set password**, `aria-expanded`), **Delete** (confirm dialog "Delete <email>?" → **Delete**; the account, its sessions and all of its workers, environments, keys and settings are removed)
 - Success notices (`role="status"`): "Created <email>", "Deleted <email>", "Password updated for <email>"; per-row busy states
 - Backed by the `/api/users` REST API (§24.19) — the same routes the MCP user tools use; errors (e.g. duplicate email, demoting yourself) are shown in the modal (`role="alert"`)
@@ -76,7 +86,7 @@ Section numbers are stable: §8–§10 (Capabilities, Instructions, Init Script 
 - Dialog named "Account settings" with Close in the header; full-screen sheet on phones
 - Sections are tabs (`role="tab"`) in a tab list named "Account sections": **Profile & security** (default), **Environment variables**, **SSH**, **Agent logins**, **Rex**, **MCP access** (only when MCP is enabled). Vertical side nav from 768px, a horizontally scrollable tab row on phones. Hidden panels stay in the DOM with `hidden` — click the tab first. Other dialogs can open the modal on a given section (e.g. "Manage SSH keys" → SSH)
 - **Profile & security**
-  - **Profile**: Name, Email ("Your name and email also sign the git commits of your workers."), **Save profile**. Email changes apply immediately (no verification email).
+  - **Profile**: Name, Email, Username (`account-username`; "Also the name of your Rex gateway account: changing it changes your Rex SSH address."; invalid names are refused before sending), **Save profile**. Email changes apply immediately (no verification email).
   - **Password**: heading "Change password" (Current password + New password + Confirm new password) or "Set a password" when the user has none (no current password; hint "Minimum 8 characters" shown only then). Server rejects a wrong current password. **Remove password** (only when a passkey exists) → confirm "Remove your password?" → **Remove password**
   - **Passkeys** (when enabled, §0.12)
 - **Environment variables** — stored per user as one uniform list of `{key, value}` pairs keyed by the env var NAME (no hardcoded fields); a failed load shows `env-load-error` with Retry
@@ -218,7 +228,7 @@ Section numbers are stable: §8–§10 (Capabilities, Instructions, Init Script 
 - A pane tab hidden behind another tab of its group stops polling (Apps instances 5s, Desktop / Editor status 5s, tmux windows 3s) and refreshes at once when shown again; pane contents stay mounted, so sockets and iframes survive
 - The worker list (10s), the archived list, port mappings (10s), domain mappings (10s), worker metrics (10s) and usage (5 min) each run on one shared poller however many components use them; an unchanged result is not re-rendered, and a failed port / domain mapping poll keeps the last list. Polls never overlap; the app type list is fetched once per page load; the environment list is one shared list fetched once per page and after each change
 - Worker-list poll results are held back while a card is being dragged (the list never jumps back mid-drag)
-- The Rex account status polls every 2s while the gateway is `starting` and the Rex section is shown (§33.5)
+- The Rex account status polls every 2s while the gateway is `starting` or the Tailscale device is not running yet, as long as the Rex section is shown (§33.5)
 
 ### 1.10 Quick switcher
 - ⌘K on Apple keyboards, Ctrl+K elsewhere, toggles a dialog named "Quick switcher" (search field "Search workers and actions…"); it does not open on top of another open dialog, and off Apple keyboards a focused terminal keeps Ctrl+K (the shell's kill-line)
@@ -509,7 +519,7 @@ The init-script preset library (built-in `claude` / `codex` / `antigravity` pres
 - Domain Mapping section: "Reserved for the dashboard (no mappings)" lists the dashboard host and the public-URL host (§13.7)
 - Logging section exposes `LOG_LEVEL`, `LOG_MAX_SIZE`, `LOG_MAX_FILES`
 - Authentication section: `BETTER_AUTH_SECRET` (status badge — value never returned), `BETTER_AUTH_URL` (public URL / OAuth issuer; `(auto)` when derived), `MCP_ENABLED` (the MCP URL, or `disabled — <reason>`), `BETTER_AUTH_TRUSTED_ORIGINS`, `BETTER_AUTH_RP_ID` (auto-derived values or "passkeys disabled")
-- Rex Gateway section: `REX_GATEWAY` (mode), `REX_GATEWAY_PORT`, `REX_GATEWAY_HOST` (host shown to users), `REX_GATEWAY_EGRESS`, gateway status, users with Rex enabled
+- Rex Gateway section: `REX_GATEWAY` (mode), `REX_GATEWAY_PORT`, `REX_GATEWAY_HOST` (host shown to users), `REX_GATEWAY_EGRESS`, `REX_GATEWAY_SSH`, `REX_GATEWAY_TAILSCALE`, `REX_TAILSCALE_CONTROL_URL`, gateway status, users with Rex access
 - Sections and item types render generically (new server sections appear without client changes); per item: label + env var key (monospace) + value
   - Status type: coloured badge (configured / running = success, starting = warning, error = error)
   - Boolean type: badge (enabled/disabled)
@@ -1002,12 +1012,12 @@ Every pane type supports **multiple simultaneous instances**. The Terminal, Desk
 - `GET /api/agent-api-domains`, `GET /api/package-manager-domains`
 
 ### 24.15a Per-user Account
-- `GET /api/account/me`, `PATCH /api/account/profile` (name / email; taken email → 409; role ignored)
+- `GET /api/account/me`, `PATCH /api/account/profile` (name / email / username; taken email or username → 409, invalid username → 400; role ignored)
 - `GET /api/account/oauth-apps`, `DELETE /api/account/oauth-apps/:clientId` (404 when not authorized)
 - `GET` / `PUT /api/account/env-vars` — uniform `{ envVars: [{ key, value }] }` list, PUT replaces it; keys `[A-Z_][A-Z0-9_]*`, unique, and not reserved (400 otherwise) — reserved are the orchestrator-provided names (`/api/worker-env-vars`, incl. `AGENTOR_WORKER_TOKEN`), `HOME` / `PATH` / `USER`, and the names the worker boot depends on (`PHASE_*`, `BASH_ENV`, `ENV`, `IFS`, `TMUX*`, internal `AGENTOR_*`; tunables such as `AGENTOR_SETUP_TIMEOUT` are allowed); owner-only
 - `GET` / `PUT /api/account/ssh-key` — inbound public key `{ sshPublicKey }` in `<DATA_DIR>/users/<userId>/ssh/authorized_keys` (empty → empty file; > 64 KiB → 400); read live by workers (SSH app) and the Rex gateway
 - `/api/account/ssh-keys/**` — outbound SSH key library (§32.1)
-- `GET` / `PUT /api/account/rex` — Rex gateway access (§33.5)
+- `GET` / `PUT /api/account/rex`, `POST /api/account/rex/tailscale/logout` — Rex gateway access (§33.5)
 - `GET /api/account/agent-credentials`, `DELETE /api/account/agent-credentials/:agentId` (unknown agent → 400)
 - `GET /api/account/credentials`, `POST /api/account/set-password`, `POST /api/account/remove-password` (§0.12)
 - **Scoping**: strictly per user; a worker inherits only its owner's env vars and credentials. Account routes are never available from inside a worker (§31.2)
@@ -1035,7 +1045,7 @@ Every pane type supports **multiple simultaneous instances**. The Terminal, Desk
 - See §31.3 (routes, gates, browser rejection, platform proxy, worker MCP)
 
 ### 24.19 Users (admin)
-- `GET /api/users`; `POST /api/users` `{ name, email, password?, role? }` (email lowercased, password ≥ 8, role `admin | user`; duplicate → 409); `PATCH /api/users/:id` (name, email (409), role; demoting yourself → 400); `PUT /api/users/:id/password` `{ newPassword }` (yours → 400); `DELETE /api/users/:id` (deletes sessions, then removes their workers, volumes and mappings and sweeps all their data incl. SSH keys and the Rex account before answering; yourself → 400)
+- `GET /api/users`; `POST /api/users` `{ name, email, username?, password?, role? }` (email lowercased, username per §0.4a, password ≥ 8, role `admin | user`; duplicate email / username → 409); `PATCH /api/users/:id` (name, email (409), username (409 / 400), role; demoting yourself → 400); `PUT /api/users/:id/password` `{ newPassword }` (yours → 400); `DELETE /api/users/:id` (deletes sessions, then removes their workers, volumes and mappings and sweeps all their data incl. SSH keys and the Rex account before answering; yourself → 400)
 - Every route: 401 unauthenticated, 403 for non-admins, 404 unknown user
 
 ### 24.20 Rex gateway internal route
@@ -1333,57 +1343,66 @@ Every pane type supports **multiple simultaneous instances**. The Terminal, Desk
 ## 33. Rex Terminal Gateway
 
 ### 33.1 Gateway container
-- Optional **one SSH endpoint** for the Rex terminal app: each of a user's workers becomes a Rex session, each tmux window a tab
-- Config (`.env.example`): `REX_GATEWAY` = `auto` (default — the container exists while at least one user has Rex enabled) | `off`; `REX_GATEWAY_PORT` (default `2222`, published on all interfaces); `REX_GATEWAY_HOST` (host shown to users; default: the public URL's host); `REX_GATEWAY_EGRESS` = `local` (default) | `any`. Invalid values fail orchestrator startup
-- Container `agentor-rex` (label `agentor.managed=rex` — never treated as a worker, nor routed by Traefik), image = the worker image, run as root with the gateway entrypoint and its own health check, `Init`, `no-new-privileges`, `NET_ADMIN` when egress is `local`; volume `agentor-rex-data` at `/var/lib/agentor-rex` (host keys and user homes survive restarts and recreates; known_hosts stays valid); only on the network `agentor-rex-net`, which the orchestrator joins with the alias `agentor-orchestrator` (the gateway is NOT on `agentor-net`)
-- Recreated when the worker image, port, egress mode or container spec version changes; removed when no (unbanned) user has Rex enabled or `REX_GATEWAY=off`; adopted (not recreated) after an orchestrator restart; the orchestrator leaves `agentor-rex-net` again when no gateway is wanted
+- Optional Rex server **per user** for the Rex terminal app: each of a user's workers becomes a Rex session, each tmux window a tab; users reach their server over **SSH** (one endpoint for everyone) and/or **Tailscale** (their server joins their own tailnet with Rex's built-in Tailscale) — each switched on separately
+- Config (`.env.example`): `REX_GATEWAY` = `auto` (default — the container exists while at least one user has Rex access) | `off`; `REX_GATEWAY_PORT` (default `2222`, published on all interfaces); `REX_GATEWAY_HOST` (host shown to users; default: the public URL's host); `REX_GATEWAY_EGRESS` = `local` (default) | `any`; `REX_GATEWAY_SSH` = `on` (default) | `off` (no published port, no SSH access); `REX_GATEWAY_TAILSCALE` = `auto` (default) | `off`; `REX_TAILSCALE_CONTROL_URL` (empty = Tailscale, e.g. Headscale). Invalid values fail orchestrator startup
+- Container `agentor-rex` (label `agentor.managed=rex` — never treated as a worker, nor routed by Traefik), image = the worker image, run as root with the gateway entrypoint and its own health check, `Init`, `no-new-privileges`, `NET_ADMIN` when egress is `local`; volume `agentor-rex-data` at `/var/lib/agentor-rex` (host keys, user homes incl. each Rex server's Tailscale login, registry); only on the network `agentor-rex-net`, which the orchestrator joins with the alias `agentor-orchestrator` (the gateway is NOT on `agentor-net`)
+- Recreated when the worker image, the published port, egress mode or container spec version changes; removed when no (unbanned) user has Rex access or `REX_GATEWAY=off`; adopted (not recreated) after an orchestrator restart; the orchestrator leaves `agentor-rex-net` again when no gateway is wanted
 - An orchestrator self-update creates the replacement on its primary network and connects `agentor-rex-net` afterwards, so the update works on Docker < 25 too
 - Each orchestrator labels its gateway with an owner id and never touches another installation's gateway (it reports an error naming `docker rm -f agentor-rex` instead)
 - Gateway logs are collected with source `rex` (§23)
+- Uses Rex's official pieces where they fit: per-account **personal servers** reached over SSH, Rex's **built-in Tailscale** (`rex server tailscale on|off|rename|logout`); Rex's login server and shared server are not used (documented in docs/rex.md)
 
-### 33.2 Accounts & SSH
-- Turning Rex on creates a Unix account for the user (group `agentor-rex`, home on the volume), username derived from the email's local part (lower-case, unique, avoiding system and other users' names — also when two users enable Rex at the same moment: all Rex store changes run on one queue); the account records its owning user, so an account registered to another owner is wiped (home, processes, temp files) and created fresh instead of being inherited; the account's `authorized_keys` is the user's **inbound SSH public key** (Account → SSH) — kept in sync when it changes (old key refused)
-- sshd: key-only, `AllowGroups agentor-rex` (the `agent` and system accounts are refused), local forwarding only (needed for Rex's Unix-socket forward; remote forwards, X11, agent forwarding and tunnels off), `REX_AUTOSTART=0`
-- Each account runs its own Rex server (restarted by a watchdog); turning Rex off deletes the account and its sessions (workers and tmux windows are untouched) — the account is locked first, its processes killed until none are left, then `userdel` runs and its home and temp files go; the registry entry is dropped only after that (a failure is retried, the username stays); turning it on again keeps the username and issues a new internal token (the old token stops working)
-- **Bans**: a banned user's Rex access counts as off — attach and window routes refuse (4403 / 403), the account is removed within one sync tick (15 s), and unbanning restores it while Rex is still enabled
-- Egress `local`: gateway accounts can reach only Docker's DNS and the orchestrator's own address on its port — not workers, not the Docker host behind the bridge gateway, not other accounts' loopback services, not the internet (IPv6 blocked too); the orchestrator pushes its current address to the gateway, which re-applies it after a restart; worker-self routes refuse the gateway (401)
-- `users/<id>/rex.json` (0600) holds `{ enabled, username, token }`; tokens never appear in logs; deleting a user removes their record and gateway account
+### 33.2 Accounts, SSH and Tailscale
+- The gateway account is named after the user's **username** (§0.4a); the account records its owning user, so an account registered to another owner is wiped (home, processes, temp files) and created fresh instead of being inherited
+- A **username change** renames the account (`rename-user`: uid, home and the Rex server's Tailscale login move along; the server restarts and the sessions are recreated); the new name logs in, the old one no longer does; a name that is an image account is reported (choose another username)
+- **SSH access**: the account joins `agentor-rex-ssh`, the only group sshd admits; its `authorized_keys` is the user's inbound SSH public key (Account → SSH), kept in sync when it changes (old key refused); key-only, local forwarding only (needed for Rex's Unix-socket forward; remote forwards, X11, agent forwarding and tunnels off), `REX_AUTOSTART=0`. With SSH access off the account refuses SSH logins (empty `authorized_keys`, not in the group) — also while Tailscale keeps it alive
+- **Tailscale access**: the account's Rex server starts its built-in Tailscale as device `tailscaleHostname` (default `agentor-<username>`, one DNS label) — at runtime, without a restart; Rex's state (`starting`, `needs_login` with a sign-in link, `running` with the device's address and owner) is shown in Account → Rex; a one-time auth key enrolls the device without the browser (used once, never stored); renaming changes the device name; signing out forgets the device and starts a new sign-in; only the Tailscale login that signed the device in may connect. Restarts of the server (watchdog, entrypoint, the account shell's repair) keep Tailscale on through the start flags
+- Each account runs its own Rex server (restarted by a watchdog); turning the last kind of access off deletes the account and its sessions (workers and tmux windows are untouched) — locked first, its processes killed until none are left, then `userdel`, home and temp files removed; the registry entry is dropped only after that (a failure is retried); turning access on again keeps the name and issues a new internal token (the old token stops working)
+- **Bans**: a banned user's Rex access counts as off — attach and gateway routes refuse (4403 / 403), the account is removed within one sync tick (15 s), and unbanning restores it while access is still on
+- Egress `local`: gateway accounts can reach only Docker's DNS and the orchestrator's own address on its port — not workers, not the Docker host behind the bridge gateway, not other accounts' loopback services, not the internet (IPv6 blocked too); accounts with Tailscale access on may additionally reach public IPv4 addresses (never private, shared or reserved ranges); the orchestrator pushes its current address to the gateway, which re-applies it after a restart; worker-self routes refuse the gateway (401)
+- `users/<id>/rex.json` (0600) holds `{ ssh, tailscale, tailscaleHostname, terminalMode, createWorkers, workerEnvironmentId, username, token }` (older `{ enabled }` files read as SSH access); tokens and auth keys never appear in logs; deleting a user removes their record and gateway account
 
 ### 33.3 Session / tab sync
-- Agentor → Rex (every 5 s per enabled user plus on worker events, debounced; backoff up to 60 s on errors; a restarted Rex server triggers a full resync):
+- Agentor → Rex (every 5 s per user with Rex access plus on worker events, debounced; backoff up to 60 s on errors; a restarted Rex server triggers a full resync):
   - every non-archived worker → one session labelled with its display name, **in worker order**; reorder and rename follow within ~1 s
   - every tmux window of a running worker → one tab (block label `agentor:<workerId>:@N`, tab label = window name) attached through `agentor-attach`; new / closed windows appear / disappear within ~1–2 s
   - a stopped worker → one placeholder tab whose text follows the worker's state (stopped, starting, error, removing); restart restores the real tabs; sessions are created together with this tab, so no empty, unlabelled session is ever left behind
   - archived or deleted worker → session destroyed; unarchive brings it back; rebuild remaps the tabs to the new container
 - Rex → Agentor:
+  - **a session the user creates in Rex becomes a worker** (`createWorkers`, default on): named after the session's label, in the chosen environment (`workerEnvironmentId`: the default or one of the user's own), created once per session; its first tab's shell calls `POST /api/rex-gateway/sessions` and attaches to the new worker's main window (no second tab for it); another tab of the session gets a new window; a session created without tabs is adopted from its `session_created` event; sessions that existed before are never touched; with the setting off a new session stays a plain gateway shell
+  - **renaming a session renames its worker** (display name; the manager's own label changes are ignored); closing a session keeps the worker (the session comes back)
   - closing a mapped tab (or a split pane) kills its tmux window (after 750 ms) — never window 0, whose tab reopens; destroying a whole session leaves the windows alone
   - a tab whose attach program **exited** (Rex reports `child_exited` first) is not a user close: its tmux window stays and the tab is reopened (backing off 2 s → 60 s if it keeps exiting); dead tabs are found and replaced, also after a restart or an event-stream gap
   - when a worker's windows cannot be listed (exec error, timeout) its tabs are left alone and kills / renames are retried, instead of treating it as "no windows"
-  - renaming a tab renames the tmux window (sanitized to `[A-Za-z0-9_-]`); renaming a session is reverted to the worker's display name
+  - renaming a tab renames the tmux window (sanitized to `[A-Za-z0-9_-]`)
   - moving a session reorders the workers (the user's sessions trade global positions, §24.2); a move the user makes right after a dashboard reorder is kept (the manager's own moves are recognised by their session + target pair)
-  - **user-opened tabs / splits** in a worker's session: the account shell calls `POST /api/rex-gateway/windows` `{ workerId, blockId }` (Bearer token, gateway source address; 401 bad token, 403 not the gateway, 400 bad body, 404 unknown / foreign worker, 409 not running) → a new tmux window is created and claimed, the tab relabels itself and attaches — no duplicate tab is added by the sync; without a worker it falls back to a login shell
+  - **user-opened tabs / splits** in a worker's session: the account shell calls `POST /api/rex-gateway/windows` `{ workerId, blockId }` (Bearer token, gateway source address; 401 bad token, 403 not the gateway, 400 bad body, 404 unknown / foreign worker, 409 not running) → a new tmux window is created and claimed, the tab relabels itself and attaches — no duplicate tab is added by the sync
+- `POST /api/rex-gateway/sessions` `{ sessionId, blockId, label }` (same authentication; 400 bad body, 409 turned off / sync not running) → `201 { workerId, id: '@N', index, name, created }` once the worker's main window exists (≤ ~150 s)
 - The gateway ignores workers that do not belong to the account's user (ownership checked on every kill / rename / reorder)
 
-### 33.4 Attach
-- `agentor-attach <workerId> <@N>` (in the gateway) connects to `WS /ws/rex/attach/:workerId/:windowId?token=…` (`@N` or `%40N`): requires a valid Rex token **and** the gateway's address on `agentor-rex-net` **and** ownership of the worker
-- The server attaches a per-tab tmux session that links the window (`status off`, `prefix None`, `destroy-unattached on`, `TERM=xterm-256color`, `COLORTERM=truecolor`), so the tab shows exactly the worker's window, resizes it, and ends when the window is killed
-- Close codes: 4400 bad URL, 4401 bad / revoked token (or deleted user), 4403 not from the gateway (host or worker), not the user's worker, or a banned user, 4404 window or worker gone, 1011 attach failed or the windows could not be listed, 1013 the orchestrator is still starting; the client exits only on 4404 (Rex closes the tab); on 4400 / 4401 / 4403 (and missing config files) it keeps the message on screen and retries every 30–60 s, re-reading the token; on 1011 / 1013 / network errors it reconnects quickly with backoff; input typed before the first output is sent once connected
-- After an orchestrator restart the attach and window routes answer 503 / close 1013 until the Rex store and worker list are loaded (then wait up to 10 s for the first sync), and the account shell waits up to 45 s for the orchestrator, so reconnecting tabs survive the restart
+### 33.4 Attach and terminal modes
+- `agentor-attach <workerId> <@N>` (in the gateway) connects to `WS /ws/rex/attach/:workerId/:windowId?token=…&cols=…&rows=…[&history=1]` (`@N` or `%40N`): requires a valid Rex token **and** the gateway's address on `agentor-rex-net` **and** ownership of the worker; `history=1` only until the tab first showed output
+- The server attaches a per-tab tmux session that links the window (`status off`, `prefix None`, `destroy-unattached on`, `COLORTERM=truecolor`), created at the tab's size, so the tab shows exactly the worker's window, resizes it, and ends when the window is killed
+- **Terminal modes** (`terminalMode`, Account → Rex → Worker tabs; open tabs reconnect when it changes):
+  - **native** (default): the tmux client runs with `TERM=xterm-rex` (Rex's terminfo, shipped in the worker image; installed from the Rex binary on older images, else tmux mode) and the worker-wide override `xterm-rex:smcup@:rmcup@:indn@` — no alternate screen, scrolling with newlines, so lines reach Rex's scrollback; the tab's tmux session has `mouse off` (Rex selects, copies and scrolls natively; programs that ask for the mouse still get it); a new tab first prints the window's tmux history (≤ 5000 lines) into Rex's scrollback. Documented limit: bursts faster than a screen per tmux update reach Rex's scrollback only partly
+  - **tmux**: `TERM=xterm-256color` and tmux's mouse mode (wheel → copy mode, drag selects in tmux)
+- Close codes: 4400 bad URL, 4401 bad / revoked token (or deleted user), 4403 not from the gateway (host or worker), not the user's worker, or a banned user, 4404 window or worker gone, 1011 attach failed or the windows could not be listed, 1012 terminal mode changed, 1013 the orchestrator is still starting; the client exits only on 4404 (Rex closes the tab); on 4400 / 4401 / 4403 (and missing config files) it keeps the message on screen and retries every 30–60 s, re-reading the token; on 1011 / 1012 / 1013 / network errors it reconnects quickly with backoff; input typed before the first output is sent once connected
+- After an orchestrator restart the attach and gateway routes answer 503 / close 1013 until the Rex store and worker list are loaded (then wait up to 10 s for the first sync), and the account shell waits up to 45 s for the orchestrator, so reconnecting tabs survive the restart
 
 ### 33.5 Account → Rex section & API
-- Section `data-testid="account-rex"`, heading "Rex terminal gateway", "Open all of your workers' terminals in the Rex app through one SSH endpoint."
+- Section `data-testid="account-rex"`, heading "Rex terminal gateway"
   - Loading "Loading Rex access…"; load error `rex-error` with Retry
   - Unavailable (`REX_GATEWAY=off`, or no Rex API): `rex-unavailable` "Rex gateway is not available on this server" + "An administrator can turn it on with the REX_GATEWAY setting."
-  - Switch `rex-enable` "Enable Rex access" ("Creates your account on the gateway and keeps a Rex session per worker."); toggle errors `role="alert"`
-  - When enabled: status badge `rex-status` (Gateway running / Gateway starting / Gateway error); the section polls every 2 s while the gateway is `starting`
-  - The server's `message` (problems, a missing public key) is shown (`rex-message`); without a saved public key a warning (`rex-no-ssh-key`, "The gateway signs you in with your SSH public key, and you have not saved one yet.") with **Add a public key** → Account → SSH
-  - When enabled: the SSH address `rex-ssh-url` (`ssh://<user>@<host>:<port>`, "Copy SSH address") and the command `rex hosts add agentor <sshUrl>` (`rex-hosts-command`, "Copy Rex command"); copy shows a check mark or a toast on failure
-  - How it works: every worker is one session in worker order (stopped workers show a status tab); every tmux window is one tab kept in sync; a new tab creates a tmux window; closing a tab ends that window (the main window stays)
-- `GET /api/account/rex` (`getAccountRex`) → `{ available, enabled, username, host, port, sshUrl, hasSshKey, gatewayStatus: off | starting | running | error, message? }` (`sshUrl` empty while disabled; `starting` while the account is being set up; `error` when the gateway or the sync failed)
-- `PUT /api/account/rex` (`updateAccountRex`) `{ enabled }` → the same shape (waits, bounded, for the gateway and the first sync); 400 bad body; 409 when `REX_GATEWAY=off`
-- Owner-only; denied to workers; the System Settings modal shows the gateway section (§11.1)
-
----
+  - Gateway account line: `rex-username` (the username) with a **Profile** link; with any access on a status badge `rex-status` (Gateway running / starting / error); the section polls every 2 s while the gateway is `starting` or the Tailscale device is not running yet; errors of the switches `rex-action-error` (`role="alert"`); the server's `message` (`rex-message`)
+  - **SSH** card (`rex-ssh`): switch `rex-ssh-enable` "SSH access" (disabled with `REX_GATEWAY_SSH=off` and a note); without a saved public key a warning `rex-no-ssh-key` with **Add a public key** → Account → SSH; when on: `rex-ssh-url` (`ssh://<username>@<host>:<port>`, "Copy SSH address") and `rex-hosts-command` (`rex hosts add agentor <url>`, "Copy Rex command")
+  - **Tailscale** card (`rex-tailscale`): switch `rex-tailscale-enable` "Tailscale access" (disabled with `REX_GATEWAY_TAILSCALE=off`); state badge `rex-tailscale-state` (Starting / Needs sign-in / Connected); **Device name** `rex-tailscale-hostname` (Rename while on); **Sign in to Tailscale** `rex-tailscale-signin` while a sign-in link exists; optional **Auth key** `rex-tailscale-authkey` (with the switch or **Use key**); when connected: owner `rex-tailscale-owner`, tailnet address `rex-tailscale-url` and `rex-tailscale-command` (`rex hosts add agentor-tailnet <url>`) with copy buttons; **Sign out of Tailscale** `rex-tailscale-logout` (confirm "Sign out of Tailscale?"); the MagicDNS / HTTPS requirement; errors `rex-tailscale-error`
+  - **Worker tabs** radio cards `rex-terminal-mode`: Native (recommended) / tmux — saved at once
+  - **New sessions create workers** switch `rex-create-workers` + environment select `rex-worker-environment` (the default + own environments)
+  - How it works list (sessions in worker order, renaming a session renames its worker, tabs = tmux windows, a new tab creates a window and a new session a worker, closing a tab ends its window, closing a session keeps the worker)
+- `GET /api/account/rex` (`getAccountRex`) → `{ available, enabled, username, ssh: { available, enabled, host, port, url, hasKey }, tailscale: { available, enabled, hostname, state, authUrl?, url?, owner?, error? }, gatewayStatus: off | starting | running | error, terminalMode, createWorkers, workerEnvironmentId, message?, host, port, sshUrl, hasSshKey }` (the last four mirror `ssh.*`)
+- `PUT /api/account/rex` (`updateAccountRex`) with any of `{ ssh, tailscale, tailscaleHostname, tailscaleAuthKey, terminalMode, createWorkers, workerEnvironmentId }` (`enabled` = alias of `ssh`) → the same shape (waits, bounded, for the gateway and the first sync); 400 bad body (types, DNS-label hostname, auth key format, unknown environment, nothing to change); 403 another user's environment; 409 for access the server does not offer
+- `POST /api/account/rex/tailscale/logout` (`logoutAccountRexTailscale`) → the same shape; 409 while Tailscale access is off
+- Owner-only; denied to workers; the System Settings modal shows the gateway section incl. `REX_GATEWAY_SSH`, `REX_GATEWAY_TAILSCALE`, `REX_TAILSCALE_CONTROL_URL` (§11.1)
 
 ## 34. Runtime & Dependencies (user-visible)
 

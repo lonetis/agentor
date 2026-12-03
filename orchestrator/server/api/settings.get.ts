@@ -275,13 +275,21 @@ export default defineEventHandler(async (event) => {
         type: 'string',
       },
       { key: 'REX_GATEWAY_EGRESS', label: 'Account Egress', value: config.rexGatewayEgress, type: 'string' },
+      { key: 'REX_GATEWAY_SSH', label: 'SSH Access', value: config.rexGatewaySsh, type: 'boolean' },
+      { key: 'REX_GATEWAY_TAILSCALE', label: 'Tailscale Access', value: config.rexGatewayTailscale, type: 'string' },
+      {
+        key: 'REX_TAILSCALE_CONTROL_URL',
+        label: 'Tailscale Control Server',
+        value: config.rexTailscaleControlUrl || 'Tailscale (default)',
+        type: 'string',
+      },
       {
         key: 'rex.status',
         label: 'Gateway Status',
         value: rexStatus.message ? `${rexStatus.status} — ${rexStatus.message}` : rexStatus.status,
         type: 'string',
       },
-      { key: 'rex.enabledUsers', label: 'Users with Rex enabled', value: rex.enabledUserCount(), type: 'number' },
+      { key: 'rex.enabledUsers', label: 'Users with Rex access', value: rex.enabledUserCount(), type: 'number' },
     ],
   });
 

@@ -9,7 +9,7 @@ test.describe('Login page', () => {
   test('login page renders with email/password fields', async ({ page }) => {
     await page.goto('/login');
     await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
-    await expect(page.locator('input[type="email"]')).toBeVisible();
+    await expect(page.locator('input[name="identifier"]')).toBeVisible();
     await expect(page.locator('input[type="password"]')).toBeVisible();
     // Use exact match — there are two buttons containing "Sign in"
     // (the password submit and "Sign in with passkey").
@@ -19,7 +19,7 @@ test.describe('Login page', () => {
 
   test('wrong credentials show error message', async ({ page }) => {
     await page.goto('/login');
-    await page.fill('input[type="email"]', TEST_ADMIN_EMAIL);
+    await page.fill('input[name="identifier"]', TEST_ADMIN_EMAIL);
     await page.fill('input[type="password"]', 'wrong-password');
     await page.click('button[type="submit"]');
     // The error is announced (role="alert") and the page stays on /login.
@@ -30,7 +30,7 @@ test.describe('Login page', () => {
 
   test('correct credentials redirect to dashboard', async ({ page }) => {
     await page.goto('/login');
-    await page.fill('input[type="email"]', TEST_ADMIN_EMAIL);
+    await page.fill('input[name="identifier"]', TEST_ADMIN_EMAIL);
     await page.fill('input[type="password"]', TEST_ADMIN_PASSWORD);
     await page.click('button[type="submit"]');
     await page.waitForURL((url) => url.pathname === '/' || url.pathname === '', { timeout: 15_000 });

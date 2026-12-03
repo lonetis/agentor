@@ -6,7 +6,7 @@ One image, `agentor-worker` (`worker/Dockerfile`, Ubuntu 24.04), carries every a
 
 1. system packages and tools (rarely change)
 2. one layer per agent CLI — `worker/agentor/agents/<id>/install.sh`, bind-mounted with `RUN --mount=type=bind` (needs BuildKit), so a broken upstream installer is isolated to its own layer
-3. the Rex binary (`/usr/local/bin/rex`, only the [Rex gateway](rex.md) uses it)
+3. the Rex binary (`/usr/local/bin/rex`; the [Rex gateway](rex.md) runs it) and its terminfo entry `xterm-rex` (`/usr/share/terminfo`, used by Rex tabs in the native terminal mode)
 4. **one late `COPY worker/agentor/ → /opt/agentor/`** (Agentor's own scripts), then `bin/install-hooks` (as root) and `bin/install-agents --missing` / `--clean-home` — editing a script never re-downloads the CLIs
 
 Contents:
@@ -130,7 +130,7 @@ Every way into the worker loads the same file through `lib/env-loader.sh` (POSIX
 
 Settings tiers on the orchestrator side (`PATCH /api/containers/:id`; `PATCH /api/worker-self/settings` applies the same tiers to the fields a worker may change): `displayName` and SSH keys are live, `setupScript` / `initScript` apply on the next start (restart or rebuild, no `pendingRebuild`), `environmentId` / `repos` / `mounts` need a rebuild (`pendingRebuild` while they differ from the container). See @docs/architecture.md.
 
-`tmux.conf`: `mouse on`, `status off`, `history-limit 10000`, extended keys + `xterm*:RGB` (truecolor), Shift+Enter → CSI-u; `~/.tmux.conf` is sourced first, then `base-index 0`, `pane-base-index 0` and `renumber-windows off` are forced — window 0 is addressed by index everywhere (main-window protection, the default terminal, Rex), so a user's `base-index 1` must not move it.
+`tmux.conf`: `mouse on`, `status off`, `history-limit 10000`, extended keys + `xterm*:RGB` (truecolor), Shift+Enter → CSI-u; `~/.tmux.conf` is sourced first, then `base-index 0`, `pane-base-index 0` and `renumber-windows off` are forced — window 0 is addressed by index everywhere (main-window protection, the default terminal, Rex), so a user's `base-index 1` must not move it. `terminal-overrides ',xterm-rex:smcup@:rmcup@:indn@'` makes tmux draw Rex tabs in the native terminal mode on Rex's main screen and scroll them with newlines (@docs/rex.md → Worker tabs); dashboard clients (`xterm-256color`) are unaffected.
 
 ## Agents
 

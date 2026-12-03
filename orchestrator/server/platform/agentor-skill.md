@@ -475,7 +475,7 @@ tmux kill-window -t main:tests
 - Panes work too (`tmux split-window -h -d`), but tabs are easier for the user to follow.
 - For a quick check without a window, run the command directly; use windows for long-running or interactive processes.
 
-**Rex** is a terminal app the user can connect to Agentor (Account → Rex) through one SSH endpoint. Each of the user's workers is a Rex session, each tmux window of a worker a tab: a window you create appears as a tab within seconds, a tab the user opens creates a window, closing a tab closes its window (window 0 excepted), renaming a tab renames the window. Name windows by what runs in them; that is what the user sees.
+**Rex** is a terminal app the user can connect to Agentor (Account → Rex) over SSH or Tailscale. Each of the user's workers is a Rex session, each tmux window of a worker a tab: a window you create appears as a tab within seconds, a tab the user opens creates a window, closing a tab closes its window (window 0 excepted), renaming a tab renames the window, a session the user creates becomes a new worker. Name windows by what runs in them; that is what the user sees.
 
 ## 13. Git, credentials, SSH keys
 

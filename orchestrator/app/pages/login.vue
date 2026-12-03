@@ -77,7 +77,7 @@ function afterSignIn(data: unknown) {
 async function handleSubmit() {
   error.value = '';
   if (!email.value || !password.value) {
-    error.value = 'Email and password required';
+    error.value = 'Email or username and password required';
     return;
   }
   loading.value = true;
@@ -129,12 +129,14 @@ async function handlePasskeySignIn() {
         </p>
 
         <form @submit.prevent="handleSubmit" class="space-y-4">
-          <UFormField label="Email" required>
+          <UFormField label="Email or username" required>
             <UInput
               v-model="email"
-              type="email"
-              placeholder="you@example.com"
-              :autocomplete="passkeysEnabled ? 'email webauthn' : 'email'"
+              type="text"
+              name="identifier"
+              data-testid="login-identifier"
+              placeholder="you@example.com or username"
+              :autocomplete="passkeysEnabled ? 'username webauthn' : 'username'"
               autocapitalize="off"
               autocorrect="off"
               spellcheck="false"

@@ -15,6 +15,7 @@ defineRouteMeta({
             properties: {
               name: { type: 'string' },
               email: { type: 'string' },
+              username: { type: 'string', description: 'Optional; defaults to the email local part (a free variant of it). Lower case, 2-31 characters, starting with a letter' },
               password: { type: 'string', description: 'Initial password (min 8 characters)' },
               role: { type: 'string', enum: ['admin', 'user'], description: 'Default user' },
             },
@@ -43,6 +44,9 @@ export default defineEventHandler(async (event) => {
   if (typeof body.email !== 'string') {
     throw createError({ statusCode: 400, statusMessage: 'email is required' });
   }
+  if (body.username !== undefined && body.username !== null && typeof body.username !== 'string') {
+    throw createError({ statusCode: 400, statusMessage: 'username must be a string' });
+  }
   if (body.password !== undefined && typeof body.password !== 'string') {
     throw createError({ statusCode: 400, statusMessage: 'password must be a string' });
   }
@@ -50,7 +54,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: 'role must be "admin" or "user"' });
   }
 
-  const user = await createUser({ name: body.name.trim(), email: body.email, password: body.password, role: body.role ?? 'user' });
+  const user = await createUser({ name: body.name.trim(), email: body.email, username: body.username, password: body.password, role: body.role ?? 'user' });
   setResponseStatus(event, 201);
   return user;
 });

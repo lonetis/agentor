@@ -3,8 +3,11 @@
 #
 # The gateway is the `agentor-rex` container: the worker image run as root with
 # /opt/agentor/rex-gateway/entrypoint.sh as entrypoint. It hosts one Unix account
-# per Agentor user that enabled Rex; each account runs its own Rex server, which
-# the user's Rex app reaches with `ssh://<user>@<host>:<port>`.
+# per Agentor user that enabled Rex (named after the user's Agentor username);
+# each account runs its own Rex server, which the user's Rex app reaches with
+# `ssh://<user>@<host>:<port>` (SSH access on) and/or over the user's own
+# tailnet (Tailscale access on: the server joins it with Rex's built-in
+# Tailscale as device `<hostname>`).
 #
 # Everything that must survive a container recreate lives in the volume mounted
 # at $REXGW_DATA (/var/lib/agentor-rex): sshd host keys, user homes and the user
@@ -23,9 +26,14 @@ REXGW_HOSTKEY_DIR=$REXGW_DATA/ssh
 # address again).
 REXGW_EGRESS_STATE=/run/agentor-rex-egress
 REXGW_GROUP=agentor-rex
+# Supplementary group of the accounts whose user turned SSH access on: sshd
+# only admits its members (AllowGroups), so an account that is reached over
+# Tailscale only has no SSH login at all.
+REXGW_SSH_GROUP=agentor-rex-ssh
 # Fixed ids so file ownership in the volume stays valid across recreates. They
 # sit far above the image's own accounts (agent = 1000).
 REXGW_GID=${AGENTOR_REX_GID:-20000}
+REXGW_SSH_GID=${AGENTOR_REX_SSH_GID:-19999}
 REXGW_UID_MIN=${AGENTOR_REX_UID_MIN:-20001}
 REXGW_UID_MAX=${AGENTOR_REX_UID_MAX:-29999}
 REXGW_SHELL=$REXGW_DIR/agentor-rex-shell
@@ -37,6 +45,9 @@ REXGW_USERNAME_RE='^[a-z][a-z0-9_-]{0,30}$'
 # are lifted because the orchestrator, not the user, decides how many sessions
 # (workers) and windows (tmux windows) exist.
 REXGW_SERVER_FLAGS=(--restore=false --max-sessions 0 --max-windows 0 --max-blocks 0)
+# A Tailscale device name: one DNS label (what `rex server tailscale rename`
+# accepts).
+REXGW_TS_HOSTNAME_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
 
 rexgw_log() { printf '[rex-gateway] %s\n' "$*" >&2; }
 
@@ -100,6 +111,23 @@ rexgw_registry_users() { jq -r '.users | keys[]' "$REXGW_REGISTRY" 2>/dev/null; 
 
 rexgw_registry_uid() { jq -r --arg u "$1" '.users[$u].uid // empty' "$REXGW_REGISTRY" 2>/dev/null; }
 
+# Whether the user turned SSH access on. Entries written before the setting
+# existed had SSH (the only way in back then).
+rexgw_registry_ssh() { [ "$(jq -r --arg u "$1" '.users[$u].ssh // true' "$REXGW_REGISTRY" 2>/dev/null)" = true ]; }
+
+# "<hostname> <control url>" when the user turned Tailscale access on, else
+# nothing.
+rexgw_registry_tailscale() {
+    jq -r --arg u "$1" '.users[$u].tailscale // empty | select(.enabled == true)
+        | "\(.hostname // "") \(.controlUrl // "")"' "$REXGW_REGISTRY" 2>/dev/null
+}
+
+# uids of the accounts with Tailscale access on (their Rex server needs the
+# internet, see rexgw_apply_egress).
+rexgw_registry_internet_uids() {
+    jq -r '.users[] | select(.tailscale.enabled == true) | .uid' "$REXGW_REGISTRY" 2>/dev/null
+}
+
 # Lowest uid in the gateway range that neither the registry nor /etc/passwd uses.
 rexgw_allocate_uid() {
     local uid used
@@ -117,7 +145,10 @@ rexgw_allocate_uid() {
 
 rexgw_ensure_group() {
     if ! getent group "$REXGW_GROUP" >/dev/null; then
-        groupadd -g "$REXGW_GID" "$REXGW_GROUP"
+        groupadd -g "$REXGW_GID" "$REXGW_GROUP" || return 1
+    fi
+    if ! getent group "$REXGW_SSH_GROUP" >/dev/null; then
+        groupadd -g "$REXGW_SSH_GID" "$REXGW_SSH_GROUP" || return 1
     fi
 }
 
@@ -142,6 +173,12 @@ rexgw_ensure_account() {
         # account as locked and refuse even public-key logins.
         useradd -l -M -N -u "$uid" -g "$REXGW_GROUP" -d "$home" -s "$REXGW_SHELL" \
             -p '*' -c 'Agentor Rex user' "$user" || return 1
+    fi
+    # SSH logins only for accounts whose user turned SSH access on.
+    if rexgw_registry_ssh "$user"; then
+        usermod -G "$REXGW_SSH_GROUP" "$user" || return 1
+    else
+        usermod -G '' "$user" || return 1
     fi
     # The home's parent is root-owned and closed to users, so the home itself
     # cannot be swapped for a symlink. Never chown -R a user-controlled tree.
@@ -223,7 +260,8 @@ rexgw_delete_account() {
 
 # Limits the network access of every gateway account (group agentor-rex) to
 # Docker's DNS (127.0.0.11) and TCP <port> at the given orchestrator IPv4
-# addresses. Everything else is rejected: other hosts on agentor-rex-net, the
+# addresses (plus public IPv4 addresses for accounts with Tailscale access on,
+# see below). Everything else is rejected: other hosts on agentor-rex-net, the
 # Docker host behind the bridge gateway (and every service it publishes),
 # loopback services of other accounts (all accounts share one network
 # namespace). The chain is replaced in one iptables-restore transaction, so no
@@ -240,6 +278,25 @@ rexgw_apply_egress() {
     for ip in "$@"; do
         rules+="-A AGENTOR_REX_EGRESS -d $ip/32 -p tcp --dport $port -j RETURN"$'\n'
     done
+    # Accounts with Tailscale access on: their Rex server is a tailnet device
+    # (Tailscale's control plane, DERP relays and direct UDP paths to peers,
+    # all on public addresses), so they may reach the internet — never a
+    # private, shared or reserved range (the Docker host, other containers,
+    # the LAN). Their shells share the uid, so they get the same.
+    rules+=$':AGENTOR_REX_PRIVATE - [0:0]\n'
+    local net
+    for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 \
+        192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 \
+        203.0.113.0/24 224.0.0.0/3; do
+        rules+="-A AGENTOR_REX_PRIVATE -d $net -j REJECT"$'\n'
+    done
+    rules+=$'-A AGENTOR_REX_PRIVATE -j RETURN\n'
+    local uid
+    for uid in $(rexgw_registry_internet_uids); do
+        [[ $uid =~ ^[0-9]+$ ]] || continue
+        rules+="-A AGENTOR_REX_EGRESS -m owner --uid-owner $uid -j AGENTOR_REX_PRIVATE"$'\n'
+        rules+="-A AGENTOR_REX_EGRESS -m owner --uid-owner $uid -j RETURN"$'\n'
+    done
     rules+=$'-A AGENTOR_REX_EGRESS -p tcp -j REJECT --reject-with tcp-reset\n'
     rules+=$'-A AGENTOR_REX_EGRESS -j REJECT\nCOMMIT\n'
     iptables-restore --noflush <<<"$rules" || return 1
@@ -254,7 +311,33 @@ rexgw_apply_egress() {
     return 0
 }
 
+# Re-applies the egress rules with the last orchestrator address (after a
+# change of the accounts with Tailscale access). No-op when egress is
+# unrestricted or no address was pushed yet. Run under the lock.
+rexgw_reapply_egress() {
+    local port ips
+    [ "${AGENTOR_REX_EGRESS:-local}" = any ] && return 0
+    [ -s "$REXGW_EGRESS_STATE" ] || return 0
+    read -r port ips <"$REXGW_EGRESS_STATE"
+    # shellcheck disable=SC2086 # one argument per address
+    rexgw_apply_egress "$port" $ips
+}
+
 # ------------------------------------------------------------- rex server --
+
+# The flags a user's Rex server starts with, one per line: the gateway's own
+# (REXGW_SERVER_FLAGS) plus built-in Tailscale when the user turned Tailscale
+# access on. `rex server tailscale on|off` changes a running server; these
+# flags make a restarted one come back the same way.
+rexgw_server_flags() {
+    local hostname control
+    printf '%s\n' "${REXGW_SERVER_FLAGS[@]}"
+    read -r hostname control <<<"$(rexgw_registry_tailscale "$1")"
+    if [ -n "$hostname" ] && [[ $hostname =~ $REXGW_TS_HOSTNAME_RE ]]; then
+        printf '%s\n' --tailscale --tailscale-hostname "$hostname"
+        [ -z "$control" ] || printf '%s\n' --tailscale-control-url "$control"
+    fi
+}
 
 rexgw_server_running() {
     rexgw_as_user "$1" "$REXGW_REX" server status --json >/dev/null 2>&1
@@ -271,7 +354,9 @@ rexgw_start_server() {
         return 0
     fi
     rexgw_as_user "$user" mkdir -p -m 0700 "$(rexgw_runtime_dir "$user")" >/dev/null 2>&1
-    if ! out=$(rexgw_as_user "$user" "$REXGW_REX" server start "${REXGW_SERVER_FLAGS[@]}" 2>&1 </dev/null); then
+    local flags=()
+    mapfile -t flags < <(rexgw_server_flags "$user")
+    if ! out=$(rexgw_as_user "$user" "$REXGW_REX" server start "${flags[@]}" 2>&1 </dev/null); then
         rexgw_log "rex server start for $user failed: $out"
     fi
     for ((i = 0; i < 50; i++)); do

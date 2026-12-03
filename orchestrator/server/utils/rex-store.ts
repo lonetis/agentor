@@ -7,39 +7,66 @@ import { join } from 'node:path';
  * `<DATA_DIR>/users/<userId>/rex.json` (mode 0600 — it holds the user's gateway
  * token):
  *
- *   { enabled, username, token, createdAt, updatedAt }
+ *   { ssh, tailscale, tailscaleHostname, terminalMode, createWorkers,
+ *     workerEnvironmentId, username, token, createdAt, updatedAt }
  *
- * `username` is the user's Unix account on the gateway (stable across disable /
- * enable, so a Rex host entry keeps working). `token` authenticates the
- * gateway account's calls back to the orchestrator (attach WebSocket, new-tab
- * window requests); it is rotated whenever Rex is turned on again.
+ * The user has a gateway account while SSH access or Tailscale access is on
+ * (`rexRecordActive`); each can be turned on and off on its own. `username`
+ * is the name of that account as last provisioned — it follows the user's
+ * Agentor username (the manager renames the account when they differ).
+ * `token` authenticates the account's calls back to the orchestrator (attach
+ * WebSocket, new-tab and new-session requests); it is rotated whenever the
+ * account comes back after both kinds of access were off.
+ *
+ * Files written before Tailscale access existed (`{ enabled, … }`) are read as
+ * SSH access = `enabled`.
  */
+export type RexTerminalMode = 'native' | 'tmux';
+export const REX_TERMINAL_MODES: readonly RexTerminalMode[] = ['native', 'tmux'];
+
 export interface RexRecord {
-  enabled: boolean;
+  /** SSH access: the account accepts SSH logins with the user's public key. */
+  ssh: boolean;
+  /** Tailscale access: the account's Rex server joins the user's tailnet
+   * (Rex's built-in Tailscale) as device `tailscaleHostname`. */
+  tailscale: boolean;
+  tailscaleHostname: string;
+  /** How worker tabs behave in Rex: `native` = Rex's own selection, copy and
+   * scrollback (tmux renders on the main screen without mouse capture);
+   * `tmux` = tmux's mouse mode (wheel scrolls tmux's copy mode). */
+  terminalMode: RexTerminalMode;
+  /** A session the user creates in Rex creates a worker. */
+  createWorkers: boolean;
+  /** Environment of those workers (null = the default environment). */
+  workerEnvironmentId: string | null;
   username: string;
   token: string;
   createdAt: string;
   updatedAt: string;
 }
 
+/** The settings a user changes (`PUT /api/account/rex`). */
+export type RexSettingsPatch = Partial<Pick<RexRecord,
+  'ssh' | 'tailscale' | 'tailscaleHostname' | 'terminalMode' | 'createWorkers' | 'workerEnvironmentId'>>;
+
+/** Whether the user has a gateway account (any kind of access on). */
+export function rexRecordActive(record: RexRecord | undefined | null): record is RexRecord {
+  return !!record && (record.ssh || record.tailscale);
+}
+
 const FILENAME = 'rex.json';
 const FILE_MODE = 0o600;
 const USERNAME_RE = /^[a-z][a-z0-9_-]{0,30}$/;
-const USERNAME_MAX = 31;
+/** One DNS label (what Rex accepts as a Tailscale device name). */
+export const TAILSCALE_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 
-/** Names a gateway account must never get: accounts and groups of the worker
- * image (Ubuntu base + what the image adds), names that read like privileged
- * roles, and Agentor's own. The gateway's ensure-user also refuses any name
- * that already exists in its /etc/passwd (exit 65) — the manager then picks
- * another name — so this list only has to cover the common cases. */
-const RESERVED_USERNAMES = new Set([
-  'root', 'daemon', 'bin', 'sys', 'sync', 'games', 'man', 'lp', 'mail', 'news', 'uucp', 'proxy',
-  'www-data', 'backup', 'list', 'irc', 'gnats', 'nobody', 'nogroup', '_apt', 'systemd-network',
-  'systemd-resolve', 'systemd-timesync', 'messagebus', 'syslog', 'uuidd', 'tcpdump', 'tss',
-  'sshd', 'polkitd', 'dnsmasq', 'ubuntu', 'agent', 'docker', 'node', 'admin', 'administrator',
-  'adm', 'sudo', 'wheel', 'staff', 'users', 'operator', 'rex', 'agentor', 'agentor-rex', 'git',
-  'test', 'guest', 'ftp', 'postgres', 'mysql', 'redis',
-]);
+/** The Tailscale device name suggested for a username: `agentor-<username>`
+ * as one DNS label. */
+export function defaultTailscaleHostname(username: string): string {
+  const label = `agentor-${username}`.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '').slice(0, 63).replace(/-+$/, '');
+  return TAILSCALE_HOSTNAME_RE.test(label) ? label : 'agentor';
+}
 
 function base64url(bytes: Buffer): string {
   return bytes.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -47,19 +74,6 @@ function base64url(bytes: Buffer): string {
 
 function sha256(value: string): Buffer {
   return createHash('sha256').update(value).digest();
-}
-
-/** Username candidate from an email address: the local part, lower-cased,
- * other characters folded to `-`, starting with a letter, at most 31 chars. */
-export function usernameBaseFromEmail(email: string): string {
-  const local = (email.split('@')[0] ?? '').toLowerCase();
-  let name = local
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/-{2,}/g, '-')
-    .replace(/^[^a-z]+/, '')
-    .replace(/[-_]+$/, '');
-  if (!name) name = 'user';
-  return name.slice(0, USERNAME_MAX);
 }
 
 export class RexStore {
@@ -114,63 +128,63 @@ export class RexStore {
     return [...this.records.keys()];
   }
 
-  /** Users with Rex turned on. */
+  /** Users with a gateway account (SSH or Tailscale access on). */
   listEnabled(): { userId: string; record: RexRecord }[] {
     const out: { userId: string; record: RexRecord }[] = [];
-    for (const [userId, record] of this.records) if (record.enabled) out.push({ userId, record });
+    for (const [userId, record] of this.records) if (rexRecordActive(record)) out.push({ userId, record });
     return out;
   }
 
-  /** The user (with Rex enabled) whose token this is, or undefined. Every
-   * stored hash is compared (no early exit) so the answer takes the same time
-   * whichever user — or none — matches. */
+  /** The user (with an active gateway account) whose token this is, or
+   * undefined. Every stored hash is compared (no early exit) so the answer
+   * takes the same time whichever user — or none — matches. */
   findUserByToken(token: string): string | undefined {
     if (typeof token !== 'string' || token.length < 16 || token.length > 512) return undefined;
     const probe = sha256(token);
     let found: string | undefined;
     for (const [userId, hash] of this.tokenHashes) {
       const match = timingSafeEqual(probe, hash);
-      if (match && this.records.get(userId)?.enabled && found === undefined) found = userId;
+      if (match && rexRecordActive(this.records.get(userId)) && found === undefined) found = userId;
     }
     return found;
   }
 
-  /** Turn Rex on. The first time a username is derived from `email`; turning
-   * it on again keeps the username and issues a fresh token. */
-  enable(userId: string, email: string): Promise<RexRecord> {
+  /** Change a user's settings, creating the record on first use (`username` =
+   * the user's Agentor username, the gateway account's name). An account that
+   * comes back after all access was off gets a fresh token. */
+  update(userId: string, patch: RexSettingsPatch, username: string): Promise<RexRecord> {
     return this.mutate(async () => {
       const now = new Date().toISOString();
       const existing = this.records.get(userId);
-      if (existing?.enabled) return existing;
-      const record: RexRecord = existing
-        ? { ...existing, enabled: true, token: this.newToken(), updatedAt: now }
-        : { enabled: true, username: this.allocateUsername(email, userId), token: this.newToken(), createdAt: now, updatedAt: now };
-      await this.save(userId, record);
-      return record;
-    });
-  }
-
-  disable(userId: string): Promise<RexRecord | undefined> {
-    return this.mutate(async () => {
-      const existing = this.records.get(userId);
-      if (!existing || !existing.enabled) return existing;
-      const record = { ...existing, enabled: false, updatedAt: new Date().toISOString() };
-      await this.save(userId, record);
-      return record;
-    });
-  }
-
-  /** Give the user another username — the gateway refused the current one
-   * because an image account of that name exists. */
-  reassignUsername(userId: string, email: string): Promise<RexRecord | undefined> {
-    return this.mutate(async () => {
-      const existing = this.records.get(userId);
-      if (!existing) return undefined;
-      const record = {
-        ...existing,
-        username: this.allocateUsername(email, userId, existing.username),
-        updatedAt: new Date().toISOString(),
+      const base: RexRecord = existing ?? {
+        ssh: false,
+        tailscale: false,
+        tailscaleHostname: defaultTailscaleHostname(username),
+        terminalMode: 'native',
+        createWorkers: true,
+        workerEnvironmentId: null,
+        username,
+        token: this.newToken(),
+        createdAt: now,
+        updatedAt: now,
       };
+      const next: RexRecord = { ...base, ...patch, updatedAt: now };
+      if (!next.tailscaleHostname) next.tailscaleHostname = defaultTailscaleHostname(next.username || username);
+      if (!rexRecordActive(existing) && rexRecordActive(next) && existing) next.token = this.newToken();
+      // Not provisioned yet: the account will get the current username.
+      if (!rexRecordActive(existing)) next.username = username;
+      await this.save(userId, next);
+      return next;
+    });
+  }
+
+  /** The gateway account now carries `username` (it was renamed, or a fresh
+   * one is about to be provisioned under it). */
+  setUsername(userId: string, username: string): Promise<RexRecord | undefined> {
+    return this.mutate(async () => {
+      const existing = this.records.get(userId);
+      if (!existing || existing.username === username) return existing;
+      const record = { ...existing, username, updatedAt: new Date().toISOString() };
       await this.save(userId, record);
       return record;
     });
@@ -198,32 +212,23 @@ export class RexStore {
     return base64url(randomBytes(32));
   }
 
-  /** A free username derived from `email`: not reserved, not another user's
-   * (enabled or not), not `avoid`; digits are appended on a clash. */
-  private allocateUsername(email: string, userId: string, avoid?: string): string {
-    const taken = new Set<string>();
-    for (const [id, record] of this.records) if (id !== userId) taken.add(record.username);
-    if (avoid) taken.add(avoid);
-    const base = usernameBaseFromEmail(email);
-    const free = (name: string) => USERNAME_RE.test(name) && !RESERVED_USERNAMES.has(name) && !taken.has(name);
-    if (free(base)) return base;
-    for (let n = 2; n < 100_000; n++) {
-      const suffix = String(n);
-      const candidate = `${base.slice(0, USERNAME_MAX - suffix.length)}${suffix}`;
-      if (free(candidate)) return candidate;
-    }
-    // Practically unreachable; a random name is still a valid one.
-    return `u${randomBytes(6).toString('hex')}`;
-  }
-
   private normalize(raw: unknown): RexRecord | null {
     if (!raw || typeof raw !== 'object') return null;
     const r = raw as Record<string, unknown>;
     if (typeof r.username !== 'string' || !USERNAME_RE.test(r.username)) return null;
     if (typeof r.token !== 'string' || !/^[A-Za-z0-9_-]{16,512}$/.test(r.token)) return null;
     const now = new Date().toISOString();
+    const hostname = typeof r.tailscaleHostname === 'string' && TAILSCALE_HOSTNAME_RE.test(r.tailscaleHostname)
+      ? r.tailscaleHostname
+      : defaultTailscaleHostname(r.username);
     return {
-      enabled: r.enabled === true,
+      // Before Tailscale access existed, `enabled` meant SSH access.
+      ssh: typeof r.ssh === 'boolean' ? r.ssh : r.enabled === true,
+      tailscale: r.tailscale === true,
+      tailscaleHostname: hostname,
+      terminalMode: REX_TERMINAL_MODES.includes(r.terminalMode as RexTerminalMode) ? r.terminalMode as RexTerminalMode : 'native',
+      createWorkers: r.createWorkers !== false,
+      workerEnvironmentId: typeof r.workerEnvironmentId === 'string' && r.workerEnvironmentId ? r.workerEnvironmentId : null,
       username: r.username,
       token: r.token,
       createdAt: typeof r.createdAt === 'string' ? r.createdAt : now,

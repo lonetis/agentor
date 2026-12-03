@@ -17,6 +17,8 @@ export interface CreatedUser {
   password: string;
   name: string;
   id: string;
+  /** Derived by the server from the email's local part (`pk-<stamp>`). */
+  username: string;
 }
 
 /**
@@ -44,7 +46,7 @@ export async function createTestUser(name = 'Passkey Test'): Promise<CreatedUser
     const body = await res.json();
     const id = body?.id ?? body?.user?.id;
     if (!id) throw new Error('POST /api/users did not return a user id');
-    return { email, password, name, id };
+    return { email, password, name, id, username: body?.username ?? '' };
   } finally {
     await adminCtx.dispose();
   }

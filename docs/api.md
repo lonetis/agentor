@@ -22,8 +22,8 @@ Auto-generated OpenAPI 3.1.0 docs powered by Nitro's built-in OpenAPI support. Z
 | Port Mappings | Port mapping CRUD + mapper status |
 | Domain Mappings | Domain mapping CRUD (single + batch), mapper status, self-signed CA cert |
 | Git | Git providers (GitHub, gitlab.com, self-managed GitLab) and their repos / branches |
-| Account | Current user, profile, credential summary, own password (`x-mcp: false`), env vars, agent OAuth credentials, authorized OAuth apps, the inbound SSH public key (`/api/account/ssh-key`), the **SSH key library** (`/api/account/ssh-keys` — generate / import, list, rename, delete; private keys are never returned), **Rex gateway access** (`GET` / `PUT /api/account/rex`) |
-| Users | Admin user management |
+| Account | Current user, profile, credential summary, own password (`x-mcp: false`), env vars, agent OAuth credentials, authorized OAuth apps, the inbound SSH public key (`/api/account/ssh-key`), the **SSH key library** (`/api/account/ssh-keys` — generate / import, list, rename, delete; private keys are never returned), **Rex gateway access** (`GET` / `PUT /api/account/rex` — SSH and Tailscale access, terminal mode, new-session workers; `POST /api/account/rex/tailscale/logout`); `/api/account/me` and `PATCH /api/account/profile` carry the **username** |
+| Users | Admin user management (incl. usernames: create with an optional `username`, change it with `PATCH /api/users/:id`) |
 | Usage | Agent usage of the caller |
 | Metrics | Per-worker resource metrics via the Docker API (no host metrics) |
 | Logs | Log query / clear / sources (admin) |
@@ -32,7 +32,7 @@ Auto-generated OpenAPI 3.1.0 docs powered by Nitro's built-in OpenAPI support. Z
 | Setup | First-run setup (public) |
 | Health | Health probe (public) |
 | Worker Self | Routes called from inside workers, identified by source IP + worker token (see below) |
-| Internal | Browser proxy / WebSocket routes (`/editor`, `/desktop`, `/ws/terminal`, `/ws/desktop`, `/ws/logs`), the Rex gateway's own channel (`POST /api/rex-gateway/windows`, `/ws/rex/attach/:workerId/:windowId`) and the JSON 404 for unknown `/api/worker-self/*` paths |
+| Internal | Browser proxy / WebSocket routes (`/editor`, `/desktop`, `/ws/terminal`, `/ws/desktop`, `/ws/logs`), the Rex gateway's own channel (`POST /api/rex-gateway/windows`, `POST /api/rex-gateway/sessions`, `/ws/rex/attach/:workerId/:windowId`) and the JSON 404 for unknown `/api/worker-self/*` paths |
 
 The Capabilities, Instructions and Init Scripts groups are gone (removed features).
 

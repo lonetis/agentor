@@ -4,8 +4,12 @@
 // Attaches the terminal it runs in to one tmux window of an Agentor worker —
 // the program inside every worker tab of the Rex gateway. It connects to
 //   ws(s)://<orchestrator>/ws/rex/attach/<workerId>/<@windowId>?token=<token>
+//     &cols=<C>&rows=<R>[&history=1]
 // with the token and orchestrator URL read from ~/.config/agentor/{token,
-// orchestrator-url} (written by the gateway's ensure-user).
+// orchestrator-url} (written by the gateway's ensure-user). The size lets the
+// server start the tmux client at the tab's size; history=1 (only until the
+// tab first showed output) asks the server to fill the tab's scrollback with
+// the window's tmux history first (native terminal mode).
 //
 // Protocol (spec §5.4):
 //   server → client  binary frames: terminal output, written byte-exact
@@ -98,7 +102,15 @@ function attachUrl() {
   base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
   // The window id goes into the path as-is: "@" is a valid path character.
   base.pathname = `${base.pathname.replace(/\/+$/, '')}/ws/rex/attach/${workerId}/${windowId}`;
-  base.search = `?token=${encodeURIComponent(token)}`;
+  const params = new URLSearchParams({ token });
+  const size = terminalSize();
+  if (size) {
+    params.set('cols', String(size.cols));
+    params.set('rows', String(size.rows));
+  }
+  // A reconnect must not print the history again: the tab already has it.
+  if (!outputEver) params.set('history', '1');
+  base.search = `?${params.toString()}`;
   base.hash = '';
   return base.toString();
 }

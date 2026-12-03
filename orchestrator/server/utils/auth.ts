@@ -1,5 +1,5 @@
 import { betterAuth } from 'better-auth';
-import { admin, jwt } from 'better-auth/plugins';
+import { admin, jwt, username } from 'better-auth/plugins';
 import { createAuthMiddleware } from 'better-auth/api';
 import { passkey } from '@better-auth/passkey';
 import { mcp } from '@better-auth/mcp';
@@ -12,6 +12,14 @@ import { existsSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { loadConfig } from './config';
 import { consumeSetupToken } from './setup-token-store';
+import {
+  USERNAME_MAX_LENGTH,
+  USERNAME_MIN_LENGTH,
+  isValidUsername,
+  normalizeUsername,
+  pickFreeUsername,
+  usernameBaseFromEmail,
+} from './username';
 
 // The return type of `betterAuth()` varies with plugins; we cast to any
 // downstream to avoid double-type-definition issues from nested Zod/better-call.
@@ -225,6 +233,11 @@ function buildAuth(): any {
     emailAndPassword: {
       enabled: true,
       autoSignIn: true,
+      // No self-registration: accounts come from the first-run setup and from
+      // admins (`/api/users`, the admin plugin's create-user), which create
+      // users through the internal adapter. Without this, anyone who can reach
+      // the dashboard could sign up at /api/auth/sign-up/email.
+      disableSignUp: true,
     },
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
@@ -232,6 +245,21 @@ function buildAuth(): any {
         const body = defaultLoopbackClientsToNative(ctx.body);
         if (body) return { context: { body } };
       }),
+    },
+    databaseHooks: {
+      user: {
+        create: {
+          // Every user has a username — also users created through
+          // better-auth's own endpoints without one (admin plugin
+          // create-user, sign-up): the email's local part, or its first free
+          // variant. Generated valid, so the username plugin accepts it.
+          before: async (user: Record<string, unknown>) => {
+            if (typeof user.username === 'string' && user.username.trim()) return;
+            const email = typeof user.email === 'string' ? user.email : '';
+            return { data: { ...user, username: freeUsername(usernameBaseFromEmail(email)) } };
+          },
+        },
+      },
     },
     user: {
       // Allow users to change their own email without email verification.
@@ -266,6 +294,19 @@ function buildAuth(): any {
     },
     plugins: [
       admin(),
+      // `user.username`: the user's handle — sign-in with username, and the
+      // name of the user's Unix account on the Rex gateway (see username.ts).
+      // Normalized to lower case first, then checked against the same rules
+      // Agentor's own routes apply (the hooks run for every create / update,
+      // including internal-adapter writes).
+      username({
+        minUsernameLength: USERNAME_MIN_LENGTH,
+        maxUsernameLength: USERNAME_MAX_LENGTH,
+        usernameValidator: (value) => isValidUsername(value),
+        usernameNormalization: (value) => normalizeUsername(value),
+        validationOrder: { username: 'post-normalization' },
+        displayUsername: false,
+      }),
       ...(mcpCfg.enabled
         ? [
             // Signs the OAuth access tokens (JWTs bound to the MCP resource)
@@ -338,10 +379,14 @@ function buildAuth(): any {
                   // FKs, and ownership checks all key off this id).
                   const now = new Date();
                   const id = randomUUID();
+                  // Direct SQL skips the username plugin's hooks: the setup
+                  // route validated the username; a taken one (raced) gets a
+                  // free variant rather than a failed setup.
+                  const handle = freeUsername(meta.username || usernameBaseFromEmail(meta.email));
                   db.prepare(
-                    `INSERT INTO user (id, email, name, emailVerified, role, createdAt, updatedAt)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-                  ).run(id, meta.email, meta.name, 0, meta.role, now.toISOString(), now.toISOString());
+                    `INSERT INTO user (id, email, name, username, emailVerified, role, createdAt, updatedAt)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                  ).run(id, meta.email, meta.name, handle, 0, meta.role, now.toISOString(), now.toISOString());
                   return { id, name: meta.name };
                 },
               },
@@ -425,14 +470,49 @@ export function setUserRoleDirect(userId: string, role: string): void {
  * Resolved live at container build time rather than snapshotted onto the worker —
  * the worker references the owner by `userId` only. Returns `null` if the user
  * no longer exists. */
-export function getUserById(userId: string): { name: string; email: string } | null {
+export function getUserById(userId: string): { name: string; email: string; username: string; role: string } | null {
   if (!userId) return null;
   const db = getAuthDb();
-  const row = db.prepare('SELECT name, email FROM user WHERE id = ?').get(userId) as
-    | { name?: string; email?: string }
+  const row = db.prepare('SELECT name, email, username, role FROM user WHERE id = ?').get(userId) as
+    | { name?: string; email?: string; username?: string | null; role?: string | null }
     | undefined;
   if (!row) return null;
-  return { name: row.name ?? '', email: row.email ?? '' };
+  return { name: row.name ?? '', email: row.email ?? '', username: row.username ?? '', role: row.role ?? 'user' };
+}
+
+/** Whether `name` (normalized) is some user's username — other than
+ * `exceptUserId`'s. */
+export function usernameTaken(name: string, exceptUserId?: string): boolean {
+  const row = getAuthDb().prepare('SELECT id FROM user WHERE username = ?').get(normalizeUsername(name)) as
+    | { id: string }
+    | undefined;
+  return !!row && row.id !== exceptUserId;
+}
+
+/** `base`, or the first numbered variant of it no user has. */
+export function freeUsername(base: string, exceptUserId?: string): string {
+  return pickFreeUsername(normalizeUsername(base), (name) => usernameTaken(name, exceptUserId));
+}
+
+/**
+ * Gives every user without a username one (users created before usernames
+ * existed). `preferred` maps user ids to the name to try first — the user's
+ * Rex gateway account, so an existing Rex host entry keeps working — and the
+ * email's local part is the fallback; a taken or invalid name gets a numbered
+ * variant. Direct SQL (no hooks): the names are generated valid. Returns the
+ * number of users updated.
+ */
+export function backfillUsernames(preferred: ReadonlyMap<string, string> = new Map()): number {
+  const db = getAuthDb();
+  const rows = db.prepare("SELECT id, email FROM user WHERE username IS NULL OR username = '' ORDER BY createdAt ASC")
+    .all() as { id: string; email: string }[];
+  const update = db.prepare('UPDATE user SET username = ?, updatedAt = ? WHERE id = ?');
+  for (const row of rows) {
+    const wanted = preferred.get(row.id);
+    const base = wanted && isValidUsername(wanted) ? wanted : usernameBaseFromEmail(row.email ?? '');
+    update.run(freeUsername(base, row.id), new Date().toISOString(), row.id);
+  }
+  return rows.length;
 }
 
 export interface CredentialSummary {

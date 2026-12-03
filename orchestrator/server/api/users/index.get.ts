@@ -18,6 +18,7 @@ defineRouteMeta({
               id: { type: 'string', description: 'User UUID — the `userId` on every resource the user owns' },
               name: { type: 'string' },
               email: { type: 'string' },
+              username: { type: 'string', description: 'The user\'s handle: signs in like the email and names the user\'s Rex gateway account (lower case, 2-31 characters)' },
               role: { type: 'string', enum: ['admin', 'user'] },
               emailVerified: { type: 'boolean' },
               banned: { type: 'boolean' },

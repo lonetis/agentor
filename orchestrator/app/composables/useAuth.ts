@@ -1,5 +1,5 @@
 import { createAuthClient } from 'better-auth/vue';
-import { adminClient } from 'better-auth/client/plugins';
+import { adminClient, usernameClient } from 'better-auth/client/plugins';
 import { passkeyClient } from '@better-auth/passkey/client';
 import { oauthProviderClient } from '@better-auth/oauth-provider/client';
 
@@ -8,7 +8,7 @@ const client = createAuthClient({
   // oauthProviderClient: on the login / consent pages of an OAuth (MCP)
   // authorization, forwards the signed authorization query with every auth
   // request so better-auth can resume the flow and redirect back to the client.
-  plugins: [adminClient(), passkeyClient(), oauthProviderClient()],
+  plugins: [adminClient(), usernameClient(), passkeyClient(), oauthProviderClient()],
 });
 
 /** True on a page reached through an OAuth authorization redirect (the
@@ -34,8 +34,12 @@ export function useAuth() {
   const isAdmin = computed(() => (user.value as any)?.role === 'admin');
   const isLoading = computed(() => session.value?.isPending ?? false);
 
-  async function signIn(email: string, password: string) {
-    return client.signIn.email({ email, password });
+  /** Signs in with an email address or a username (anything without an `@`). */
+  async function signIn(identifier: string, password: string) {
+    const value = identifier.trim();
+    return value.includes('@')
+      ? client.signIn.email({ email: value, password })
+      : client.signIn.username({ username: value, password });
   }
 
   async function signOut() {

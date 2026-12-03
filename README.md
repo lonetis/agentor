@@ -20,7 +20,7 @@ Self-hosted alternative to Claude Code Web, Codex in the Cloud and similar manag
 - **Live terminal** — tmux tabs in the browser with touch support, a composer for phones and a text view for copying
 - **Self-configuring workers** — every worker has a setup script (installs what the project needs at every start) and an init script (starts the dev server or agent in tmux); agents change them, switch environments, rebuild and restart their own worker through the built-in `agentor` command, and learn how from a platform guide installed as an agent skill
 - **Agents that control the platform** — optionally let a worker's agents manage your other workers, environments and mappings on your behalf (per environment: none, own worker only, or everything you can do)
-- **Rex terminal access** — one ssh endpoint for the [Rex](https://www.superlogical.com/rex) app: every worker is a Rex session and every tmux window a tab
+- **Rex terminal access** — your own Rex server for the [Rex](https://www.superlogical.com/rex) app, reached over SSH or your tailnet: every worker is a Rex session, every tmux window a tab, and a new session creates a worker
 - **VS Code** — code-server in the browser per worker, or a native VS Code client through a tunnel
 - **Virtual desktop** — a full desktop with Chromium in the browser
 - **Environments** — reusable worker settings: CPU and memory limits, network firewall (full, package managers only, custom allow-list, blocked), Docker-in-Docker (admins only, unless allowed for everyone), env vars, setup and init scripts, which git credentials workers get (none for untrusted code); admins can edit the default environment
@@ -78,7 +78,7 @@ docker compose -f docker-compose.prod.yml up -d
 
 The `latest` images are rebuilt daily so the base OS, packages and agent CLIs stay current. Every rebuild is smoke-tested on amd64 and arm64 before `latest` moves and is kept as a dated `refresh-YYYYMMDD` tag — pin one in the compose file for a fixed build. The **Images** panel (System tab) pulls updates into a running deployment; workers pick up a new image when you rebuild them.
 
-The orchestrator starts Traefik (`agentor-traefik`) by itself when you add the first port or domain mapping, and the Rex gateway (`agentor-rex`) when the first user turns on Rex.
+The orchestrator starts Traefik (`agentor-traefik`) by itself when you add the first port or domain mapping, and the Rex gateway (`agentor-rex`) when the first user turns on Rex access.
 
 ## Agent Login
 
@@ -99,11 +99,12 @@ Git tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN`, and `GITLAB_<NAME>_TOKEN` for each s
 
 ## Rex
 
-1. Save your SSH public key in **Account → SSH**.
-2. Turn on **Account → Rex** and copy the shown address.
-3. In Rex for Mac choose **Add Remote Host…** and paste it, or run `rex hosts add agentor ssh://<user>@<host>:<port>`.
+Connect over SSH, Tailscale or both — each is switched on separately in **Account → Rex**:
 
-Your workers appear as Rex sessions and their tmux windows as tabs. Tabs you open in a worker's session become new tmux windows in that worker. The gateway listens on port 2222 by default (`REX_GATEWAY_PORT`); make sure it is reachable from your Mac.
+- **SSH** — save your SSH public key in **Account → SSH**, turn on **SSH access** and add the shown address in Rex for Mac (**Add Remote Host…**), or run `rex hosts add agentor ssh://<username>@<host>:<port>`. The gateway listens on port 2222 by default (`REX_GATEWAY_PORT`); make sure it is reachable from your Mac.
+- **Tailscale** — turn on **Tailscale access** and click **Sign in to Tailscale**: your Rex server joins your own tailnet as a device (no port to open). Add the shown `https://<device>.<tailnet>.ts.net` address in Rex on any device of that tailnet (the tailnet needs MagicDNS and HTTPS certificates).
+
+Your workers appear as Rex sessions and their tmux windows as tabs. Tabs you open in a worker's session become new tmux windows in that worker; a session you create becomes a new worker. Worker tabs use Rex's own selection, copy and scrollback by default (**Worker tabs: Native**); switch to **tmux** for tmux's mouse mode. Your Rex account is your username (**Account → Profile**).
 
 ## MCP Server
 
@@ -134,7 +135,7 @@ All data lives in `./data/` on the host by default — easy to browse, back up a
 | `80`, `443` | `0.0.0.0` | Domain routing through Traefik (only with `BASE_DOMAINS`) |
 | your choice | `127.0.0.1` or `0.0.0.0` | Port mappings (internal or external) |
 | `22000`–`22999` | `0.0.0.0` | SSH app of each worker (allocated on start) |
-| `2222` | `0.0.0.0` | Rex gateway (only while a user has Rex enabled) |
+| `2222` | `0.0.0.0` | Rex gateway SSH (only while a user has Rex access; not with `REX_GATEWAY_SSH=off`) |
 
 ## License
 

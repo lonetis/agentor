@@ -461,34 +461,93 @@ export interface UpdateSshKeyRequest {
 
 // --- Rex terminal gateway (per user) ----------------------------------------
 
-/** `GET /api/account/rex` — the caller's Rex gateway access. One ssh endpoint
- * for all of the user's workers: each worker is a Rex session, each tmux
- * window a tab. */
-export interface RexAccountStatus {
-  /** False when the server runs without a gateway (`REX_GATEWAY=off`). */
+/** How worker tabs behave in Rex: `native` — Rex's own selection, copy, find
+ * and scrollback (tmux draws on Rex's main screen, without mouse capture);
+ * `tmux` — tmux's mouse mode (the wheel scrolls tmux's copy mode, a drag
+ * selects in tmux). */
+export type RexTerminalMode = 'native' | 'tmux';
+
+/** SSH access to the Rex gateway (`ssh://<username>@<host>:<port>`). */
+export interface RexSshAccess {
+  /** False when the server publishes no SSH port (`REX_GATEWAY_SSH=off`). */
   available: boolean;
   enabled: boolean;
-  /** Unix account on the gateway (derived from the email local part). */
-  username: string;
   /** Host and port users connect to (`REX_GATEWAY_HOST` / `REX_GATEWAY_PORT`). */
   host: string;
   port: number;
-  /** `ssh://<username>@<host>:<port>` — what `rex hosts add` takes. */
-  sshUrl: string;
+  /** `ssh://<username>@<host>:<port>` — what `rex hosts add` takes (empty while off). */
+  url: string;
   /** Whether the user saved an SSH public key (Account → SSH); without it the
    * gateway refuses the login. */
-  hasSshKey: boolean;
+  hasKey: boolean;
+}
+
+/** Tailscale access: the user's Rex server joins the user's own tailnet with
+ * Rex's built-in Tailscale as device `hostname`; only the Tailscale login that
+ * signed the device in may connect. */
+export interface RexTailscaleAccess {
+  /** False when the server does not offer it (`REX_GATEWAY_TAILSCALE=off`). */
+  available: boolean;
+  enabled: boolean;
+  /** Tailnet device name of the user's Rex server. */
+  hostname: string;
+  /** The Rex server's Tailscale state as Rex reports it: `disabled`,
+   * `starting`, `needs_login`, `running`, … (`unknown` until the first check). */
+  state: string;
+  /** Sign-in link while the device needs a login (`needs_login`). */
+  authUrl?: string;
+  /** The address to add in Rex once the device is up, e.g.
+   * `https://agentor-alice.example.ts.net`. */
+  url?: string;
+  /** The Tailscale login that owns the device. */
+  owner?: string;
+  /** A problem turning Tailscale on or off, if any. */
+  error?: string;
+}
+
+/** `GET /api/account/rex` — the caller's Rex gateway access. Every worker of
+ * the user is a Rex session, every tmux window a tab; the user reaches their
+ * own Rex server over SSH and/or Tailscale. */
+export interface RexAccountStatus {
+  /** False when the server runs without a gateway (`REX_GATEWAY=off`). */
+  available: boolean;
+  /** Any access on — the user has an account on the gateway. */
+  enabled: boolean;
+  /** The gateway account — the user's Agentor username. */
+  username: string;
+  ssh: RexSshAccess;
+  tailscale: RexTailscaleAccess;
   /** `off` (no gateway), `starting` (container or the user's account still
    * being set up), `running` or `error`. Kept a string so new states don't
    * break older clients. */
   gatewayStatus: string;
+  terminalMode: RexTerminalMode;
+  /** A session the user creates in Rex creates a worker. */
+  createWorkers: boolean;
+  /** Environment of those workers (null = the default environment). */
+  workerEnvironmentId: string | null;
   /** What is wrong or missing (gateway error, no SSH public key, …), if anything. */
   message?: string;
+  /** Same as `ssh.host` / `ssh.port` / `ssh.url` / `ssh.hasKey` (older clients). */
+  host: string;
+  port: number;
+  sshUrl: string;
+  hasSshKey: boolean;
 }
 
-/** Body of `PUT /api/account/rex`. */
+/** Body of `PUT /api/account/rex`: only the fields sent change. */
 export interface UpdateRexAccountRequest {
-  enabled: boolean;
+  /** Older clients: the same as `ssh`. */
+  enabled?: boolean;
+  ssh?: boolean;
+  tailscale?: boolean;
+  tailscaleHostname?: string;
+  /** One-time Tailscale auth key that enrolls the device without the browser
+   * sign-in. Used once, never stored. */
+  tailscaleAuthKey?: string;
+  terminalMode?: RexTerminalMode;
+  createWorkers?: boolean;
+  workerEnvironmentId?: string | null;
 }
 
 /** Live resource metrics for a single worker container, sampled via the Docker

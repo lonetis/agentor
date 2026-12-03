@@ -6,7 +6,11 @@
 #   { "authorizedKeys": "<OpenSSH public key lines, may be empty>",
 #     "token": "<the user's Rex gateway token, base64url>",
 #     "orchestratorUrl": "http://agentor-orchestrator:3000",
-#     "owner": "<the Agentor user id>" }
+#     "owner": "<the Agentor user id>",
+#     "ssh": true|false,                      (default true)
+#     "tailscale": { "enabled": bool, "hostname": "<device name>",
+#                    "controlUrl": "<https URL or empty>" },   (default off)
+#     "tailscaleAuthKey": "<one-time Tailscale auth key, optional>" }
 #
 # The account is bound to `owner` (stored in the registry): when the username
 # is registered for a different Agentor user — an account a deleted user left
@@ -18,12 +22,17 @@
 # group agentor-rex) and refused (exit 65) when it is an image account.
 #
 # It creates/repairs the Unix account (uid kept stable by the registry,
-# password '*', group agentor-rex, passwd shell agentor-rex-shell), writes
-# ~/.ssh/authorized_keys and ~/.config/agentor/{token,orchestrator-url}, starts
-# the user's persistent Rex server when it is not running, and prints ONE JSON
-# line on stdout:
+# password '*', group agentor-rex, supplementary group agentor-rex-ssh only
+# with SSH access, passwd shell agentor-rex-shell), writes
+# ~/.ssh/authorized_keys (empty without SSH access),
+# ~/.config/agentor/{token,orchestrator-url,server-flags}, starts the user's
+# persistent Rex server when it is not running, and brings the server's
+# built-in Tailscale in line with the settings at runtime (`rex server
+# tailscale on|off|rename`, no restart; the auth key enrolls a new device once
+# and is never stored). It prints ONE JSON line on stdout:
 #   {"ok":true,"username":…,"uid":…,"created":bool,"home":…,
-#    "rexServer":"running"|"started","socket":…,"hasAuthorizedKeys":bool}
+#    "rexServer":"running"|"started","socket":…,"hasAuthorizedKeys":bool,
+#    "tailscale":{…the server's status…},"tailscaleError":"…"?}
 # On failure: {"ok":false,"error":"…"} and a non-zero exit (64 bad usage/input,
 # 65 username clash, 70 account setup failed, 71 Rex server did not start,
 # 75 lock timeout).
@@ -45,6 +54,18 @@ token=$(jq -r '.token // "" | strings' <<<"$input")
 url=$(jq -r '.orchestratorUrl // "" | strings' <<<"$input")
 owner=$(jq -r '.owner // "" | strings' <<<"$input")
 [ -z "$owner" ] || [[ $owner =~ ^[A-Za-z0-9_-]{1,128}$ ]] || rexgw_fail 64 "owner must be an Agentor user id"
+ssh=$(jq -r 'if .ssh == false then "false" else "true" end' <<<"$input")
+ts_enabled=$(jq -r 'if .tailscale.enabled == true then "true" else "false" end' <<<"$input")
+ts_hostname=$(jq -r '.tailscale.hostname // "" | strings' <<<"$input")
+ts_control=$(jq -r '.tailscale.controlUrl // "" | strings' <<<"$input")
+ts_authkey=$(jq -r '.tailscaleAuthKey // "" | strings' <<<"$input")
+if [ "$ts_enabled" = true ]; then
+    [[ $ts_hostname =~ $REXGW_TS_HOSTNAME_RE ]] || rexgw_fail 64 "tailscale.hostname must be one DNS label (letters, digits, hyphens)"
+fi
+ctl_re='^https?://[^[:space:]"'"'"'\\]+$'
+[ -z "$ts_control" ] || [[ $ts_control =~ $ctl_re ]] || rexgw_fail 64 "tailscale.controlUrl must be an http(s) URL"
+# A Tailscale auth key travels to `rex` on stdin only; keep it to its alphabet.
+[ -z "$ts_authkey" ] || [[ $ts_authkey =~ ^[A-Za-z0-9_:-]{8,512}$ ]] || rexgw_fail 64 "tailscaleAuthKey has an unexpected format"
 
 # The token is written to a file and later sent as a URL query parameter and
 # an HTTP header, so only accept the base64url alphabet.
@@ -54,6 +75,9 @@ url_re='^https?://[^[:space:]"'"'"'\\]+$'
 url=${url%/}
 # Normalize the key list: LF line endings, no blank lines, trailing newline.
 keys=$(printf '%s\n' "$keys" | tr -d '\r' | sed -e '/^[[:space:]]*$/d')
+# Without SSH access the account accepts no key at all (sshd refuses it anyway:
+# it is not in agentor-rex-ssh).
+[ "$ssh" = true ] || keys=
 has_keys=false
 [ -n "$keys" ] && has_keys=true
 
@@ -61,7 +85,9 @@ install -d -m 0755 -o root -g root "$REXGW_DATA"
 install -d -m 0711 -o root -g root "$REXGW_HOME_ROOT"
 touch "$REXGW_LOCK" && chmod 0600 "$REXGW_LOCK"
 
-# Registry + account under the lock; prints "<uid> <created>".
+# Registry + account under the lock; prints "<uid> <created> <old ts state>
+# <old ts hostname>" (old state: true|false — the Tailscale setting before
+# this call, for the runtime changes below).
 provision() {
     rexgw_registry_init
     rexgw_ensure_group || exit 70
@@ -100,8 +126,18 @@ provision() {
         rexgw_registry_update '.users[$u].updatedAt = $now | if $o != "" then .users[$u].owner = $o else . end' \
             --arg u "$user" --arg o "$owner" --arg now "$now" || exit 70
     fi
+    local old_ts old_host
+    old_ts=$(jq -r --arg u "$user" 'if .users[$u].tailscale.enabled == true then "true" else "false" end' "$REXGW_REGISTRY")
+    old_host=$(jq -r --arg u "$user" '.users[$u].tailscale.hostname // "-" | if . == "" then "-" else . end' "$REXGW_REGISTRY")
+    rexgw_registry_update '.users[$u].ssh = ($ssh == "true")
+        | .users[$u].tailscale = {enabled: ($ts == "true"), hostname: $host, controlUrl: $ctl}' \
+        --arg u "$user" --arg ssh "$ssh" --arg ts "$ts_enabled" --arg host "$ts_hostname" --arg ctl "$ts_control" || exit 70
     rexgw_ensure_account "$user" "$uid" || exit 70
-    printf '%s %s' "$uid" "$created"
+    # The account may reach the internet only while Tailscale is on.
+    if [ "$old_ts" != "$ts_enabled" ] || [ "$created" = true ]; then
+        rexgw_reapply_egress || rexgw_log "warning: could not update the egress rules for $user"
+    fi
+    printf '%s %s %s %s' "$uid" "$created" "$old_ts" "$old_host"
 }
 
 result=$(rexgw_with_lock provision)
@@ -112,7 +148,8 @@ case $status in
     75) rexgw_fail 75 "timed out waiting for the gateway lock" ;;
     *) rexgw_fail 70 "could not set up the account '$user'" ;;
 esac
-read -r uid created <<<"$result"
+read -r uid created old_ts old_host <<<"$result"
+[ "$old_host" = - ] && old_host=
 
 # The files live in a directory the user controls, so they are written AS the
 # user: a planted symlink (~/.ssh → /etc) can then only ever reach what the
@@ -138,13 +175,47 @@ printf '%s\n' "$token" | write_user_file "$user" .config/agentor token 0600 ||
     rexgw_fail 70 "could not write the token for $user"
 printf '%s\n' "$url" | write_user_file "$user" .config/agentor orchestrator-url 0600 ||
     rexgw_fail 70 "could not write the orchestrator URL for $user"
+# The flags a server started by agentor-rex-shell (which repairs a dead server
+# before Rex's ssh status probe, as the user) must use — the same as below.
+rexgw_server_flags "$user" | write_user_file "$user" .config/agentor server-flags 0600 ||
+    rexgw_fail 70 "could not write the server flags for $user"
 
 if ! server=$(rexgw_start_server "$user"); then
     rexgw_fail 71 "the Rex server of $user did not start (see: rex-as $user server logs)"
 fi
 
+# Built-in Tailscale at runtime: a server that was already running keeps its
+# start flags, so turn the node on / off / rename it to match. A fresh server
+# started with the right flags; it only needs the auth key, if one was given.
+rex_user() { rexgw_as_user "$user" "$REXGW_REX" "$@"; }
+ts_state() { rex_user server status --json 2>/dev/null | jq -r '.tailscale.state // "disabled"' 2>/dev/null; }
+ts_error=
+ts_on_args=(--hostname "$ts_hostname")
+[ -z "$ts_control" ] || ts_on_args+=(--control-url "$ts_control")
+if [ "$ts_enabled" = true ]; then
+    if [ -n "$ts_authkey" ]; then
+        # `on` ignores a key while the node is already on: off first (keeps the
+        # device's login, if any), then on with the key.
+        rex_user server tailscale off >/dev/null 2>&1
+        if ! out=$(printf '%s\n' "$ts_authkey" | rex_user server tailscale on "${ts_on_args[@]}" --auth-key-file - 2>&1); then
+            ts_error="could not turn Tailscale on: $out"
+        fi
+    elif [ "$(ts_state)" = disabled ]; then
+        out=$(rex_user server tailscale on "${ts_on_args[@]}" 2>&1 </dev/null) || ts_error="could not turn Tailscale on: $out"
+    elif [ "$server" = running ] && [ "$old_ts" = true ] && [ -n "$old_host" ] && [ "$old_host" != "$ts_hostname" ]; then
+        out=$(rex_user server tailscale rename "$ts_hostname" 2>&1 </dev/null) || ts_error="could not rename the Tailscale device: $out"
+    fi
+elif [ "$(ts_state)" != disabled ]; then
+    out=$(rex_user server tailscale off 2>&1 </dev/null) || ts_error="could not turn Tailscale off: $out"
+fi
+ts_status=$(rex_user server status --json 2>/dev/null | jq -c '.tailscale // {state:"disabled"}' 2>/dev/null) || ts_status=
+[ -n "$ts_status" ] || ts_status='{"state":"unknown"}'
+[ -z "$ts_error" ] || rexgw_log "$user: $ts_error"
+
 jq -nc --arg u "$user" --arg uid "$uid" --arg home "$(rexgw_home "$user")" \
     --arg server "$server" --arg socket "$(rexgw_socket "$user")" \
     --argjson created "$created" --argjson keys "$has_keys" \
+    --argjson ts "$ts_status" --arg tserr "$ts_error" \
     '{ok:true, username:$u, uid:($uid|tonumber), created:$created, home:$home,
-      rexServer:$server, socket:$socket, hasAuthorizedKeys:$keys}'
+      rexServer:$server, socket:$socket, hasAuthorizedKeys:$keys, tailscale:$ts}
+     + (if $tserr != "" then {tailscaleError: ($tserr | .[0:500])} else {} end)'

@@ -179,10 +179,14 @@ RUN mkdir -p /workspace /home/agent/pids /home/agent/profiles /home/agent/.ssh /
     chown agent:agent /home/agent/.Xresources
 ENV BASH_ENV=/opt/agentor/lib/env-loader.sh
 
-# Rex (superlogical.com) binary → /usr/local/bin/rex. Only the Rex gateway
-# container (same image, run as root with its own entrypoint) uses it.
+# Rex (superlogical.com) binary → /usr/local/bin/rex. The Rex gateway container
+# (same image, run as root with its own entrypoint) runs it; workers only need
+# its terminfo entry xterm-rex, which the tmux client of a Rex tab in the native
+# terminal mode runs with (see DockerService.execAttachTmuxWindowPinned).
 RUN curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball && \
-    command -v rex
+    command -v rex && \
+    rex terminfo show > /tmp/xterm-rex.ti && tic -x -o /usr/share/terminfo /tmp/xterm-rex.ti && \
+    rm /tmp/xterm-rex.ti && infocmp xterm-rex >/dev/null
 
 EXPOSE 6080 8443
 

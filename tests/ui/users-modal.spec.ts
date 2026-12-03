@@ -39,6 +39,9 @@ test.describe('Users modal (admin)', () => {
     const email = `modal-${stamp}@test.example`;
     await page.getByLabel('Name', { exact: true }).fill('Modal Created');
     await page.getByLabel('Email', { exact: true }).fill(email);
+    // The username field suggests the email's local part; type another one.
+    await expect(page.getByTestId('new-user-username')).toHaveAttribute('placeholder', `modal-${stamp}`);
+    await page.getByTestId('new-user-username').fill(`Modal_${stamp}`);
     await page.getByLabel('Password', { exact: true }).fill('modal-pass-12345');
 
     await page.getByRole('button', { name: 'Create', exact: true }).click();
@@ -49,6 +52,7 @@ test.describe('Users modal (admin)', () => {
       await expect(row).toBeVisible({ timeout: 10_000 });
       await expect(page.getByRole('dialog', { name: 'Users' }).getByRole('status')).toContainText(`Created ${email}`);
       await expect(row.getByText('user', { exact: true })).toBeVisible();
+      await expect(row.getByTestId('user-username')).toHaveText(`@modal_${stamp}`);
     } finally {
       const users = await (await page.request.get('/api/users')).json();
       const created = users.find((u: { email: string }) => u.email === email);

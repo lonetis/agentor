@@ -17,6 +17,9 @@ export interface SetupTokenPayload {
   email: string;
   /** Display name of the account to create. */
   name: string;
+  /** Username of the account to create (validated by the route; a free
+   * variant is used should it have been taken meanwhile). */
+  username?: string;
   /** Role to assign on creation. Defaults to 'user'. */
   role: 'admin' | 'user';
   /** Whether this token may be used only when no users currently exist. */
@@ -58,6 +61,7 @@ export function consumeSetupToken(token: string | undefined | null): SetupTokenP
   return {
     email: entry.email,
     name: entry.name,
+    username: entry.username,
     role: entry.role,
     initialAdmin: entry.initialAdmin,
   };

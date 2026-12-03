@@ -99,6 +99,18 @@ export interface Config {
    * traffic to the orchestrator (needs CAP_NET_ADMIN, which the orchestrator
    * grants the gateway); `any` leaves it unrestricted. */
   rexGatewayEgress: 'local' | 'any';
+  /** `REX_GATEWAY_SSH`: `on` (default) publishes the gateway's sshd on
+   * `REX_GATEWAY_PORT` and lets users turn on SSH access; `off` publishes no
+   * port (Tailscale access only). */
+  rexGatewaySsh: boolean;
+  /** `REX_GATEWAY_TAILSCALE`: `auto` (default) lets users turn on Tailscale
+   * access (their Rex server joins their tailnet with Rex's built-in
+   * Tailscale; their gateway account may then reach the internet, never
+   * private addresses); `off` does not. */
+  rexGatewayTailscale: 'auto' | 'off';
+  /** `REX_TAILSCALE_CONTROL_URL`: the control server Rex servers register
+   * with (e.g. a Headscale URL); empty = Tailscale's own. */
+  rexTailscaleControlUrl: string;
 }
 
 const DEFAULT_LOG_MAX_SIZE = 50 * 1024 * 1024;
@@ -265,6 +277,35 @@ export function parseRexGatewayEgress(value: string | undefined): 'local' | 'any
   throw new Error(`REX_GATEWAY_EGRESS must be "local" or "any", got "${value}"`);
 }
 
+export function parseRexGatewaySsh(value: string | undefined): boolean {
+  const mode = (value || '').trim().toLowerCase();
+  if (mode === '' || mode === 'on' || mode === 'true') return true;
+  if (mode === 'off' || mode === 'false') return false;
+  throw new Error(`REX_GATEWAY_SSH must be "on" or "off", got "${value}"`);
+}
+
+export function parseRexGatewayTailscale(value: string | undefined): 'auto' | 'off' {
+  const mode = (value || '').trim().toLowerCase();
+  if (mode === '' || mode === 'auto' || mode === 'on') return 'auto';
+  if (mode === 'off') return 'off';
+  throw new Error(`REX_GATEWAY_TAILSCALE must be "auto" or "off", got "${value}"`);
+}
+
+export function parseRexTailscaleControlUrl(value: string | undefined): string {
+  const raw = (value || '').trim();
+  if (!raw) return '';
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`REX_TAILSCALE_CONTROL_URL must be an http(s) URL, got "${value}"`);
+  }
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || /[\s"'\\]/.test(raw)) {
+    throw new Error(`REX_TAILSCALE_CONTROL_URL must be an http(s) URL, got "${value}"`);
+  }
+  return raw.replace(/\/+$/, '');
+}
+
 export function parseRexGatewayPort(value: string | undefined): number {
   const raw = (value || '').trim();
   if (raw === '') return 2222;
@@ -345,6 +386,9 @@ export function loadConfig(): Config {
     rexGatewayPort: parseRexGatewayPort(process.env.REX_GATEWAY_PORT),
     rexGatewayHost: resolveRexGatewayHost(process.env.REX_GATEWAY_HOST, publicBaseUrl),
     rexGatewayEgress: parseRexGatewayEgress(process.env.REX_GATEWAY_EGRESS),
+    rexGatewaySsh: parseRexGatewaySsh(process.env.REX_GATEWAY_SSH),
+    rexGatewayTailscale: parseRexGatewayTailscale(process.env.REX_GATEWAY_TAILSCALE),
+    rexTailscaleControlUrl: parseRexTailscaleControlUrl(process.env.REX_TAILSCALE_CONTROL_URL),
   };
 }
 

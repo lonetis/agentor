@@ -477,39 +477,83 @@ export class DockerService {
    * to the program. `destroy-unattached` removes the session when the client
    * dies without our cleanup; it must be set after the attach (an unattached
    * session with it set dies at once). A missing window makes the script exit
-   * 3 before attaching, so the stream ends right away. */
+   * 3 before attaching, so the stream ends right away.
+   *
+   * `mode` (the user's Rex terminal mode):
+   *  - `native`: the client runs with TERM=xterm-rex (Rex's own terminfo
+   *    entry) and the server-wide override `xterm-rex:smcup@:rmcup@:indn@`,
+   *    so tmux draws on Rex's main screen and scrolls with real newlines —
+   *    lines that scroll off land in Rex's scrollback — and the tab's session
+   *    has `mouse off`, so Rex selects, copies and scrolls natively (a program
+   *    that asks for the mouse still gets it). With `history`, the window's
+   *    tmux history is printed first (and scrolled into the scrollback), so a
+   *    new tab starts with the window's past. A burst of more than a screenful
+   *    at once still reaches Rex's scrollback only partly (tmux redraws
+   *    instead); tmux's own history stays complete. Images without the
+   *    terminfo entry get it installed for the user from the Rex binary, else
+   *    the tab falls back to `tmux`.
+   *  - `tmux`: TERM=xterm-256color, tmux's mouse mode (the wheel scrolls tmux's
+   *    copy mode, a drag selects in tmux) — the dashboard's settings. */
   async execAttachTmuxWindowPinned(
     containerId: string,
     windowId: string,
+    opts: { mode?: 'native' | 'tmux'; history?: boolean; size?: { cols: number; rows: number } | null } = {},
   ): Promise<{ exec: Docker.Exec; stream: Duplex; tmuxSession: string }> {
     // Interpolated into a shell command: only a tmux window id may get through.
     if (!/^@\d+$/.test(windowId)) throw new Error(`Invalid tmux window id "${windowId}"`);
     const container = this.docker.getContainer(containerId);
     const tmuxSession = `rex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const mode = opts.mode === 'tmux' ? 'tmux' : 'native';
     const script = [
       `S='${tmuxSession}'`,
+      `MODE='${mode}'`,
+      `HIST='${opts.history ? 1 : 0}'`,
+      'if [ "$MODE" = native ] && ! infocmp xterm-rex >/dev/null 2>&1; then',
+      '  { command -v rex >/dev/null 2>&1 && rex terminfo setup --entry-only >/dev/null 2>&1 && infocmp xterm-rex >/dev/null 2>&1; } || MODE=tmux',
+      'fi',
+      'if [ "$MODE" = native ]; then',
+      '  TERM=xterm-rex; export TERM',
+      "  tmux show-options -sv terminal-overrides 2>/dev/null | grep -q 'xterm-rex:smcup@' ||",
+      "    tmux set-option -as terminal-overrides ',xterm-rex:smcup@:rmcup@:indn@'",
+      'fi',
       // A placeholder window keeps the new session alive until the real window is linked.
       `PH=$(tmux new-session -d -P -F '#{window_id}' -s "$S" 'sleep 86400') || exit 1`,
       `tmux set-option -t "$S" status off \\; set-option -t "$S" prefix None \\; set-option -t "$S" prefix2 None`,
+      '[ "$MODE" != native ] || tmux set-option -t "$S" mouse off',
       `if ! tmux link-window -s 'main:${windowId}' -t "$S:9" 2>/dev/null; then tmux kill-session -t "$S"; exit 3; fi`,
       'tmux kill-window -t "$PH"',
+      'if [ "$MODE" = native ] && [ "$HIST" = 1 ]; then',
+      `  H=$(tmux capture-pane -p -e -J -S -5000 -E -1 -t 'main:${windowId}' 2>/dev/null)`,
+      '  if [ -n "$H" ]; then',
+      "    printf '%s\\n' \"$H\"",
+      // Scroll the history off the screen into the scrollback: tmux then draws on a blank screen.
+      "    R=$(stty size 2>/dev/null | cut -d' ' -f1); [ -n \"$R\" ] || R=24",
+      '    i=0; while [ "$i" -lt "$R" ]; do printf \'\\n\'; i=$((i + 1)); done',
+      '  fi',
+      'fi',
       'exec tmux attach-session -t "$S" \\; set-option -t "$S" destroy-unattached on',
     ].join('\n');
     const attachExec = await container.exec({
+      // sh, not bash: bash would load the worker env (BASH_ENV), whose snapshot
+      // resets TERM to the container's own.
       Cmd: ['sh', '-c', script],
-      // See execAttachTmuxWindow: 256 colours + truecolor instead of Docker's TERM=xterm.
+      // See execAttachTmuxWindow: 256 colours + truecolor instead of Docker's
+      // TERM=xterm (the native mode switches to xterm-rex in the script).
       Env: ['TERM=xterm-256color', 'COLORTERM=truecolor'],
       AttachStdin: true,
       AttachStdout: true,
       AttachStderr: true,
       Tty: true,
-    });
+      // The tab's size from the start, so the history and tmux's first frame fit it.
+      ...(opts.size ? { ConsoleSize: [opts.size.rows, opts.size.cols] } : {}),
+    } as Docker.ExecCreateOptions);
     const stream = (await attachExec.start({
       Detach: false,
       Tty: true,
       hijack: true,
       stdin: true,
-    })) as Duplex;
+      ...(opts.size ? { ConsoleSize: [opts.size.rows, opts.size.cols] } : {}),
+    } as Docker.ExecStartOptions)) as Duplex;
     return { exec: attachExec, stream, tmuxSession };
   }
 

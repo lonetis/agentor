@@ -15,6 +15,7 @@ defineRouteMeta({
               email: { type: 'string' },
               password: { type: 'string' },
               name: { type: 'string' },
+              username: { type: 'string', description: 'Lower case, 2-31 characters, starting with a letter (letters, digits, - and _). Defaults to the email local part.' },
             },
           },
         },
@@ -31,6 +32,7 @@ defineRouteMeta({
                 id: { type: 'string' },
                 email: { type: 'string' },
                 name: { type: 'string' },
+                username: { type: 'string' },
                 role: { type: 'string' },
               },
             },
@@ -43,7 +45,8 @@ defineRouteMeta({
   },
 });
 
-import { hasAnyUsers, useAuth, setUserRoleDirect, getAuthDb } from '../../utils/auth';
+import { hasAnyUsers, useAuth, setUserRoleDirect } from '../../utils/auth';
+import { requestedUsername } from '../../utils/username';
 
 export default defineEventHandler(async (event) => {
   const auth = useAuth();
@@ -52,7 +55,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 409, statusMessage: 'Setup already completed' });
   }
 
-  const body = await readBody<{ email?: string; password?: string; name?: string }>(event);
+  const body = await readBody<{ email?: string; password?: string; name?: string; username?: unknown }>(event);
   const email = (body?.email || '').trim().toLowerCase();
   const password = body?.password || '';
   const name = (body?.name || '').trim();
@@ -66,27 +69,22 @@ export default defineEventHandler(async (event) => {
   if (!name) {
     throw createError({ statusCode: 400, statusMessage: 'Name required' });
   }
+  const handle = requestedUsername(body?.username, email);
+  if ('problem' in handle) {
+    throw createError({ statusCode: 400, statusMessage: handle.problem });
+  }
 
-  // Create the user via better-auth's sign-up flow (this also auto-signs-in)
-  await auth.api.signUpEmail({
-    body: { email, password, name },
-    asResponse: false,
-    headers: event.headers,
+  // Public sign-up is disabled (auth.ts), so the first admin is created like
+  // admins create users: through the admin plugin's create-user, server-side
+  // (no session needed). The setup page signs in right after.
+  const result = await auth.api.createUser({
+    body: { email, password, name, role: 'admin', data: { username: handle.username } },
   });
-
-  // Resolve the new user's id authoritatively by email rather than probing the
-  // (unpinned) better-auth signUp return shape — the email is unique and this
-  // path is independent of any future change to the response type.
-  const row = getAuthDb()
-    .prepare('SELECT id FROM user WHERE email = ?')
-    .get(email) as { id?: string } | undefined;
-  const userId = row?.id;
+  const userId = result?.user?.id as string | undefined;
   if (!userId) {
     throw createError({ statusCode: 500, statusMessage: 'Failed to create admin user' });
   }
-
-  // Promote to admin role directly in the database — there is no admin session
-  // yet to call the admin plugin's setRole endpoint.
+  // Belt and braces: the role must be admin whatever the plugin defaults to.
   setUserRoleDirect(userId, 'admin');
 
   setResponseStatus(event, 201);
@@ -94,6 +92,7 @@ export default defineEventHandler(async (event) => {
     id: userId,
     email,
     name,
+    username: handle.username,
     role: 'admin',
   };
 });

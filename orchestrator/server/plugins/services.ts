@@ -1,6 +1,6 @@
 import { useDockerService, useContainerManager, usePortMappingStore, useDomainMappingStore, useTraefikManager, useEnvironmentStore, useWorkerStore, useUpdateChecker, useUsageChecker, useResourceMonitor, useUserCredentialManager, useUserEnvStore, useOrphanSweeper, useStorageManager, useSshKeyStore, useLogStore, useLogger, useLogCollector, useRexStore, useRexGatewayManager } from '../utils/services';
 import { loadBuiltInEnvironments } from '../utils/built-in-content';
-import { migrateAuth, getAuthDb } from '../utils/auth';
+import { migrateAuth, getAuthDb, backfillUsernames } from '../utils/auth';
 import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -75,6 +75,20 @@ export default defineNitroPlugin(async (nitroApp) => {
   await storageManager.init();
   await storageManager.ensureDefaultsDir();
 
+  // Usernames (sign-in handle, Rex gateway account name): users created before
+  // they existed get one — their Rex gateway account's name when they have
+  // one, so an existing Rex host entry keeps working, else the email's local
+  // part. The Rex store only reads `<DATA_DIR>/users/*/rex.json`.
+  const rexStore = useRexStore();
+  await rexStore.init();
+  try {
+    const preferred = new Map(rexStore.listUserIds().map((id) => [id, rexStore.get(id)?.username ?? '']));
+    const filled = backfillUsernames(preferred);
+    if (filled > 0) logger.info(`[agentor] gave ${filled} existing user(s) a username`);
+  } catch (err) {
+    logger.error(`[agentor] could not fill in missing usernames: ${err instanceof Error ? err.message : err}`);
+  }
+
   const userEnvStore = useUserEnvStore();
   const userCredentialManager = useUserCredentialManager();
   const containerManager = useContainerManager();
@@ -146,7 +160,6 @@ export default defineNitroPlugin(async (nitroApp) => {
   // Rex terminal gateway: needs the synced worker list (sessions mirror
   // workers) and must be loaded before the orphan sweeper reads its user ids.
   // `start()` returns at once; the container is brought up in the background.
-  await useRexStore().init();
   useRexGatewayManager().start();
 
   // Start the orphan sweeper — on a 10-minute interval, prunes per-user
