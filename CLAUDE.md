@@ -189,6 +189,6 @@ See @.env.example for the full list. `.env` only holds orchestrator-wide setting
 - **agent OAuth logins** — `credentials/{claude,codex,antigravity}.json`, bind-mounted into every worker the user owns (log in once inside any worker)
 - **Rex** — `rex.json` (0600: SSH / Tailscale access, Tailscale device name, terminal mode, new-session settings, gateway account name, token)
 
-Worker tunables (`AGENTOR_SETUP_TIMEOUT`, `AGENTOR_CLONE_TIMEOUT`, `AGENTOR_API_TIMEOUT`, …) are set in an environment's env vars, not in `.env` (@docs/worker.md → Worker Tunables).
+Worker tunables (`AGENTOR_SETUP_TIMEOUT`, `AGENTOR_CLONE_TIMEOUT`, `AGENTOR_DOCKER_TIMEOUT`, `AGENTOR_API_TIMEOUT`, …) are set in an environment's env vars, not in `.env` (@docs/worker.md → Worker Tunables).
 
 Multi-user deployments: `ALLOW_USER_DOCKER` and `ALLOW_USER_HOST_MOUNTS` (both default `false`) keep Docker-in-Docker (root on the host) and host bind mounts with admins, and the shipped default environment has Docker on — switch it off before giving untrusted users accounts (@docs/authentication.md → Multi-User Hardening for the residual risks).

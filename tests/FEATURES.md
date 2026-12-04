@@ -1189,7 +1189,7 @@ Every pane type supports **multiple simultaneous instances**. The Terminal, Desk
 
 ### 30.2 Boot phases
 - The boot runs `/opt/agentor/boot.d/NN-*.sh` in order, each in its own bash process under a timeout (0 = none) with stdin `/dev/null`; a failure or timeout marks the phase `warn` and the boot continues — only the critical phases (tmux, agent data when the volume is not writable) abort it; a phase file that cannot even be sourced runs as a plain step named after its file and is marked `warn` instead of stopping the loop (so a malformed tunable never skips the setup and launch phases while the boot still reports ready)
-- Tunables (`AGENTOR_SETUP_TIMEOUT`, `AGENTOR_CLONE_TIMEOUT`, `AGENTOR_SETTINGS_ATTEMPTS`, `AGENTOR_SETTINGS_TIMEOUT`, `AGENTOR_API_TIMEOUT`) accept surrounding blanks and one pair of quotes; any other non-number falls back to the default with a warning; `0` means no limit for the setup and clone timeouts
+- Tunables (`AGENTOR_SETUP_TIMEOUT`, `AGENTOR_CLONE_TIMEOUT`, `AGENTOR_DOCKER_TIMEOUT`, `AGENTOR_SETTINGS_ATTEMPTS`, `AGENTOR_SETTINGS_TIMEOUT`, `AGENTOR_API_TIMEOUT`) accept surrounding blanks and one pair of quotes; any other non-number falls back to the default with a warning; `0` means no limit for the setup, clone and docker timeouts
 
   | Phase | Label | Timeout |
   |---|---|---|
@@ -1199,7 +1199,7 @@ Every pane type supports **multiple simultaneous instances**. The Terminal, Desk
   | config | Worker settings | attempts × (timeout + 5) + 15 s (93 s by default) |
   | ssh-keys | SSH keys | 30 s |
   | agents | Agent setup | 300 s |
-  | docker | Docker daemon | 60 s |
+  | docker | Docker daemon (waits until the Docker API answers, not just until its socket exists — a Docker data volume with many containers takes minutes; registry logins 20 s each) | `AGENTOR_DOCKER_TIMEOUT` (180 s) + 60 s |
   | display | Display stack (websockify on 127.0.0.1:6081 + service gate on 6080, x11vnc localhost only) | 30 s |
   | editor | Code editor (code-server on 127.0.0.1:8444 + service gate on 8443) | 30 s |
   | git | Git configuration | 60 s |

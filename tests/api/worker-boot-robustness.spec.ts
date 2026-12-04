@@ -27,7 +27,9 @@ import {
  *     phase; `agentor init restart` never kills a busy window 0;
  *   - run-script stops the script it supervises when it is itself signalled;
  *   - one agent-data entry that cannot be linked does not abort the boot;
- *   - Codex loses the `agentor` MCP server even when `codex mcp remove` fails.
+ *   - Codex loses the `agentor` MCP server even when `codex mcp remove` fails;
+ *   - the docker phase waits for a Docker API that answers, not for a socket
+ *     that merely exists (dockerd restoring many containers takes minutes).
  * One worker; assertions read values the shell computed, never echoed literals.
  */
 
@@ -302,5 +304,45 @@ test.describe.serial('Worker boot robustness', () => {
     expect(out).toContain('removed from /home/agent/.codex/config.toml directly');
     const lines = out.trim().split('\n');
     expect(lines.slice(-2)).toEqual(['AGENTOR=False PLAYWRIGHT=True', '1']);
+  });
+
+  test('the docker phase waits for a Docker API that answers, not just for its socket', async ({ request }) => {
+    // dockerd creates its socket long before it serves requests. A socket that
+    // accepts connections but never answers must not count as ready; one that
+    // answers the ping with OK must. Fake sockets, so no Docker is needed.
+    const silent = [
+      'import socket, sys',
+      's = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)',
+      'held = []',
+      'while True: held.append(s.accept()[0])',
+    ].join('\n');
+    const answering = [
+      'import socket, sys',
+      's = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)',
+      'while True:',
+      '    c = s.accept()[0]; c.recv(65536)',
+      '    c.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK"); c.close()',
+    ].join('\n');
+    const out = await execOk(request, workerId, [
+      'source /opt/agentor/lib/common.sh',
+      'd=$(mktemp -d)',
+      `python3 -I -c ${shq(silent)} "$d/silent.sock" > /dev/null 2>&1 & sp=$!`,
+      `python3 -I -c ${shq(answering)} "$d/ok.sock" > /dev/null 2>&1 & op=$!`,
+      'for i in $(seq 50); do [ -S "$d/silent.sock" ] && [ -S "$d/ok.sock" ] && break; sleep 0.1; done',
+      's=$SECONDS; if wait_for_docker_api "$d/silent.sock" 2; then echo SILENT=ready; else echo "SILENT=gave up after $((SECONDS - s))s"; fi',
+      'if wait_for_docker_api "$d/ok.sock" 5; then echo OK=ready; else echo OK=gave-up; fi',
+      'kill $sp $op; rm -rf "$d"',
+      // The phase's own limit follows the tunable: the wait plus 60 s for the logins.
+      'for v in 10 0 "\\"300\\"" 3m; do (AGENTOR_DOCKER_TIMEOUT=$v; source /opt/agentor/boot.d/30-docker.sh 2> /dev/null; echo "PHASE_TIMEOUT[$v]=$PHASE_TIMEOUT"); done',
+    ].join('\n'));
+    const lines = out.trim().split('\n');
+    expect(lines[0]).toMatch(/^SILENT=gave up after [2-7]s$/);
+    expect(lines.slice(1)).toEqual([
+      'OK=ready',
+      'PHASE_TIMEOUT[10]=70',
+      'PHASE_TIMEOUT[0]=0',
+      'PHASE_TIMEOUT["300"]=360',
+      'PHASE_TIMEOUT[3m]=240',
+    ]);
   });
 });

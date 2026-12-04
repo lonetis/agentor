@@ -96,7 +96,7 @@ Every phase runs in its own `bash` under `timeout -k 10` (a `PHASE_TIMEOUT` of 0
 | 15 | config | Worker settings | attempts × (timeout + 5) + 15 s (93 s by default) | `GET /api/worker-self/settings` → `settings.json`; 6 attempts (`AGENTOR_SETTINGS_ATTEMPTS`, 8 s each: `AGENTOR_SETTINGS_TIMEOUT`), then the baked JSON (`warn`); refreshes `AGENTOR_PLATFORM_ACCESS` / `EXPOSE_*` from the environment the worker runs |
 | 20 | ssh-keys | SSH keys | 30 s | `agentor ssh-keys sync` (before git and clones, so SSH remotes and signing work at once) |
 | 25 | agents | Agent setup | 300 s | per installed agent: platform skill, legacy cleanup, `setup.sh` (see **Agents**) |
-| 30 | docker | Docker daemon | 60 s | DinD only: dockerd (overlay2 on the volume), waits ≤ 30 s for the socket, logs in to each authenticated provider's registry |
+| 30 | docker | Docker daemon | `AGENTOR_DOCKER_TIMEOUT` + 60 s (240 s by default; no limit when the tunable is 0) | DinD only: dockerd (overlay2 on the volume), waits until its API answers (not just until its socket exists — restoring many containers and initializing BuildKit can take minutes), then logs in to each authenticated provider's registry (20 s each) |
 | 40 | display | Display stack | 30 s | Xvfb + fluxbox + x11vnc (localhost) + websockify/noVNC on `127.0.0.1:6081`, published on 6080 by the service gate (`desktop-gate` daemon) |
 | 45 | editor | Code editor | 30 s | code-server on `127.0.0.1:8444` (`--auth none`), published on 8443 by the service gate (`editor-gate` daemon), opening `/workspace`; the orchestrator's proxy checks session + ownership and adds the worker token |
 | 50 | git | Git configuration | 60 s | identity + per-provider credentials (see **Git Provider System**) |
@@ -216,7 +216,7 @@ A worker's git identity is the **owning user's** profile (name and email), resol
 
 ## Docker-in-Docker
 
-Enabled per environment (`dockerEnabled`) — only admins may enable it unless `ALLOW_USER_DOCKER=true`, because the container then runs **privileged**, which gives root in the worker root on the host (@docs/environments.md → Docker-in-Docker and host mounts). The container runs with a named volume `<containerName>-docker` at `/var/lib/docker` (overlay2 can't nest on the container's overlayfs root, but works on a volume — even in directory storage mode it is a named volume). The docker phase cleans stale PID files / sockets, writes `/etc/docker/daemon.json`, starts dockerd detached and waits up to 30 s for its socket. `agent` is in the `docker` group; Compose and BuildKit work; images and containers persist across restarts and rebuilds (the volume is removed on permanent delete). The inner bridge (`172.17.0.0/16`) is a private range the firewall allows.
+Enabled per environment (`dockerEnabled`) — only admins may enable it unless `ALLOW_USER_DOCKER=true`, because the container then runs **privileged**, which gives root in the worker root on the host (@docs/environments.md → Docker-in-Docker and host mounts). The container runs with a named volume `<containerName>-docker` at `/var/lib/docker` (overlay2 can't nest on the container's overlayfs root, but works on a volume — even in directory storage mode it is a named volume). The docker phase cleans stale PID files / sockets, writes `/etc/docker/daemon.json`, starts dockerd detached and waits until its API answers `/_ping` (`wait_for_docker_api`, at most `AGENTOR_DOCKER_TIMEOUT` seconds, default 180): dockerd creates its socket long before it serves requests, so a worker with many containers would otherwise reach its registry logins, setup and init scripts with a Docker that is not ready yet. `agent` is in the `docker` group; Compose and BuildKit work; images and containers persist across restarts and rebuilds (the volume is removed on permanent delete). The inner bridge (`172.17.0.0/16`) is a private range the firewall allows.
 
 ## Host Bind Mounts
 
@@ -234,5 +234,6 @@ Read inside the worker, so set them in an environment's **Environment Variables*
 |---|---|---|
 | `AGENTOR_SETUP_TIMEOUT` | 1800 | seconds before each setup script is killed (0 = no limit) |
 | `AGENTOR_CLONE_TIMEOUT` | 900 | seconds for the whole repos phase (0 = no limit) |
+| `AGENTOR_DOCKER_TIMEOUT` | 180 | seconds the docker phase waits for the Docker API (DinD only; 0 = no limit) |
 | `AGENTOR_SETTINGS_ATTEMPTS` / `AGENTOR_SETTINGS_TIMEOUT` | 6 / 8 | live-settings fetch attempts at boot / seconds per attempt |
 | `AGENTOR_API_TIMEOUT` | 120 (`agentor api`: 900) | seconds before an `agentor` CLI request gives up |

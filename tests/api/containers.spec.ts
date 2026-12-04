@@ -1,6 +1,7 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { ApiClient } from '../helpers/api-client';
 import { createWorker, cleanupWorker, createTestEnvironment, cleanupEnvironment } from '../helpers/worker-lifecycle';
+import { bootPhase, execOk, waitForWorkerReady } from '../helpers/worker-exec';
 
 test.describe('Containers API', () => {
   // Track containers created during tests for cleanup
@@ -100,11 +101,18 @@ test.describe('Containers API', () => {
       expect(container.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
     });
 
-    test('creates a container with dockerEnabled', async ({ request }) => {
+    test('creates a container with dockerEnabled whose Docker answers once the boot is done', async ({ request }) => {
+      test.slow();
       // The default environment runs Docker-in-Docker.
       const container = await createWorker(request, { dockerEnabled: true });
       createdContainerIds.push(container.id);
-      expect(container.id).toBeTruthy();
+      // The docker phase waits for the API itself, not just for its socket, so
+      // everything after it (setup and init scripts) finds a working Docker.
+      const status = await waitForWorkerReady(request, container.id);
+      expect(bootPhase(status, 'docker')?.status).toBe('done');
+      const out = await execOk(request, container.id,
+        'grep -c "dind: dockerd answers after" /var/log/agentor/boot.log; docker info --format "{{.Driver}}"');
+      expect(out.trim().split('\n')).toEqual(['1', 'overlay2']);
     });
 
     test('rejects invalid mounts JSON string', async ({ request }) => {

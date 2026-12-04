@@ -149,6 +149,18 @@ wait_for_file() {
     done
 }
 
+# Wait until the Docker API on unix socket <path> answers its ping, for at most
+# <seconds> (0 = no limit). dockerd creates its socket long before it serves
+# requests: restoring the containers of a full Docker data volume and
+# initializing BuildKit can take minutes, and until then every call blocks.
+wait_for_docker_api() {
+    local sock=$1 secs=${2:-180} start=$SECONDS
+    until [ "$(curl -s -m 3 --unix-socket "$sock" http://localhost/_ping 2>/dev/null)" = OK ]; do
+        (( secs == 0 || SECONDS - start < secs )) || return 1
+        sleep 0.5
+    done
+}
+
 # Logs under /var/log/agentor live in the container layer and survive restarts:
 # keep one previous generation once a log passes <max bytes> (default 10 MiB).
 rotate_log() {
