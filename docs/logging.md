@@ -80,7 +80,7 @@ Everything reaches PID 1's stdout (the container log) with a tag, so the central
 |-----|--------|
 | `[boot:<phase> +<ms>ms]` | Boot phases (`/opt/agentor/bin/boot` runs `boot.d/NN-*.sh`; `<phase>` is the phase id, e.g. `config`, `repos`, `setup`), with the time since the boot started; `[agentor]` outside a phase |
 | `[setup:environment]`, `[setup:worker]` | Output of the environment's and the worker's setup script (also on `agentor setup run`) |
-| `[dockerd]`, `[xvfb]`, `[fluxbox]`, `[x11vnc]`, `[websockify]`, `[code-server]`, `[desktop-gate]`, `[editor-gate]`, `[dnsmasq]` | Daemons started by the boot (`svc_start`: own session, output tagged on the container log and mirrored to `/var/log/agentor/<name>.log`) |
+| `[dockerd]`, `[xvfb]`, `[fluxbox]`, `[x11vnc]`, `[websockify]`, `[code-server]`, `[desktop-gate]`, `[editor-gate]`, `[dnsmasq]`, `[credential-links]` | Daemons started by the boot (`svc_start`: own session, output tagged on the container log and mirrored to `/var/log/agentor/<name>.log`) |
 | `[vscode-tunnel]`, `[sshd]`, `[chromium-<id>]`, `[socks5-<id>]` | App processes started through `apps/<id>/manage.sh` (docker exec entry points, mirrored with `>(… >> /proc/1/fd/1)`) |
 
 The orchestrator logs worker-originated changes itself (e.g. `[worker-self] <container> (<name>) changed its settings: …`, `… requested a rebuild of itself`, non-GET platform-proxy calls).

@@ -14,6 +14,10 @@
 # migrating a regular file left by an older layout. A file without a volume
 # copy yet takes over the home file (if any), else `default` ("" = empty file).
 #
+# Shared agent logins a CLI replaces or deletes (Codex: the WORKER JSON's
+# `credentialLinks`) become symlinks into the owner's mounted credential
+# directory, kept by the credential-links daemon (bin/credential-links).
+#
 # Critical only when the volume itself is unusable: an entry that cannot be
 # linked (a type clash in the volume, …) is a warning — a restart loop of every
 # worker would not fix it.
@@ -77,10 +81,18 @@ phase_run() {
         persist_file "$path" "$store" "$def" || { warn "agent data: could not persist ~/$path"; failed+=("$path"); }
     done <<< "$entries"
 
+    local links=ok
+    if jq -e '(.credentialLinks // []) | length > 0' <<< "${WORKER:-null}" > /dev/null 2>&1; then
+        "$AGENTOR_HOME/bin/credential-links" sync || { warn "agent data: could not link every shared login"; links=warn; }
+        svc_start credential-links "$AGENTOR_HOME/bin/credential-links" watch
+    fi
+
     if [ ${#failed[@]} -gt 0 ]; then
         phase_warn "Agent data (not persisted: ${failed[*]})"
     elif [ "$result" = warn ]; then
         phase_warn "Agent data (some files keep their owner)"
+    elif [ "$links" = warn ]; then
+        phase_warn "Agent data (shared logins not linked)"
     else
         log "agent data: symlinks in place"
     fi

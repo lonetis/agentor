@@ -47,7 +47,7 @@ User-owned resources carry a `userId` field populated from the authenticated ses
 | SSH key pairs | `users/<userId>/ssh-keys.json` (mode 0600, never bind-mounted) | file path is the owner id — strictly private, no admin view |
 | Rex gateway access | `users/<userId>/rex.json` (mode 0600, holds the gateway token) | file path is the owner id |
 | Usage state | `users/<userId>/usage.json` | file path is the owner id |
-| OAuth credentials | `users/<userId>/credentials/{claude,codex,antigravity}.json` | file path is the owner id |
+| OAuth credentials | `users/<userId>/credentials/` (`claude.json`, `codex/auth.json`, `antigravity.json`) | file path is the owner id |
 | Worker workspace (dir mode) | `users/<userId>/workspaces/<id>/` | owned by the worker |
 | Worker agent data (dir mode) | `users/<userId>/agents/<id>/` | owned by the worker |
 

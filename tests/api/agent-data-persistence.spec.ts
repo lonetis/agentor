@@ -74,15 +74,22 @@ test.describe.serial('Agent data persistence — layout & generated config', () 
     ]);
   });
 
-  test('credential files are the per-user bind mount (regular files, not symlinks)', async ({ request }) => {
-    // Each credential file is bind-mounted from <DATA_DIR>/users/<userId>/credentials/<file>.json
-    // directly at the CLI's expected path inside the agent-data volume.
+  test('credential files are shared per user: Claude and Antigravity bind-mounted, Codex linked', async ({ request }) => {
+    // Claude's and Antigravity's files are bind-mounted from
+    // <DATA_DIR>/users/<userId>/credentials/ at the CLI's path; Codex replaces
+    // and deletes its file, so its directory is mounted instead and the boot
+    // keeps ~/.codex/auth.json a symlink into it.
     const out = await sh(
       request,
       worker.id,
-      'stat -c "%F" ~/.claude/.credentials.json ~/.codex/auth.json ~/.gemini/antigravity-cli/antigravity-oauth-token',
+      'stat -c "%F" ~/.claude/.credentials.json ~/.gemini/antigravity-cli/antigravity-oauth-token; readlink ~/.codex/auth.json; findmnt -no TARGET /home/agent/.agent-credentials/codex',
     );
-    expect(out.trim().split('\n')).toEqual(['regular file', 'regular file', 'regular file']);
+    expect(out.trim().split('\n')).toEqual([
+      'regular file',
+      'regular file',
+      '/home/agent/.agent-credentials/codex/auth.json',
+      '/home/agent/.agent-credentials/codex',
+    ]);
   });
 
   test('claude settings.json and .claude.json carry the merged defaults', async ({ request }) => {

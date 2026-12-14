@@ -33,6 +33,6 @@ export default defineEventHandler(async (event) => {
   }
 
   const mgr = useUserCredentialManager();
-  await mgr.reset(user.id, mapping.fileName);
+  await mgr.reset(user.id, mapping.agentId);
   return { ok: true };
 });

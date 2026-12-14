@@ -30,7 +30,7 @@ const WORKER_AGENT_DATA_DIR = '/home/agent/.agent-data';
  * container and then bind the per-user credential file on top. Derived from
  * the agent registry, so a new agent's credential file is covered too. */
 const CREDENTIAL_MOUNT_POINTS = AGENT_CREDENTIAL_MAPPINGS
-  .filter((m) => m.containerPath.startsWith(`${WORKER_AGENT_DATA_DIR}/`))
+  .filter((m) => m.share === 'bind' && m.containerPath.startsWith(`${WORKER_AGENT_DATA_DIR}/`))
   .map((m) => m.containerPath.slice(WORKER_AGENT_DATA_DIR.length + 1));
 
 /** Scratch space of worker exports and imports (`<DATA_DIR>/tmp`). */

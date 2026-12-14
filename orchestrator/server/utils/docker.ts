@@ -60,6 +60,10 @@ export interface WorkerJsonPayload {
   /** Every configured git provider — the entrypoint resolves repo paths against
    * `url` and sets up auth for each provider whose `tokenEnvVar` is set. */
   gitProviders: WorkerGitProvider[];
+  /** The owner's shared agent logins that reach the worker as a symlink into a
+   * mounted credential directory (`share: 'link'` in `agent-config.ts`); the
+   * worker keeps each `path` a link to its `target` (`bin/credential-links`). */
+  credentialLinks: { path: string; target: string }[];
 }
 
 /** Subset of the Docker container stats payload the resource monitor reads.

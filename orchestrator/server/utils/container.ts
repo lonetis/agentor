@@ -262,8 +262,9 @@ export class ContainerManager {
 
   /** Build the `WORKER` env JSON: the worker's own settings plus what is
    * resolved live at build time — the owner's git identity (the worker references
-   * the owner by `userId` only, so name/email always reflect the current profile)
-   * and the git provider registry the entrypoint sets up auth and clones from. */
+   * the owner by `userId` only, so name/email always reflect the current profile),
+   * the git provider registry the entrypoint sets up auth and clones from, and
+   * the symlinks to the owner's shared agent logins (`credentialLinks`). */
   private buildWorkerJson(
     userId: string,
     worker: { id: string; displayName: string; repos?: RepoConfig[]; mounts?: MountConfig[]; setupScript?: string; initScript?: string },
@@ -279,6 +280,7 @@ export class ContainerManager {
       gitName: user?.name ?? '',
       gitEmail: user?.email ?? '',
       gitProviders: listWorkerGitProviders(),
+      credentialLinks: this.userCredentialManager?.getLinksForUser(userId) ?? [],
     };
   }
 

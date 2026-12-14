@@ -9,7 +9,7 @@ import type { Environment } from './environments';
 import type { PortMapping } from './port-mapping-store';
 import type { DomainMapping } from './domain-mapping-store';
 import type { RepoConfig, MountConfig } from '../../shared/types';
-import { AGENT_CREDENTIAL_MAPPINGS } from './agent-config';
+import { AGENT_CREDENTIAL_MAPPINGS, WORKER_CREDENTIALS_DIR } from './agent-config';
 
 /** Bumped when the bundle layout changes incompatibly. */
 export const WORKER_EXPORT_VERSION = 1;
@@ -32,7 +32,8 @@ export const RESTORE_AGENTS_PARENT = '/home/agent';
  * `agents` — paths relative to the agent-data volume (`EXPORT_AGENTS_PATH`);
  * an entry excludes that file or everything below that directory:
  *   - every agent's OAuth credential file (derived from `AGENT_CREDENTIAL_MAPPINGS`,
- *     so a new agent is covered automatically) — bind-mounted per-user files;
+ *     so a new agent is covered automatically) — per-user files (or symlinks to
+ *     them) shared with every worker of the owner;
  *   - `.vscode/cli` — the VS Code tunnel CLI's login token and tunnel
  *     registration (bound to the owner's GitHub / Microsoft account);
  *   - `.agentor/ssh-host-keys` — the SSH app's host keys (a restored worker
@@ -47,6 +48,9 @@ export const RESTORE_AGENTS_PARENT = '/home/agent';
  *     see `ContainerManager`), so the exported copy would only be stale;
  *   - `tmp` — scratch space: temporary copies (older worker versions staged
  *     SSH key material there) and nothing a restored worker needs;
+ *   - `home/agent/.agent-credentials` — the mountpoint of the owner's shared
+ *     agent logins (`WORKER_CREDENTIALS_DIR`; a bind mount, normally not part
+ *     of the export, excluded in case a worker wrote there unmounted);
  *   - the git hosting CLIs' and Docker's credential stores, which the boot
  *     fills with the owner's provider tokens (`glab config set … token`,
  *     `docker login` to each provider registry) in the container layer.
@@ -65,6 +69,7 @@ export const EXPORT_SECRET_PATHS = {
     'run/agentor',
     'opt/agentor',
     'tmp',
+    WORKER_CREDENTIALS_DIR.replace(/^\/+/, ''),
     'home/agent/.config/gh',
     'home/agent/.config/glab-cli',
     'home/agent/.docker/config.json',

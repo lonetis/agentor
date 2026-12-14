@@ -297,10 +297,11 @@ export class UsageChecker {
 
   // ─── Credential file I/O ────────────────────────────────────
 
-  private async readCredFile<T>(userId: string, fileName: string): Promise<T | null> {
+  private async readCredFile<T>(userId: string, agentId: string): Promise<T | null> {
     if (!this.credMgr) return null;
     try {
-      const raw = await readFile(this.credMgr.filePath(userId, fileName), 'utf-8');
+      const raw = await this.credMgr.read(userId, agentId);
+      if (raw === null) return null;
       const trimmed = raw.trim();
       if (trimmed.length <= 2) return null;
       return JSON.parse(trimmed) as T;
@@ -367,7 +368,7 @@ export class UsageChecker {
 
   private async fetchClaudeUsage(userId: string): Promise<AgentUsageInfo> {
     const now = new Date().toISOString();
-    const cred = await this.readCredFile<ClaudeCredFile>(userId, 'claude.json');
+    const cred = await this.readCredFile<ClaudeCredFile>(userId, 'claude');
     const userEnv = this.userEnvStore?.getOrDefault(userId);
     const envToken = userEnv ? getUserEnvVar(userEnv, 'CLAUDE_CODE_OAUTH_TOKEN') : '';
     const token = cred?.claudeAiOauth?.accessToken || envToken || '';
@@ -424,7 +425,7 @@ export class UsageChecker {
 
   private async fetchCodexUsage(userId: string): Promise<AgentUsageInfo> {
     const now = new Date().toISOString();
-    const cred = await this.readCredFile<CodexCredFile>(userId, 'codex.json');
+    const cred = await this.readCredFile<CodexCredFile>(userId, 'codex');
     let token = cred?.tokens?.access_token;
     const refreshToken = cred?.tokens?.refresh_token;
     const authType = this.detectAuthType(userId, 'codex', !!token);
@@ -523,7 +524,7 @@ export class UsageChecker {
       last_refresh: new Date().toISOString(),
     };
     if (this.credMgr) {
-      await writeFile(this.credMgr.filePath(userId, 'codex.json'), JSON.stringify(updated, null, 2));
+      await this.credMgr.write(userId, 'codex', JSON.stringify(updated, null, 2));
     }
     useLogger().info(`[usage-checker] refreshed Codex OAuth token for user ${userId}`);
     return data.access_token;
@@ -533,7 +534,7 @@ export class UsageChecker {
 
   private async fetchAntigravityUsage(userId: string): Promise<AgentUsageInfo> {
     const now = new Date().toISOString();
-    const cred = await this.readCredFile<AntigravityCredFile>(userId, 'antigravity.json');
+    const cred = await this.readCredFile<AntigravityCredFile>(userId, 'antigravity');
     const token = cred?.token?.access_token;
     const authType = this.detectAuthType(userId, 'antigravity', !!token);
 

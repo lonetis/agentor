@@ -8,11 +8,10 @@
  *   reachable in restricted network modes (firewall allowlist, see
  *   `getAllAgentApiDomains`);
  * - `credential` — the OAuth login file the CLI reads and writes. Each user has
- *   one copy at `<DATA_DIR>/users/<userId>/credentials/<fileName>`, bind-mounted
- *   into every worker they own at `containerPath`, so a login in one worker is
- *   shared by all of them. Worker exports strip these files (they are the
- *   owner's secrets, see `worker-export.ts`). Omit it for a CLI that only uses
- *   API keys.
+ *   one copy at `<DATA_DIR>/users/<userId>/credentials/<fileName>`, shared by
+ *   every worker they own (`share`), so a login in one worker is shared by all
+ *   of them. Worker exports strip these files (they are the owner's secrets,
+ *   see `worker-export.ts`). Omit it for a CLI that only uses API keys.
  *
  * Env vars are NOT configured here — API keys flow through the per-user
  * uniform env-var list (`renderUserEnvVars`). Usage monitoring is optional and
@@ -31,8 +30,29 @@ export interface AgentDefinition {
      * mountpoint there (Docker Desktop's virtiofs needs the nested bind target
      * to exist) and the worker symlinks the agent's config dir into the volume. */
     containerPath: string;
+    /** How the worker reaches the shared file (default `bind`):
+     * - `bind` — the file itself is bind-mounted at `containerPath`. Only for
+     *   CLIs that rewrite the file in place: a bind-mounted file can be neither
+     *   replaced (rename) nor deleted (EBUSY).
+     * - `link` — for CLIs that save atomically (temp file + rename) or delete
+     *   the file on logout. `fileName` is `<dir>/<file>`; the directory
+     *   `credentials/<dir>/` — holding nothing else, since the worker may write
+     *   anything into it — is bind-mounted at `WORKER_CREDENTIALS_DIR/<dir>`,
+     *   and the worker keeps `containerPath` a symlink to the file in there
+     *   (`bin/credential-links`: the CLI must follow the link when it saves; a
+     *   deleted link is a logout of every worker). Logged out = no file (Codex
+     *   reads even `{}` as a login), so it is never seeded and a reset deletes
+     *   it. The orchestrator never follows a symlink in such a directory
+     *   (`UserCredentialManager`). */
+    share?: 'bind' | 'link';
+    /** A `link` credential's earlier `bind` file name, copied into the new
+     * location once (workers built before the switch keep the old file). */
+    legacyFileName?: string;
   };
 }
+
+/** Where the directories of `link` credentials are mounted inside a worker. */
+export const WORKER_CREDENTIALS_DIR = '/home/agent/.agent-credentials';
 
 export const AGENTS: readonly AgentDefinition[] = [
   {
@@ -59,7 +79,14 @@ export const AGENTS: readonly AgentDefinition[] = [
       'ab.chatgpt.com',
       'sentry.io',
     ],
-    credential: { fileName: 'codex.json', containerPath: '/home/agent/.agent-data/.codex/auth.json' },
+    // Codex replaces auth.json atomically (it follows a symlink to do so) and
+    // deletes it on logout, so a bind-mounted file fails with EBUSY.
+    credential: {
+      fileName: 'codex/auth.json',
+      containerPath: '/home/agent/.agent-data/.codex/auth.json',
+      share: 'link',
+      legacyFileName: 'codex.json',
+    },
   },
   {
     id: 'antigravity',
@@ -121,10 +148,12 @@ export interface AgentCredentialMapping {
   agentId: string;
   fileName: string;
   containerPath: string;
+  share: 'bind' | 'link';
+  legacyFileName?: string;
 }
 
 /** The agents that share an OAuth login across a user's workers, derived from
  * `AGENTS`. */
 export const AGENT_CREDENTIAL_MAPPINGS: readonly AgentCredentialMapping[] = AGENTS.flatMap((a) =>
-  a.credential ? [{ agentId: a.id, ...a.credential }] : [],
+  a.credential ? [{ agentId: a.id, ...a.credential, share: a.credential.share ?? 'bind' }] : [],
 );

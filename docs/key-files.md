@@ -65,7 +65,7 @@
 - `orchestrator/server/utils/ssh-key-format.ts` - OpenSSH wire format in TypeScript: Ed25519 generation, import of OpenSSH / PEM / PKCS8 keys (passphrase-protected refused), public key lines, SHA256 fingerprints
 - `orchestrator/server/utils/user-scoped-store.ts` - `UserScopedJsonStore<K, V>`: `users/*/<file>` loader, per-user files, optional `fileMode`
 - `orchestrator/server/utils/user-env-store.ts` - `UserEnvVarStore` (`users/<id>/env-vars.json`, uniform `envVars` list) + `renderUserEnvVars` / `getUserEnvVar`; `WORKER_SYSTEM_ENV_VARS` and `WORKER_BOOT_RESERVED_ENV_RE` (reserved names — mirror of the worker's `ENV_RESERVED_RE`)
-- `orchestrator/server/utils/user-credentials.ts` - `UserCredentialManager` (per-user OAuth credential files + bind strings, from `AGENT_CREDENTIAL_MAPPINGS` in `agent-config.ts`)
+- `orchestrator/server/utils/user-credentials.ts` - `UserCredentialManager` (per-user OAuth credential files, their bind strings and the worker's `credentialLinks`, from `AGENT_CREDENTIAL_MAPPINGS` in `agent-config.ts`; `read` / `write` never follow a symlink)
 - `orchestrator/server/utils/storage.ts` - `StorageManager` (volume vs directory mode, worker bind strings, cleanup, inbound SSH key at `users/<id>/ssh/authorized_keys`, empties `<DATA_DIR>/tmp` at startup)
 - `orchestrator/server/utils/agent-config.ts` - `AGENTS`: the orchestrator's one registry of agent CLIs (firewall API domains, OAuth credential file → mounts, mountpoints, export exclusions)
 - `orchestrator/server/utils/apps.ts` - App type registry (`APP_REGISTRY`, `manageScript` relative to `/opt/agentor/apps/`)
@@ -192,6 +192,7 @@
 - `worker/agentor/bin/install-agents` - Installs agent CLIs from `agents/<id>/install.sh` (`--missing`, `--clean-home`)
 - `worker/agentor/bin/install-hooks` - Links `/opt/agentor` into the system (CLI symlink, `/etc/profile.d` + `/etc/bash.bashrc` env loader, Playwright path fallback); also run on imported root filesystems
 - `worker/agentor/bin/agentor-attach` - Node client of `/ws/rex/attach/…` used by Rex tabs in the gateway (sends the tab size and `history=1` until the first output; exits only on 4404; slow retry on 4400/4401/4403, fast reconnect on 1011/1012/1013)
+- `worker/agentor/bin/credential-links` - Keeps the shared `link` agent logins (Codex) a symlink into the mounted credential directory: `sync` at boot, `watch` as a daemon (a removed link = logout of every worker, a login saved meanwhile moves into the shared file)
 - `worker/agentor/bin/service-gate` - Dependency-free Node token gate: `service-gate <listen-port> <target-port>` forwards HTTP + WebSocket to a loopback service only with the container's `X-Agentor-Worker-Token` (code-server 8443 → 8444, noVNC 6080 → 6081)
 - `worker/agentor/boot.d/` - Boot phases: `00-tmux`, `05-agent-data`, `10-env`, `15-config` (live settings, baked fallback), `20-ssh-keys`, `25-agents`, `30-docker`, `40-display`, `45-editor`, `50-git`, `60-repos`, `70-firewall`, `80-setup`, `90-launch`
 - `worker/agentor/lib/` - Shared bash: `common.sh` (logging, events, `svc_start` daemons, worker-self API helpers), `env-loader.sh` (`/run/agentor/env.sh` for every shell), `settings.sh`, `git.sh`, `ssh-keys.sh`, `init.sh` (init windows, respawn hook), `setup.sh` (setup scripts → `/var/log/agentor/setup-<kind>.log`)

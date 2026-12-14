@@ -32,6 +32,7 @@ Nothing is pinned: base images, apt packages, the CLIs and Rex resolve at build 
   bin/install-agents               installs agents/<id>/install.sh at build time
   bin/install-hooks                ties the system to /opt/agentor (CLI symlink, env loaders)
   bin/agentor-attach               Rex gateway tab → tmux window (see docs/rex.md)
+  bin/credential-links             keeps the shared Codex login a symlink (see Credentials)
   lib/*.sh                         shared helpers: common (logging, events, env_export, port waits),
                                    env-loader, settings, setup, init, git, ssh-keys
   boot.d/NN-*.sh                   boot phases (self-describing, see below)
@@ -54,14 +55,14 @@ Nothing is pinned: base images, apt packages, the CLIs and Rex resolve at build 
 
 ## Container
 
-The orchestrator creates every worker (`DockerService.createWorkerContainer`) with `Tty`, `Init: true` (docker-init as PID 1 — fast `docker stop`), `unless-stopped`, 512 MiB `/dev/shm`, a tmpfs at `/run/agentor` (`rw,nosuid,nodev,mode=0755`), `CAP_NET_ADMIN` for every network mode but `full` (or `--privileged` with Docker-in-Docker), the environment's CPU / memory limits, and the volumes and binds described in @docs/architecture.md (workspace, agent data, optional DinD volume, the owner's three credential files, `~/.ssh/authorized_keys`, host bind mounts).
+The orchestrator creates every worker (`DockerService.createWorkerContainer`) with `Tty`, `Init: true` (docker-init as PID 1 — fast `docker stop`), `unless-stopped`, 512 MiB `/dev/shm`, a tmpfs at `/run/agentor` (`rw,nosuid,nodev,mode=0755`), `CAP_NET_ADMIN` for every network mode but `full` (or `--privileged` with Docker-in-Docker), the environment's CPU / memory limits, and the volumes and binds described in @docs/architecture.md (workspace, agent data, optional DinD volume, the owner's shared agent logins, `~/.ssh/authorized_keys`, host bind mounts).
 
 Container environment:
 
 | Variable | Content |
 |---|---|
 | `ENVIRONMENT` | JSON baked at create/rebuild: `id, name, networkMode, allowedDomains, dockerEnabled, setupScript, initScript, envVars, exposeApis, platformAccess, enabledGitProviderIds` (resolved, never null) |
-| `WORKER` | JSON: `id, displayName, repos, mounts, setupScript, initScript, gitName, gitEmail, gitProviders` |
+| `WORKER` | JSON: `id, displayName, repos, mounts, setupScript, initScript, gitName, gitEmail, gitProviders, credentialLinks` |
 | `WORKER_ID` | the worker UUID |
 | `AGENTOR_WORKER_TOKEN` | the container's worker token — new at every container creation; the `agentor` CLI and the boot send it to the worker-self API, the service gate requires it (@docs/authentication.md → Worker Token). Never printed, logged or exported |
 | `ORCHESTRATOR_URL` | `http://agentor-orchestrator:3000` (`worker-endpoint.ts`; the worker-self Host allowlist uses the same constant) |
@@ -72,7 +73,12 @@ The baked scripts are only the fallback — the boot fetches the live ones. Linu
 
 ## Credentials
 
-OAuth / subscription tokens are per user: `<DATA_DIR>/users/<userId>/credentials/{claude,codex,antigravity}.json`, bind-mounted into every worker the user owns at the exact path each CLI reads and writes — `~/.agent-data/.claude/.credentials.json`, `~/.agent-data/.codex/auth.json`, `~/.agent-data/.gemini/antigravity-cli/antigravity-oauth-token` (Antigravity uses that file instead of the OS keyring because workers have no D-Bus session bus). Since the agents' home paths are symlinks into `~/.agent-data`, a login in one worker is visible in all of the user's workers at once. In directory mode the orchestrator pre-creates the mountpoint files so Docker Desktop's virtiofs accepts the nested bind. Copying tokens from a local machine is not supported (refresh-token rotation would desync both copies) — always log in inside a worker. API keys, git provider tokens and custom variables come from the user's account env vars (`<DATA_DIR>/users/<userId>/env-vars.json`); the inbound SSH public key (`users/<userId>/ssh/authorized_keys`) and the SSH private keys (`users/<userId>/ssh-keys.json`) are separate (see **SSH Keys**).
+OAuth / subscription tokens are per user, under `<DATA_DIR>/users/<userId>/credentials/`, shared with every worker the user owns at the exact path each CLI reads and writes — `~/.agent-data/.claude/.credentials.json`, `~/.agent-data/.codex/auth.json`, `~/.agent-data/.gemini/antigravity-cli/antigravity-oauth-token` (Antigravity uses that file instead of the OS keyring because workers have no D-Bus session bus). Since the agents' home paths are symlinks into `~/.agent-data`, a login in one worker is visible in all of the user's workers at once. How a file is shared depends on how the CLI writes it (`share` in `AGENTS`, `agent-config.ts`):
+
+- **`bind`** (Claude `claude.json`, Antigravity `antigravity.json`): the file itself is bind-mounted at the CLI's path. The CLI rewrites it in place. In directory mode the orchestrator pre-creates the mountpoint files so Docker Desktop's virtiofs accepts the nested bind.
+- **`link`** (Codex `codex/auth.json`): Codex saves a login by renaming a temp file over `auth.json` and deletes it on logout — a bind-mounted file refuses both (`Resource busy (os error 16)`). The directory `credentials/codex/` (owned by the agent user, holding nothing else) is mounted at `/home/agent/.agent-credentials/codex`, and the WORKER JSON lists the link (`credentialLinks: [{ path, target }]`). `bin/credential-links sync` (phase `agent-data`) makes `~/.agent-data/.codex/auth.json` a symlink to it; Codex follows the link when it saves, so logins and token refreshes are shared at once. The `credential-links watch` daemon (every 2 s) repairs what Codex does to the link: a removed link is a logout, so it deletes the shared login (every worker is logged out, as with the dashboard's Reset, which deletes it too — Codex reads even `{}` as a ChatGPT login, so logged out means no file) and links again; a regular file (a login saved while the link was gone) moves into the shared file unless that one is newer. A link the user pointed elsewhere is left alone. Workers can write anything into that directory, so the orchestrator never follows a symlink there (reads refuse non-regular files, writes replace the entry) and never uses a file in it as a bind source. The earlier `credentials/codex.json` is copied over once; workers built before the switch keep binding it until they are rebuilt.
+
+Copying tokens from a local machine is not supported (refresh-token rotation would desync both copies) — always log in inside a worker. API keys, git provider tokens and custom variables come from the user's account env vars (`<DATA_DIR>/users/<userId>/env-vars.json`); the inbound SSH public key (`users/<userId>/ssh/authorized_keys`) and the SSH private keys (`users/<userId>/ssh-keys.json`) are separate (see **SSH Keys**).
 
 ## Boot
 
@@ -91,7 +97,7 @@ Every phase runs in its own `bash` under `timeout -k 10` (a `PHASE_TIMEOUT` of 0
 | # | id | label | timeout | notes |
 |---|---|---|---|---|
 | 00 | tmux | Terminal session | 15 s | hidden, **critical**; session `main`, window 0 `main` shows the animated loading screen (moved back to index 0 should a user hook have moved it) |
-| 05 | agent-data | Agent data | 180 s | **critical** only when the volume itself is not writable; symlinks every manifest `persist` path (+ `~/.vscode`, `~/.ssh/known_hosts`) into `~/.agent-data` (home-side parent directories are created, so nested paths work), migrates old layouts; one entry that fails is a warning ("not persisted: …") |
+| 05 | agent-data | Agent data | 180 s | **critical** only when the volume itself is not writable; symlinks every manifest `persist` path (+ `~/.vscode`, `~/.ssh/known_hosts`) into `~/.agent-data` (home-side parent directories are created, so nested paths work), migrates old layouts; one entry that fails is a warning ("not persisted: …"); then links the shared `link` logins and starts the `credential-links` daemon (see **Credentials**) |
 | 10 | env | Environment | 15 s | writes `/run/agentor/env.sh` (see **Environment**) |
 | 15 | config | Worker settings | attempts × (timeout + 5) + 15 s (93 s by default) | `GET /api/worker-self/settings` → `settings.json`; 6 attempts (`AGENTOR_SETTINGS_ATTEMPTS`, 8 s each: `AGENTOR_SETTINGS_TIMEOUT`), then the baked JSON (`warn`); refreshes `AGENTOR_PLATFORM_ACCESS` / `EXPOSE_*` from the environment the worker runs |
 | 20 | ssh-keys | SSH keys | 30 s | `agentor ssh-keys sync` (before git and clones, so SSH remotes and signing work at once) |
@@ -151,7 +157,7 @@ Built in: **Claude Code** (`claude`), **OpenAI Codex** (`codex`), **Google Antig
 ### Adding an Agent
 
 1. Create `worker/agentor/agents/<id>/` with `agent.json`, `install.sh` and `setup.sh` (copy an existing agent; the contract is at the top of `agents/lib.sh`). `install-agents --missing` installs it after the late COPY, so no Dockerfile change is needed — add a dedicated `RUN --mount=type=bind,source=agentor/agents/<id>/install.sh,…` line next to the others for better layer caching.
-2. Orchestrator: one entry in `AGENTS` (`orchestrator/server/utils/agent-config.ts`) — its API / auth domains (`apiDomains`, firewall allowlist) and, if it has an OAuth login file, `credential: { fileName, containerPath }` (container path inside `~/.agent-data`). The credential mounts, the directory-mode mountpoints and the export exclusions derive from it (`AGENT_CREDENTIAL_MAPPINGS`, a view of it in the same file). Usage monitoring (`usage-checker.ts`) is optional.
+2. Orchestrator: one entry in `AGENTS` (`orchestrator/server/utils/agent-config.ts`) — its API / auth domains (`apiDomains`, firewall allowlist) and, if it has an OAuth login file, `credential: { fileName, containerPath }` (container path inside `~/.agent-data`; `share: 'link'` when the CLI saves the file atomically or deletes it on logout, see **Credentials**). The credential mounts, the directory-mode mountpoints and the export exclusions derive from it (`AGENT_CREDENTIAL_MAPPINGS`, a view of it in the same file). Usage monitoring (`usage-checker.ts`) is optional.
 3. Rebuild the worker image. Agent setup, skill install, legacy cleanup and MCP registration need no boot changes.
 
 There are no init-script presets: to start an agent automatically, put its command in the worker's or the environment's init script (e.g. `claude --dangerously-skip-permissions`).
