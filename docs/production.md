@@ -44,8 +44,8 @@ dispatch (Actions → Refresh Docker Images → Run workflow):
    touched yet.
 3. **Smoke-test on amd64 and arm64.** The worker image must report versions for
    `claude`, `codex`, `agy`, `rex` (`rex version`), node, npm, git, tmux,
-   chromium, code-server and glab, carry the expected binaries (`gh`, `glab`,
-   `code`, `docker`, `dnsmasq`, `microsocks`, `x11vnc`, `Xvfb`, `maim`,
+   chromium, code-server, glab and op, carry the expected binaries (`gh`,
+   `glab`, `op`, `code`, `docker`, `dnsmasq`, `microsocks`, `x11vnc`, `Xvfb`, `maim`,
    `xdotool`, `sshd`), run `agentor --help`, have the CLI and the env loaders
    linked by the install hooks, pass a syntax check of every worker script
    (`bash -n`, `node --check`, Python `ast.parse`), and survive a re-run of

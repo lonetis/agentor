@@ -1407,6 +1407,6 @@ Every pane type supports **multiple simultaneous instances**. The Terminal, Desk
 ## 34. Runtime & Dependencies (user-visible)
 
 - Orchestrator image: Node 26 (Alpine); Nuxt 4, Nuxt UI 4, Vue 3, xterm.js 6, better-auth 1.7, MCP SDK 2, dockerode 5, TypeScript 6
-- Worker image: Ubuntu 24.04, Node 26 LTS (NodeSource), self-updating Claude Code and Antigravity CLIs, Codex CLI, Playwright browsers at `/opt/ms-playwright` (no duplicate Firefox), gh, glab, code-server, VS Code CLI, Docker CE (DinD), Chromium, the Rex binary
+- Worker image: Ubuntu 24.04, Node 26 LTS (NodeSource), self-updating Claude Code and Antigravity CLIs, Codex CLI, Playwright browsers at `/opt/ms-playwright` (no duplicate Firefox), gh, glab, the 1Password CLI (`op`, latest at build time), code-server, VS Code CLI, Docker CE (DinD), Chromium, the Rex binary
 - The daily image refresh smoke-tests the agent CLIs and tools in both images before promoting `latest` — incl. `rex version`, `agentor --help`, the install-hook links, a syntax check of every worker script and a root re-run of `install-hooks`
 - One orchestrator per Docker daemon is assumed for worker discovery, Traefik and the log collector (the Rex gateway is owner-labelled, §33.1)

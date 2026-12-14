@@ -15,7 +15,7 @@ Contents:
 - code-server (VS Code in the browser, `127.0.0.1:8444`, published on 8443 through the service gate) and the VS Code CLI (tunnel mode)
 - `service-gate` (`/opt/agentor/bin/service-gate`, dependency-free Node): token gate in front of code-server and noVNC (@docs/authentication.md → Service Gate)
 - Chromium (from Debian bookworm — Ubuntu only ships a snap) and Playwright with its Chromium + Firefox in `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright` (owned by `agent`, so other versions install at runtime)
-- `gh` (GitHub CLI) and `glab` (GitLab CLI), Docker Engine (opt-in DinD), microsocks, openssh-server (SSH app; no host keys baked in), dnsmasq + ipset + iptables (firewall)
+- `gh` (GitHub CLI), `glab` (GitLab CLI) and `op` (1Password CLI, from 1Password's apt repository), Docker Engine (opt-in DinD), microsocks, openssh-server (SSH app; no host keys baked in), dnsmasq + ipset + iptables (firewall)
 - user `agent` (uid 1000, passwordless sudo via `/etc/sudoers.d/agent`, in group `docker`)
 - `ENV BASH_ENV=/opt/agentor/lib/env-loader.sh`, `HEALTHCHECK tmux has-session -t main`, `ENTRYPOINT /opt/agentor/bin/boot`
 

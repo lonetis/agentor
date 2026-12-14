@@ -39,7 +39,7 @@ The worker talks to the orchestrator through `$ORCHESTRATOR_URL/api/worker-self/
 
 - Node.js 26 with npm/npx. **The npm global prefix is `~/.local`**, so `npm install -g` lands in `~/.local` and is lost on a rebuild.
 - Python 3.12 with pip and venv. System pip refuses installs (PEP 668): use a virtualenv in the project (`python3 -m venv /workspace/app/.venv`, persistent) or `sudo apt-get install python3-<pkg>`.
-- build-essential, git, `gh` (GitHub CLI), `glab` (GitLab CLI), ripgrep (`rg`), `fdfind` (fd), jq, curl, wget, zip/unzip, tree, rsync, strace, htop, btop, dnsutils, ping, `ss` (iproute2), openssh client and server, tmux 3.4, neovim, vim, nano.
+- build-essential, git, `gh` (GitHub CLI), `glab` (GitLab CLI), `op` (1Password CLI: no desktop app here, so sign in with a service account token in `OP_SERVICE_ACCOUNT_TOKEN`, which the user can set as an account env var), ripgrep (`rg`), `fdfind` (fd), jq, curl, wget, zip/unzip, tree, rsync, strace, htop, btop, dnsutils, ping, `ss` (iproute2), openssh client and server, tmux 3.4, neovim, vim, nano.
 - Not installed (add them in the setup script if you need them): uv, pipx, bun, Go, Rust, Java, databases.
 - Docker CLI, Compose and BuildKit (the daemon only runs when the environment enables Docker-in-Docker).
 - `~/.local/bin` is on `PATH`.

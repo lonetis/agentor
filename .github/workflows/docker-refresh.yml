@@ -94,7 +94,8 @@ jobs:
               chromium --version
               code-server --version
               glab version
-              command -v gh glab code docker dnsmasq microsocks x11vnc Xvfb maim xdotool /usr/sbin/sshd
+              op --version
+              command -v gh glab op code docker dnsmasq microsocks x11vnc Xvfb maim xdotool /usr/sbin/sshd
               # Rex is installed unpinned and the Rex gateway container runs it
               # from this image: it must start (`rex version`, not --version).
               rex version

@@ -4,7 +4,7 @@ Comprehensive end-to-end test suite for the Agentor platform using Playwright an
 
 ## Overview
 
-- **1498 tests** across 146 test files (983 API tests in 91 files + 515 UI tests in 55 files)
+- **1499 tests** across 146 test files (984 API tests in 91 files + 515 UI tests in 55 files)
 - **API tests**: headless, no browser needed; many act from inside a worker through the exec API (`helpers/worker-exec.ts`)
 - **UI tests**: Desktop Chrome (1920x1080), real browser interactions; the phone specs (`mobile-layout`, `mobile-modals`, `terminal-touch`) use a 390x844 `hasTouch` / `isMobile` context
 - **Terminal tests**: WebSocket-based command execution and agent CLI prompting
@@ -130,7 +130,7 @@ tests/
 
 ## Test Categories
 
-### API Tests (983 tests, 91 files)
+### API Tests (984 tests, 91 files)
 
 | File | Tests | Coverage |
 |------|-------|----------|
@@ -201,7 +201,7 @@ tests/
 | `logs.spec.ts` | 30 | Log query response shape, entry fields, valid levels/sources (incl. `rex`, which can be filtered on), source/level/multi-level/search filtering, limit control/default/max clamping, newest-first ordering, ISO timestamps, combined filters, until is exclusive and backwards pagination walks without skipping, hasMore; `/api/log-sources` shape, admin-only (403 user, 401 unauth); container messages have no leading Docker timestamp; worker entries carry the display name as `sourceName`; orchestrator self-stdout captured with `sourceId` (read from the start of the server process; runs before the clears in the same serial group); clear logs (serialized), clear idempotency |
 | `terminal-exec.spec.ts` | 15 | WebSocket connect, initial output, computed markers (not echoed ones) for echo / pwd `/workspace` / HOME `/home/agent` / exit codes / whoami `agent`, named window connects separately, a window id (`%40N` = `@N`) in the URL attaches to that window (`tmux display -p`), resize, concurrent window isolation, multiline output, `ws-*` tmux session cleanup on disconnect, no stale sessions after multiple connections, non-existent container; lightweight environment, waits for the boot |
 | `tmux-io.spec.ts` | 9 | tmux send-keys / capture: the window is created right after the container started (the API waits for the boot's tmux session); text + Enter runs and the capture shows the computed output; `keys` sent before text (C-c interrupts a running command); text starting with `-` is typed, not parsed as tmux options; `history` includes scrollback beyond the visible screen; keys sent to a window scrolled back in copy mode leave the mode and reach the shell; unknown window → 404; input validation (keys shape/names, text, enter, windowIndex, history) → 400; unknown worker → 404; a worker whose tmux session never appears answers 409 after the ~20s wait |
-| `worker-exec.spec.ts` | 11 | `POST /api/containers/:id/exec`: stdout + exit code, separate stderr, runs as `agent` in `/workspace` with the agent CLIs on PATH, `cwd`, timeout kills the command (`timedOut`), 1 MiB output cap (`truncated`), body validation (command / cwd / timeoutSeconds), 404 unknown worker, 403 other user's worker, 401 unauth, 409 stopped worker |
+| `worker-exec.spec.ts` | 12 | `POST /api/containers/:id/exec`: stdout + exit code, separate stderr, runs as `agent` in `/workspace` with the agent CLIs on PATH, the 1Password CLI (`op --version`), `cwd`, timeout kills the command (`timedOut`), 1 MiB output cap (`truncated`), body validation (command / cwd / timeoutSeconds), 404 unknown worker, 403 other user's worker, 401 unauth, 409 stopped worker |
 | `desktop-control.spec.ts` | 7 | Desktop screenshot is a 1920x1080 PNG (`image/png`); `move` / `click` variants / `drag` verified via `xdotool getmouselocation`; scroll / type / key actions succeed; action validation (unknown action, missing/negative/partial coordinates, drag target, text, unsafe key strings, direction, amount) → 400; unknown worker → 404 |
 | `agent-prompting.spec.ts` | 6 | Agent CLI start + prompt response for Claude, Codex, Antigravity (2 tests each) with inline init scripts (`claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `agy --dangerously-skip-permissions`); its own credential check reads the `{key,value}` env var list and the OAuth file status; skipped without credentials |
 | `agent-data-persistence.spec.ts` | 14 | Layout: agent config dirs symlinked into the `.agent-data` volume; `~/.claude.json` inside `~/.claude` (`CLAUDE_CONFIG_DIR`); credential files are bind mounts; merged Claude / Codex / agy defaults (trust `/workspace`, default MCP servers); with platform access `owner` every agent has the worker MCP server `agentor`; the platform guide is the skill `agentor` for all three; a fresh volume has no legacy files; a restart cleans up the 4 legacy built-in `agentor-*` skills once (custom skill dirs kept), renames generated instruction files to `*.agentor-legacy` and drops the MCP entry under `self`. Lifecycle (one worker): data and the user's values survive restart, rebuild (incl. `~/.ssh/known_hosts`) and archive/unarchive, defaults merged under the user's values |

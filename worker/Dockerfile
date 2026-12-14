@@ -102,6 +102,16 @@ RUN GLAB_VERSION=$(curl -fsSL "https://gitlab.com/api/v4/projects/gitlab-org%2Fc
     apt-get install -y --no-install-recommends /tmp/glab.deb && \
     rm -f /tmp/glab.deb && apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# 1Password CLI (`op`, latest from 1Password's apt repository; the repository
+# stays configured, so `sudo apt-get install --only-upgrade 1password-cli` works)
+RUN curl -fsSL https://downloads.1password.com/linux/keys/1password.asc \
+      | gpg --dearmor -o /usr/share/keyrings/1password-archive-keyring.gpg && \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/1password-archive-keyring.gpg] https://downloads.1password.com/linux/debian/$(dpkg --print-architecture) stable main" \
+      > /etc/apt/sources.list.d/1password.list && \
+    apt-get update && apt-get install -y --no-install-recommends 1password-cli && \
+    apt-get clean && rm -rf /var/lib/apt/lists/* && \
+    op --version
+
 # Chromium (from Debian bookworm — Ubuntu 24.04 only ships a snap wrapper)
 RUN curl -fsSL https://ftp-master.debian.org/keys/archive-key-12.asc \
       | gpg --dearmor -o /usr/share/keyrings/debian-bookworm.gpg && \

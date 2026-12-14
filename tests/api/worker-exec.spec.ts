@@ -57,6 +57,13 @@ test.describe.serial('Worker exec API', () => {
     expect(claudePath).toContain('claude');
   });
 
+  test('ships the 1Password CLI', async ({ request }) => {
+    const api = new ApiClient(request);
+    const { body } = await api.execCommand(workerId, { command: 'op --version' });
+    expect(body.exitCode).toBe(0);
+    expect(body.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
   test('honours cwd', async ({ request }) => {
     const api = new ApiClient(request);
     const { body } = await api.execCommand(workerId, { command: 'pwd', cwd: '/tmp' });

@@ -59,7 +59,7 @@ Managed containers:
 - Auth: better-auth 1.7 + admin, @better-auth/passkey, jwt, @better-auth/mcp (OAuth 2.1 provider), @better-auth/cimd; better-sqlite3 13
 - MCP: @modelcontextprotocol/server 2 (stateless Streamable HTTP), mcp-from-openapi
 - Backend: dockerode 5, nanoid 6, ws, tar-stream, node-forge (self-signed CA), SSH key encoding in TypeScript (`ssh-key-format.ts`)
-- Workers: Ubuntu 24.04, Node 26, Claude Code / Codex / Antigravity CLIs, tmux, git, gh, glab, Docker CE (opt-in DinD), Xvfb, fluxbox, x11vnc, noVNC, code-server, VS Code CLI, Chromium + Playwright, microsocks, openssh-server, dnsmasq, ipset, iptables, Rex (gateway only)
+- Workers: Ubuntu 24.04, Node 26, Claude Code / Codex / Antigravity CLIs, tmux, git, gh, glab, 1Password CLI (`op`), Docker CE (opt-in DinD), Xvfb, fluxbox, x11vnc, noVNC, code-server, VS Code CLI, Chromium + Playwright, microsocks, openssh-server, dnsmasq, ipset, iptables, Rex (gateway only)
 
 ## Dev Commands
 
